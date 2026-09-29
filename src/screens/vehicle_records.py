@@ -12,6 +12,7 @@ from src.database.db import (
     get_income_records_raw, get_dated_diesel_records_raw, get_maintenance_records,
     get_vehicle_payment_config, get_fuel_fills,
     get_conductor_income_records_raw, get_dated_income_records_raw,
+    get_vehicle_records, get_all_fuel_fills,  # ✅ NEW — km-weighted diesel forecast ke liye
 )
 from src.ml.mileage_anomaly import (
     compute_mileage_baseline, mileage_zscore, mileage_alert_status, baseline_summary_rows,
@@ -21,7 +22,10 @@ from src.ml.driver_clustering import cluster_drivers
 from src.ml.income_anomaly import (
     compute_income_baseline, income_zscore, income_alert_status, income_baseline_summary_rows,
 )
-from src.ml.diesel_forecast import forecast_diesel, forecast_summary_rows
+from src.ml.diesel_forecast import (
+    forecast_diesel, forecast_summary_rows,
+    estimate_bus_mileage, expected_diesel_cost,  # ✅ NEW — robust, KM-weighted mileage model
+)
 from src.ml.multivariate_anomaly import detect_multivariate_anomalies
 from src.ml.health_score import compute_fleet_health
 from src.ml.income_forecast import forecast_income, income_forecast_summary_rows
@@ -294,6 +298,45 @@ def _collapse_km_combines(df: pd.DataFrame, bus_list: list) -> pd.DataFrame:
     if not out_rows:
         return df.iloc[0:0]
     return pd.DataFrame(out_rows).drop(columns=["_date_str"], errors="ignore").reset_index(drop=True)
+
+
+def _split_km_combines_for_forecast(raw_rows: list, fields: list) -> list:
+    """raw_rows: list of dicts, each with 'bus_number', 'date', and numeric
+    fields named in `fields` (e.g. ['diesel'] or ['income', 'actual_km']).
+
+    Day-by-day trend/forecast models (src/ml/diesel_forecast.py,
+    src/ml/income_forecast.py, src/ml/conductor_income_trend.py) assume ONE
+    row per calendar day with a realistic value each day. When dates are
+    'Kayi Din Ka KM Combine'-d, the raw underlying rows still have the old
+    pattern (one date with the full total, other dates 0) — this fakes a
+    spike + zeros in the trend instead of the smooth shared value that
+    actually happened. Unlike _collapse_km_combines() (which merges dates
+    into one row — fine for a total-based ratio like income/km), a
+    forecast needs one row PER DAY to keep its day-index spacing intact,
+    so here we instead SPLIT the group's total equally across each of its
+    dates, keeping the same number of rows.
+
+    Rows not part of any combine-group, or whose group isn't fully present
+    in raw_rows, are returned unchanged."""
+    rows_by_bus = {}
+    for r in raw_rows:
+        rows_by_bus.setdefault(str(r.get("bus_number")), []).append(r)
+
+    for bus, bus_rows in rows_by_bus.items():
+        rows_by_date = {str(r.get("date")): r for r in bus_rows}
+        groups = get_km_combines(bus)
+        for g in groups:
+            dates = [d for d in g["dates"] if d in rows_by_date]
+            if len(dates) < 2 or len(dates) != len(g["dates"]):
+                continue  # group ki saari dates is row-set mein nahi — as-is rehne do
+            n = len(dates)
+            for field in fields:
+                total = sum(float(rows_by_date[d].get(field) or 0) for d in dates)
+                split_val = total / n
+                for d in dates:
+                    rows_by_date[d][field] = split_val
+
+    return [r for bus_rows in rows_by_bus.values() for r in bus_rows]
 
 
 def vehicle_records():
@@ -1000,11 +1043,13 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
                 st.markdown("**Mileage (KM/L) per Bus:**")
                 st.dataframe(mileage, width='stretch', hide_index=True)
 
-                # ── Diesel consumption forecast — agle 15 din ka expected diesel ──
-                diesel_forecast = forecast_diesel(
-                    get_dated_diesel_records_raw(list(df["bus_number"].unique())),
-                    forecast_days=15,
-                )
+                # ── Diesel consumption forecast — agle 15 din ka expected diesel.
+                # ✅ Combine-group ki dates ka raw diesel value (jo pehle 'ek din
+                # poora, baaki 0' pattern mein hota tha) yahan barabar SPLIT hota
+                # hai — taaki day-by-day trend model ko fake spike na dikhe. ──
+                diesel_raw = get_dated_diesel_records_raw(list(df["bus_number"].unique()))
+                diesel_raw = _split_km_combines_for_forecast(diesel_raw, ["diesel"])
+                diesel_forecast = forecast_diesel(diesel_raw, forecast_days=15)
                 if diesel_forecast:
                     st.markdown("**🔮 Agle 15 Din Ka Diesel Forecast:**")
                     DIESEL_RATE_PER_LITRE = 95.69
@@ -1031,11 +1076,13 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
                 )
                 _render_chart(_plotly_dark(fig), key="qo_chart_income_bus")
 
-                # ── Income forecast — agle 15 din ka expected revenue ──
-                income_forecast = forecast_income(
-                    get_dated_income_records_raw(list(df["bus_number"].unique())),
-                    forecast_days=15,
-                )
+                # ── Income forecast — agle 15 din ka expected revenue.
+                # ✅ Yahan bhi combine-group dates ka income/actual_km barabar
+                # split hota hai (ek hi raw fetch, festival-multiplier ke saath
+                # reuse hota hai — do baar fetch/split nahi karna padta). ──
+                income_raw = get_dated_income_records_raw(list(df["bus_number"].unique()))
+                income_raw = _split_km_combines_for_forecast(income_raw, ["income", "actual_km"])
+                income_forecast = forecast_income(income_raw, forecast_days=15)
                 if income_forecast:
                     st.markdown("**🔮 Agle 15 Din Ka Income Forecast:**")
                     _diesel_forecast_for_income = diesel_forecast if 'diesel_forecast' in locals() else {}
@@ -1047,9 +1094,7 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
                     # multiplier se ek adjusted heads-up bhi dikha do
                     fest_soon = get_upcoming_festivals(days_ahead=15)
                     if fest_soon:
-                        multipliers = estimate_festival_income_multiplier(
-                            get_dated_income_records_raw(list(df["bus_number"].unique()))
-                        )
+                        multipliers = estimate_festival_income_multiplier(income_raw)
                         avg_mult = (sum(m["multiplier"] for m in multipliers.values()) / len(multipliers)) if multipliers else 1.3
                         total_forecast = sum(f["forecast_income"] for f in income_forecast.values())
                         boosted = total_forecast * avg_mult
@@ -1327,10 +1372,16 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 """)
             st.dataframe(ipk_conductor, width='stretch', hide_index=True)
 
-        # ── Conductor income trend — apne hi past se compare, declining conductors upar ──
+        # ── Conductor income trend — apne hi past se compare, declining conductors upar.
+        # ✅ Yahan bhi combine-group dates ka income/actual_km barabar split
+        # hota hai (splitting bus-level hoti hai, conductor field untouched
+        # rehta hai) — taaki 'apne hi past se compare' wala trend fake
+        # spike/dip se na bigde. ──
+        _conductor_records_raw = get_conductor_income_records_raw(list(df["bus_number"].unique()))
+        _conductor_records_raw = _split_km_combines_for_forecast(_conductor_records_raw, ["income", "actual_km"])
         conductor_raw = [
             {**r, "conductor": (r.get("conductor_name") or "").strip()}
-            for r in get_conductor_income_records_raw(list(df["bus_number"].unique()))
+            for r in _conductor_records_raw
             if (r.get("conductor_name") or "").strip().lower() not in ("", "none", "no", "test")
         ]
         conductor_trends = compute_conductor_income_trends(conductor_raw)
