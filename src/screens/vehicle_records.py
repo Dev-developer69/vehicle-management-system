@@ -256,6 +256,46 @@ def _maintenance_overdue_days(bus_number: str) -> int:
     return max_overdue
 
 
+def _collapse_km_combines(df: pd.DataFrame, bus_list: list) -> pd.DataFrame:
+    """df: rows with 'bus_number' (str), 'date' (Timestamp), plus numeric
+    cols (actual_km, scheduled_km, income, diesel, diesel_km).
+
+    Har bus ke 'Kayi Din Ka KM Combine' groups (vehicle_km_combines table,
+    get_km_combines() se) ki SAARI dates agar df mein maujood hain, unhe EK
+    combined row mein collapse karta hai (numeric fields SUM) — taaki
+    'Income per KM' jaisa ratio group ke TOTAL income/km se aaye, na ki
+    kisi ek date pe pura income maan kar (jabki display-merge ki wajah se
+    baaki dates ka raw data 0 ho) galat calculate ho jaaye.
+
+    Non-grouped dates as-is rehti hain; jis group ki koi date is df mein
+    missing hai, wo group bhi skip ho jaata hai (as-is treat hota hai)."""
+    NUMERIC_COLS = ["actual_km", "scheduled_km", "income", "diesel", "diesel_km"]
+    out_rows = []
+    for bus in bus_list:
+        bus_df = df[df["bus_number"] == bus].copy()
+        if bus_df.empty:
+            continue
+        bus_df["_date_str"] = bus_df["date"].dt.strftime("%Y-%m-%d")
+        groups = get_km_combines(bus)
+        used_dates = set()
+        for g in groups:
+            g_dates = g["dates"]
+            match = bus_df[bus_df["_date_str"].isin(g_dates)]
+            if len(match) < 2 or len(match) != len(g_dates):
+                continue  # saari dates is df mein nahi mili — as-is rehne do
+            merged = match.iloc[0].copy()
+            for col in NUMERIC_COLS:
+                if col in match.columns:
+                    merged[col] = pd.to_numeric(match[col], errors="coerce").fillna(0).sum()
+            out_rows.append(merged)
+            used_dates.update(g_dates)
+        remaining = bus_df[~bus_df["_date_str"].isin(used_dates)]
+        out_rows.extend([r for _, r in remaining.iterrows()])
+    if not out_rows:
+        return df.iloc[0:0]
+    return pd.DataFrame(out_rows).drop(columns=["_date_str"], errors="ignore").reset_index(drop=True)
+
+
 def vehicle_records():
     col1, col2 = st.columns(2)
     with col1:
@@ -1221,7 +1261,13 @@ Every bullet must cite alert_rate_pct or mileage_vs_fleet_avg, not just describe
 """)
 
     with tab8:
-        ipk_conductor = (df.assign(conductor_name=df["conductor_name"].str.strip().str.lower())
+        # ✅ Combine-groups ko collapse karo — taaki income/km group ke TOTAL
+        # income aur TOTAL actual_km se aaye, na ki kisi ek (raw, display-merge
+        # se pehle waali) individual date se — jahan pura income ek date pe
+        # aur baaki dates 0 dikh sakte hain.
+        df_for_ipk = _collapse_km_combines(df, list(df["bus_number"].unique()))
+
+        ipk_conductor = (df_for_ipk.assign(conductor_name=df_for_ipk["conductor_name"].str.strip().str.lower())
             .groupby("conductor_name")
             .agg(Income=("income", "sum"), Actual_KM=("actual_km", "sum"))
             .reset_index()
