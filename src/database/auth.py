@@ -46,7 +46,22 @@ def _delete_session_token(token: str) -> None:
         pass  # session already gone ya DB error — logout ko block nahi karna
 
 
+import time  # ✅ add this import at the top of auth.py
+
+MAX_COOKIE_WAIT_RETRIES = 3
+
+
 def restore_session_from_cookie() -> None:
+    """App ke main() ke bilkul shuru me call karo (login-check se pehle).
+    Agar browser cookie me valid session-token mile, session_state["user"]
+    restore kar deta hai.
+
+    NOTE: CookieManager component pehle render pe None deta hai (browser
+    se abhi tak real cookie-value wapas nahi aayi). st.stop() ka bharosa
+    nahi kiya ja sakta — wo explicit rerun trigger nahi karta. Isliye
+    yahan explicit st.rerun() + chhoti sleep, max 3 retries tak, use kiya
+    hai — taaki JS component ko cookie-data Python tak bhejne ka poora
+    time mil jaaye."""
     if st.session_state.get("user"):
         return
 
@@ -54,10 +69,12 @@ def restore_session_from_cookie() -> None:
     cookies = cookie_manager.get_all()
 
     if cookies is None:
-        if not st.session_state.get("_cookie_wait_done"):
-            st.session_state["_cookie_wait_done"] = True
-            st.stop()  # component ke real value ka wait — khud rerun ho jaayega
-        return  # dusri baar bhi None (rare case) — login page dikhne do
+        retries = st.session_state.get("_cookie_wait_retries", 0)
+        if retries < MAX_COOKIE_WAIT_RETRIES:
+            st.session_state["_cookie_wait_retries"] = retries + 1
+            time.sleep(0.4)
+            st.rerun()
+        return  # retries khatam — ab login page dikhne do
 
     token = cookies.get(SESSION_COOKIE_NAME)
     if not token:
