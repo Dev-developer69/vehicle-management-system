@@ -28,6 +28,7 @@ from src.database.auth import (
     login_page, is_logged_in, get_current_role,
     get_accessible_vehicles, is_admin_or_manager,
     get_maintenance_access,
+    restore_session_from_cookie, perform_logout,  # ✅ NEW — persistent login
 )
 from src.database.config import supabase
 from src.screens.home_page import home_page
@@ -63,14 +64,11 @@ def render_sidebar():
             chat_assistant_dialog()
 
         st.divider()
+        # ✅ Cookie + DB session cleanup ab yahin ek jagah se hota hai
+        # (src/database/auth.py:perform_logout) — pehle yahan alag se
+        # supabase.auth.sign_out() + session_state clear duplicate tha.
         if st.button("🚪 Logout", key="sb_logout", use_container_width=True):
-            try:
-                supabase.auth.sign_out()
-            except Exception:
-                pass
-            for key in ["user", "access_token", "login_state", "role"]:
-                st.session_state.pop(key, None)
-            st.rerun()
+            perform_logout()
 
 
 def inject_floating_chat_button():
@@ -106,6 +104,11 @@ def inject_floating_chat_button():
 def main():
     if 'login_state' not in st.session_state:
         st.session_state['login_state'] = None
+
+    # ✅ Sabse pehle — agar browser cookie me valid session-token mila,
+    # is_logged_in() check se PEHLE hi session_state["user"] restore ho
+    # jaata hai, taaki page reload par login screen na dikhe.
+    restore_session_from_cookie()
 
     if not is_logged_in():
         login_page()
