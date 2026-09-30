@@ -2,8 +2,8 @@ import time
 import streamlit as st
 import pandas as pd
 from datetime import date
-from fpdf import FPDF              
-from httpx import TransportError   
+from fpdf import FPDF
+from httpx import TransportError
 
 from src.database.auth import get_accessible_vehicles
 from src.database.db import (
@@ -12,10 +12,10 @@ from src.database.db import (
     get_vehicle_compliance, save_vehicle_compliance,
     get_duty_splits, compute_role_duty_credits,
     get_vehicle_fuel_rate, save_vehicle_fuel_rate,
-    get_scheduled_km,   
-    get_all_fuel_fills,  
+    get_scheduled_km,
+    get_all_fuel_fills,
 )
-from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost  
+from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox
 
 
@@ -150,6 +150,7 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
     return {
         "present_days": present_days, "leave_days": leave_days,
         "actual_km": total_actual_km, "sched_km": total_sched_km, "efficiency": efficiency,
+        "income": total_income,
         "diesel": total_diesel, "diesel_cost": total_diesel_cost, "diesel_days": diesel_days,
         "avg_diesel_km": avg_via_diesel_km, "avg_actual_km": avg_via_actual_km,
         "raw_payment": raw_payment, "final_payment": final_payment, "tax_pct": tax_pct,
@@ -234,6 +235,24 @@ def _get_vehicle_records_for_period(bus_number: str, year: int, month: int, peri
     prev_start, prev_end = shift_period_back(year, month, period)
     shifted_mask = (vr["Date"] >= prev_start) & (vr["Date"] <= prev_end) & (vr["Next"] == True)
     return vr[normal_mask | shifted_mask]
+
+
+def _period_frames(bus_number: str, year: int, month: int, period: str, from_date: str, to_date: str):
+    """Ek bus ke period-filtered vr / fills / expenses / salary frames —
+    single-bus report jaisa hi filtering (All Buses view ke liye reuse)."""
+    vr = _get_vehicle_records_for_period(bus_number, year, month, period)
+    fills = get_fuel_fills(bus_number, from_date, to_date)
+
+    exp = get_vehicle_expenses(bus_number)
+    if not exp.empty:
+        exp["Date"] = pd.to_datetime(exp["Date"])
+        exp = exp[(exp["Date"] >= pd.Timestamp(from_date)) & (exp["Date"] <= pd.Timestamp(to_date))]
+
+    sal = get_driver_salary(bus_number=bus_number)
+    if not sal.empty:
+        sal["Date"] = pd.to_datetime(sal["Date"])
+        sal = sal[(sal["Date"] >= pd.Timestamp(from_date)) & (sal["Date"] <= pd.Timestamp(to_date))]
+    return vr, fills, exp, sal
 
 
 # ══════════════════════════════════════════════
@@ -369,6 +388,108 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
     return bytes(pdf.output())
 
 
+# ══════════════════════════════════════════════
+# 📊 ALL BUSES OVERVIEW — saari accessible buses ka payment, expense aur
+# bachat ek jagah. Har bus ke liye wahi _compute_period_metrics aur wahi
+# Final Bachat formula use hota hai jo single-bus report me hai, isliye
+# numbers dono jagah match karte hain.
+#   Final Bachat = Final Payment − Fuel Cost − Vehicle Expenses − Expected Driver Salary
+# ══════════════════════════════════════════════
+def _all_buses_view(accessible):
+    c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
+    with c1:
+        year = year_selectbox(key="brall_year")
+    with c2:
+        month = st.selectbox(
+            "Month", options=list(range(1, 13)), index=date.today().month - 1,
+            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="brall_month",
+        )
+    with c3:
+        period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="brall_period")
+    with c4:
+        st.markdown("<br>", unsafe_allow_html=True)
+        load = st.button("🔄 Load All", key="brall_load", type="primary", width='stretch')
+
+    start, end = _get_date_range(year, month, period)
+    from_date, to_date = str(start.date()), str(end.date())
+    ckey = f"br_all_{from_date}_{to_date}_{'|'.join(accessible)}"
+
+    # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
+    if load or ckey not in st.session_state:
+        rows, skipped = [], []
+        rate_cache = {}
+        with st.spinner("Saari buses ka data load ho raha hai..."):
+            for bus in accessible:
+                vr, fills, exp, sal = _retry(_period_frames, bus, year, month, period, from_date, to_date)
+                if vr.empty:
+                    # Record hi nahi hai to skip — warna _compute_final_payment
+                    # fixed tax/deduction minus karke galat loss dikha deta
+                    skipped.append(bus)
+                    continue
+                m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache)
+                total_expense = m["diesel_cost"] + m["expenses"] + m["expected_salary"]
+                bachat = m["final_payment"] - total_expense
+                rows.append({
+                    "Bus": bus,
+                    "Present Days": m["present_days"],
+                    "Actual KM": round(m["actual_km"]),
+                    "Income": round(m["income"]),
+                    "Final Payment": round(m["final_payment"]),
+                    "Fuel Cost": round(m["diesel_cost"]),
+                    "Vehicle Expenses": round(m["expenses"]),
+                    "Driver Salary (Expected)": round(m["expected_salary"]),
+                    "Driver Salary (Paid)": round(m["salary_paid"]),
+                    "Total Expense": round(total_expense),
+                    "Bachat": round(bachat),
+                })
+        st.session_state[ckey] = (pd.DataFrame(rows), skipped)
+
+    df, skipped = st.session_state[ckey]
+    if df.empty:
+        st.info("📭 Is period me kisi bhi bus ka record nahi mila.")
+        return
+
+    tot = df.drop(columns=["Bus"]).sum()
+
+    st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
+    a, b, c, d = st.columns(4)
+    with a:
+        _metric_card("🛣️ Total KM", f"{tot['Actual KM']:,.0f}", sublabel=f"{len(df)} buses")
+    with b:
+        _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
+    with c:
+        _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
+                     sublabel=f"Fuel ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses']:,.0f}")
+    with d:
+        _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
+                     sublabel=f"Salary paid ₹{tot['Driver Salary (Paid)']:,.0f}")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Bus-wise table + neeche TOTAL row ──
+    show = df.copy()
+    show.loc[len(show)] = ["TOTAL"] + [tot[col] for col in show.columns[1:]]
+    st.dataframe(show, hide_index=True, use_container_width=True)
+
+    # ── Chart ──
+    st.markdown("#### 📈 Bus-wise Payment vs Expense vs Bachat")
+    st.bar_chart(df.set_index("Bus")[["Final Payment", "Total Expense", "Bachat"]])
+
+    # ── Best / worst bus ──
+    best, worst = df.loc[df["Bachat"].idxmax()], df.loc[df["Bachat"].idxmin()]
+    st.success(f"🏆 Sabse zyada bachat: {best['Bus']} (₹{best['Bachat']:,.0f})")
+    if worst["Bachat"] < 0:
+        st.error(f"⚠️ Loss me: {worst['Bus']} (₹{worst['Bachat']:,.0f})")
+    if skipped:
+        st.caption(f"Is period me record nahi mila: {', '.join(skipped)}")
+
+    st.download_button(
+        "📥 Download CSV", show.to_csv(index=False).encode("utf-8"),
+        file_name=f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}.csv",
+        mime="text/csv", key="brall_csv",
+    )
+
+
 def bus_report_view():
     _page_style()
 
@@ -384,6 +505,12 @@ def bus_report_view():
     accessible = get_accessible_vehicles()
     if not accessible:
         st.info("Koi accessible vehicle nahi mila.")
+        return
+
+    # ── ✅ NEW: Single Bus report ya All Buses overview ──
+    mode = st.radio("View", ["🚌 Single Bus", "📊 All Buses"], horizontal=True, key="br_mode")
+    if mode == "📊 All Buses":
+        _all_buses_view(accessible)
         return
 
     bus_number = st.selectbox("Bus chuno", options=accessible, key="br_bus")
