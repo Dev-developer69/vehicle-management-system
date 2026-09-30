@@ -47,20 +47,19 @@ def _delete_session_token(token: str) -> None:
 
 
 def restore_session_from_cookie() -> None:
-    """App ke main() ke bilkul shuru me call karo (login-check se pehle).
-    Agar browser cookie me valid session-token mile, session_state["user"]
-    restore kar deta hai — taaki page reload par login state na ude.
-
-    NOTE: CookieManager ek JS component hai — pehle render pe cookie value
-    None aa sakti hai (component abhi browser me mount ho raha hota hai).
-    Streamlit ka natural rerun-cycle agli baar sahi value de deta hai,
-    isliye yahan explicit retry/wait ki zaroorat nahi — bas agli baar
-    is function ko phir call karoge to sahi restore ho jaayega."""
     if st.session_state.get("user"):
-        return  # is run me already logged in — kuch karne ki zaroorat nahi
+        return
 
     cookie_manager = get_cookie_manager()
-    token = cookie_manager.get(SESSION_COOKIE_NAME)
+    cookies = cookie_manager.get_all()
+
+    if cookies is None:
+        if not st.session_state.get("_cookie_wait_done"):
+            st.session_state["_cookie_wait_done"] = True
+            st.stop()  # component ke real value ka wait — khud rerun ho jaayega
+        return  # dusri baar bhi None (rare case) — login page dikhne do
+
+    token = cookies.get(SESSION_COOKIE_NAME)
     if not token:
         return
 
@@ -83,19 +82,14 @@ def restore_session_from_cookie() -> None:
         cookie_manager.delete(SESSION_COOKIE_NAME, key="expire_session_cookie")
         return
 
-    # ✅ Lightweight user-like object — poore app me sirf .id aur .email
-    # chahiye hote hain (Supabase ke asal User object jaisa hi shape).
     st.session_state["user"] = type("RestoredUser", (), {
         "id": session["user_id"], "email": session["user_email"],
     })()
     st.session_state["access_token"] = token
-    st.session_state.pop("role", None)  # get_current_role() dobara DB se fetch kar lega
-
+    st.session_state.pop("role", None)
 
 def perform_logout() -> None:
-    """Logout ka poora flow — cookie + DB session dono clear karta hai,
-    phir Supabase se bhi sign-out. Sidebar (app.py) aur login-page (yahan
-    ka logout()) dono isi ko call karte hain, taaki logic ek hi jagah rahe."""
+
     cookie_manager = get_cookie_manager()
     token = cookie_manager.get(SESSION_COOKIE_NAME)
     _delete_session_token(token)
