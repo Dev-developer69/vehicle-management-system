@@ -10,3 +10,4 @@ groq
 plotly
 Pillow
 holidays
+extra-streamlit-components
