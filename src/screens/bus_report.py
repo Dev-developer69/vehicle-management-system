@@ -4,6 +4,7 @@ import pandas as pd
 from datetime import date
 from fpdf import FPDF
 from httpx import TransportError
+import altair as alt
 
 from src.database.auth import get_accessible_vehicles
 from src.database.db import (
@@ -391,10 +392,97 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
 # ══════════════════════════════════════════════
 # 📊 ALL BUSES OVERVIEW — saari accessible buses ka payment, expense aur
 # bachat ek jagah. Har bus ke liye wahi _compute_period_metrics aur wahi
-# Final Bachat formula use hota hai jo single-bus report me hai, isliye
-# numbers dono jagah match karte hain.
-#   Final Bachat = Final Payment − Fuel Cost − Vehicle Expenses − Expected Driver Salary
+# Final Bachat formula use hota hai jo single-bus report me hai.
+#   Bachat = Final Payment − (Fuel + Vehicle Expenses + Other Expense + Driver Salary)
+# Kharche wale columns editable hain (what-if / adjustment) — edits sirf
+# is page ke table, charts aur PDF me lagte hain, DB me save nahi hote.
 # ══════════════════════════════════════════════
+_EDIT_COLS = ["Fuel Cost", "Vehicle Expenses", "Other Expense",
+              "Driver Salary (Expected)", "Driver Salary (Paid)"]
+
+_PDF_SHORT = {
+    "Present Days": "Days", "Actual KM": "KM", "Final Payment": "Final Pay",
+    "Fuel Cost": "Fuel", "Vehicle Expenses": "Vehicle Exp", "Other Expense": "Other Exp",
+    "Driver Salary (Expected)": "Drv Sal (Exp)", "Driver Salary (Paid)": "Drv Sal (Paid)",
+    "Total Expense": "Total Exp",
+}
+
+
+def _with_total_row(df: pd.DataFrame) -> pd.DataFrame:
+    tot = df.drop(columns=["Bus"]).sum()
+    out = df.reset_index(drop=True).copy()
+    out.loc[len(out)] = ["TOTAL"] + [tot[c] for c in out.columns[1:]]
+    return out
+
+
+def _fmt_num_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Numbers ko comma-format me convert (Vehicle Records table jaisa look)."""
+    out = df.copy()
+    for col in out.columns:
+        if col != "Bus":
+            out[col] = out[col].map(lambda v: f"{v:,.0f}")
+    return out
+
+
+def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
+                            tot: pd.Series, salary_basis: str) -> bytes:
+    """All Buses ka final table + summary ek landscape PDF me."""
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=10)
+
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(0, 9, _safe_pdf_text("All Buses Report"), ln=True, align="C")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.cell(0, 7, _safe_pdf_text(f"{date(2000, month, 1).strftime('%B')} {year}  ({period})"), ln=True, align="C")
+    pdf.ln(3)
+
+    _pdf_kv_section(pdf, "Summary", [
+        ("Total KM", f"{tot['Actual KM']:,.0f}"),
+        ("Total Final Payment", f"Rs {tot['Final Payment']:,.0f}"),
+        ("Total Expense", f"Rs {tot['Total Expense']:,.0f}"),
+        ("Total Bachat", f"Rs {tot['Bachat']:,.0f}"),
+    ])
+
+    cols = list(show_df.columns)
+    first_w = 18
+    other_w = (pdf.w - 2 * pdf.l_margin - first_w) / (len(cols) - 1)
+    widths = [first_w] + [other_w] * (len(cols) - 1)
+
+    pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 7)
+    for col, w in zip(cols, widths):
+        pdf.cell(w, 8, _safe_pdf_text(_PDF_SHORT.get(col, col)), border=1, align="C", fill=True)
+    pdf.ln()
+
+    for i, row in show_df.reset_index(drop=True).iterrows():
+        is_total = row["Bus"] == "TOTAL"
+        pdf.set_font("Helvetica", "B" if is_total else "", 7.5)
+        if is_total:
+            pdf.set_fill_color(255, 243, 208)
+        elif i % 2 == 0:
+            pdf.set_fill_color(245, 245, 245)
+        else:
+            pdf.set_fill_color(255, 255, 255)
+        for col, w in zip(cols, widths):
+            v = row[col]
+            txt = str(v) if col == "Bus" else f"{v:,.0f}"
+            if col == "Bachat" and v < 0:
+                pdf.set_text_color(200, 0, 0)
+            else:
+                pdf.set_text_color(0, 0, 0)
+            pdf.cell(w, 7, _safe_pdf_text(txt), border=1, align="C", fill=True)
+        pdf.ln()
+
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "", 8)
+    pdf.cell(0, 6, _safe_pdf_text(
+        f"Bachat = Final Payment - Total Expense (Fuel + Vehicle Exp + Other Exp + Driver Salary [{salary_basis}])"
+    ), ln=True)
+    return bytes(pdf.output())
+
+
 def _all_buses_view(accessible):
     c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
     with c1:
@@ -409,6 +497,11 @@ def _all_buses_view(accessible):
     with c4:
         st.markdown("<br>", unsafe_allow_html=True)
         load = st.button("🔄 Load All", key="brall_load", type="primary", width='stretch')
+
+    if load:
+        # naya load -> purane edits reset
+        st.session_state["brall_ver"] = st.session_state.get("brall_ver", 0) + 1
+    ver = st.session_state.get("brall_ver", 0)
 
     start, end = _get_date_range(year, month, period)
     from_date, to_date = str(start.date()), str(end.date())
@@ -427,8 +520,6 @@ def _all_buses_view(accessible):
                     skipped.append(bus)
                     continue
                 m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache)
-                total_expense = m["diesel_cost"] + m["expenses"] + m["expected_salary"]
-                bachat = m["final_payment"] - total_expense
                 rows.append({
                     "Bus": bus,
                     "Present Days": m["present_days"],
@@ -437,43 +528,113 @@ def _all_buses_view(accessible):
                     "Final Payment": round(m["final_payment"]),
                     "Fuel Cost": round(m["diesel_cost"]),
                     "Vehicle Expenses": round(m["expenses"]),
+                    "Other Expense": 0,
                     "Driver Salary (Expected)": round(m["expected_salary"]),
                     "Driver Salary (Paid)": round(m["salary_paid"]),
-                    "Total Expense": round(total_expense),
-                    "Bachat": round(bachat),
                 })
         st.session_state[ckey] = (pd.DataFrame(rows), skipped)
 
-    df, skipped = st.session_state[ckey]
-    if df.empty:
+    base, skipped = st.session_state[ckey]
+    if base.empty:
         st.info("📭 Is period me kisi bhi bus ka record nahi mila.")
         return
 
-    tot = df.drop(columns=["Bus"]).sum()
+    salary_basis = st.radio(
+        "Bachat me driver salary kaunsi count ho?", ["Expected", "Paid"],
+        horizontal=True, key="brall_salbasis",
+    )
+    sal_col = f"Driver Salary ({salary_basis})"
 
     st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
-    a, b, c, d = st.columns(4)
-    with a:
-        _metric_card("🛣️ Total KM", f"{tot['Actual KM']:,.0f}", sublabel=f"{len(df)} buses")
-    with b:
-        _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
-    with c:
-        _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
-                     sublabel=f"Fuel ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses']:,.0f}")
-    with d:
-        _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
-                     sublabel=f"Salary paid ₹{tot['Driver Salary (Paid)']:,.0f}")
+    cards = st.container()   # cards neeche edit hone ke baad fill honge
 
-    st.markdown("<br>", unsafe_allow_html=True)
+    # ── ✏️ Editable kharche ──
+    st.markdown("#### ✏️ Kharche edit karo")
+    ec1, ec2 = st.columns([5, 1])
+    with ec1:
+        st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit kar sakte ho — "
+                   "cards, final table, charts aur PDF sab isi ke hisaab se update honge. (DB me save nahi hota)")
+    with ec2:
+        if st.button("↩️ Reset edits", key="brall_reset", width='stretch'):
+            st.session_state["brall_ver"] = ver + 1
+            st.rerun()
 
-    # ── Bus-wise table + neeche TOTAL row ──
-    show = df.copy()
-    show.loc[len(show)] = ["TOTAL"] + [tot[col] for col in show.columns[1:]]
-    st.dataframe(show, hide_index=True, use_container_width=True)
+    edited = st.data_editor(
+        base, hide_index=True, width='stretch', key=f"brall_editor_{ckey}_{ver}",
+        disabled=[c for c in base.columns if c not in _EDIT_COLS],
+        column_config={c: st.column_config.NumberColumn(c, min_value=0, step=100, format="%d") for c in _EDIT_COLS},
+    )
 
-    # ── Chart ──
-    st.markdown("#### 📈 Bus-wise Payment vs Expense vs Bachat")
-    st.bar_chart(df.set_index("Bus")[["Final Payment", "Total Expense", "Bachat"]])
+    df = edited.copy()
+    for c in _EDIT_COLS:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    df["Total Expense"] = df["Fuel Cost"] + df["Vehicle Expenses"] + df["Other Expense"] + df[sal_col]
+    df["Bachat"] = df["Final Payment"] - df["Total Expense"]
+    tot = df.drop(columns=["Bus"]).sum()
+
+    with cards:
+        a, b, c, d = st.columns(4)
+        with a:
+            _metric_card("🛣️ Total KM", f"{tot['Actual KM']:,.0f}", sublabel=f"{len(df)} buses")
+        with b:
+            _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
+        with c:
+            _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
+                         sublabel=f"Fuel ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses'] + tot['Other Expense']:,.0f}")
+        with d:
+            _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
+                         sublabel=f"Driver salary ({salary_basis}) ₹{tot[sal_col]:,.0f}")
+
+    # ── 📋 Final table (Vehicle Records jaisa gradient-header style) ──
+    st.markdown("#### 📋 Final Table")
+    show = _with_total_row(df)
+    _render_html_table(_fmt_num_table(show))
+
+    # ── 📈 Charts ──
+    st.markdown("#### 📈 Charts")
+    ch = df.set_index("Bus")
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+
+    g1, g2 = st.columns(2)
+    with g1:
+        st.markdown("**Payment vs Expense vs Bachat**")
+        st.bar_chart(ch[["Final Payment", "Total Expense", "Bachat"]], stack=False)
+    with g2:
+        st.markdown("**Expense breakdown (bus-wise)**")
+        st.bar_chart(ch[["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col]])
+
+    g3, g4 = st.columns(2)
+    with g3:
+        st.markdown("**Bachat (bus-wise)**")
+        st.bar_chart(ch[["Bachat"]])
+    with g4:
+        st.markdown("**Total expense split**")
+        split = pd.DataFrame({
+            "Category": ["Fuel", "Vehicle Expenses", "Other Expense", f"Driver Salary ({salary_basis})"],
+            "Amount": [tot["Fuel Cost"], tot["Vehicle Expenses"], tot["Other Expense"], tot[sal_col]],
+        })
+        split = split[split["Amount"] > 0]
+        if split.empty:
+            st.caption("Koi expense nahi hai.")
+        else:
+            donut = alt.Chart(split).mark_arc(innerRadius=60).encode(
+                theta="Amount:Q", color=alt.Color("Category:N"), tooltip=["Category", "Amount"],
+            )
+            st.altair_chart(donut, width='stretch')
+
+    g5, g6 = st.columns(2)
+    with g5:
+        st.markdown("**Per KM: Income / Expense / Bachat (₹/km)**")
+        perkm = pd.DataFrame({
+            "Income/KM": ch["Income"] / km,
+            "Expense/KM": ch["Total Expense"] / km,
+            "Bachat/KM": ch["Bachat"] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(perkm, stack=False)
+    with g6:
+        st.markdown("**Bachat % of Final Payment**")
+        st.bar_chart(pd.DataFrame({"Bachat %": (ch["Bachat"] / fp * 100)}).fillna(0).round(1))
 
     # ── Best / worst bus ──
     best, worst = df.loc[df["Bachat"].idxmax()], df.loc[df["Bachat"].idxmin()]
@@ -483,11 +644,21 @@ def _all_buses_view(accessible):
     if skipped:
         st.caption(f"Is period me record nahi mila: {', '.join(skipped)}")
 
-    st.download_button(
-        "📥 Download CSV", show.to_csv(index=False).encode("utf-8"),
-        file_name=f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}.csv",
-        mime="text/csv", key="brall_csv",
-    )
+    # ── 📥 Downloads (sabse last me) ──
+    st.markdown("<br>", unsafe_allow_html=True)
+    fname = f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}"
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button(
+            "📥 Download PDF (final table + summary)",
+            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis),
+            file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
+        )
+    with dl2:
+        st.download_button(
+            "📥 Download CSV", show.to_csv(index=False).encode("utf-8"),
+            file_name=f"{fname}.csv", mime="text/csv", key="brall_csv", width='stretch',
+        )
 
 
 def bus_report_view():
