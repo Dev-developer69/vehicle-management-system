@@ -11,3 +11,4 @@ plotly
 Pillow
 holidays
 extra-streamlit-components
+matplotlib
