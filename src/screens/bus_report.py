@@ -16,6 +16,7 @@ from src.database.db import (
     get_vehicle_fuel_rate, save_vehicle_fuel_rate,
     get_scheduled_km,
     get_all_fuel_fills,
+    get_bus_report_adjustments, save_bus_report_adjustments, delete_bus_report_adjustments,
 )
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox
@@ -398,6 +399,11 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
 # Kharche wale columns editable hain (what-if / adjustment) — edits sirf
 # is page ke table, charts aur PDF me lagte hain, DB me save nahi hote.
 # ══════════════════════════════════════════════
+# DB column (bus_report_adjustments) -> table column
+_ADJ_MAP = {
+    "fuel_cost": "Fuel Cost", "vehicle_expenses": "Vehicle Expenses", "other_expense": "Other Expense",
+    "driver_salary_expected": "Driver Salary (Expected)", "driver_salary_paid": "Driver Salary (Paid)",
+}
 _EDIT_COLS = ["Fuel Cost", "Vehicle Expenses", "Other Expense",
               "Driver Salary (Expected)", "Driver Salary (Paid)"]
 
@@ -422,6 +428,50 @@ def _fmt_num_table(df: pd.DataFrame) -> pd.DataFrame:
     for col in out.columns:
         if col != "Bus":
             out[col] = out[col].map(lambda v: f"{v:,.0f}")
+    return out
+
+
+def _chart_insights(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
+    """Har chart ke neeche dikhne wali auto-explanation (6 lines, chart ke order me).
+    Data se hi banti hai — DB me save karne ki zaroorat nahi."""
+    rs = lambda v: f"Rs {v:,.0f}"
+    pct = lambda a, b: (a / b * 100) if b else 0.0
+    fp_t, te, bt = tot["Final Payment"], tot["Total Expense"], tot["Bachat"]
+    best, worst = ch["Bachat"].idxmax(), ch["Bachat"].idxmin()
+    out = []
+
+    out.append(f"Total Final Payment {rs(fp_t)} me se {rs(te)} kharcha hua aur bachat {rs(bt)} ({pct(bt, fp_t):.1f}%) rahi. "
+               f"Sabse zyada bachat bus {best} ({rs(ch['Bachat'][best])}), sabse kam bus {worst} ({rs(ch['Bachat'][worst])}).")
+
+    cats = {"Fuel": tot["Fuel Cost"], "Vehicle Expenses": tot["Vehicle Expenses"],
+            "Other Expense": tot["Other Expense"], f"Driver Salary ({salary_basis})": tot[sal_col]}
+    top_cat = max(cats, key=cats.get)
+    top_bus = ch["Total Expense"].idxmax()
+    out.append(f"Sabse bada kharcha {top_cat} hai: {rs(cats[top_cat])} ({pct(cats[top_cat], te):.0f}% of total expense). "
+               f"Sabse zyada total kharcha bus {top_bus} ki hai ({rs(ch['Total Expense'][top_bus])}).")
+
+    pos, n = int((ch["Bachat"] >= 0).sum()), len(ch)
+    neg = ch.index[ch["Bachat"] < 0].astype(str).tolist()
+    out.append(f"{n} me se {pos} buses bachat me hain. " + (f"Loss me: {', '.join(neg)}." if neg else "Koi bus loss me nahi hai."))
+
+    out.append("Expense ka hissa: " + ", ".join(f"{k} {pct(v, te):.0f}%" for k, v in cats.items() if v > 0) + ".")
+
+    km_t = tot["Actual KM"]
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    bpk = (ch["Bachat"] / km).dropna()
+    s5 = (f"Overall: income {rs(tot['Income'] / km_t)}/km, expense {rs(te / km_t)}/km, bachat {rs(bt / km_t)}/km "
+          f"(bachat Final Payment se banti hai, income se nahi, isliye income - expense = bachat nahi hota). "
+          if km_t else "")
+    if not bpk.empty:
+        s5 += f"Best bachat/km bus {bpk.idxmax()} (Rs {bpk.max():,.1f}), sabse kam bus {bpk.idxmin()} (Rs {bpk.min():,.1f})."
+    out.append(s5)
+
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    bp = (ch["Bachat"] / fp * 100).dropna()
+    s6 = f"Overall bachat Final Payment ka {pct(bt, fp_t):.1f}% hai. "
+    if not bp.empty:
+        s6 += f"Sabse high bus {bp.idxmax()} ({bp.max():.1f}%), sabse low bus {bp.idxmin()} ({bp.min():.1f}%)."
+    out.append(s6)
     return out
 
 
@@ -495,7 +545,7 @@ def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: 
 
 
 def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
-                            tot: pd.Series, salary_basis: str, chart_imgs: list = None) -> bytes:
+                            tot: pd.Series, salary_basis: str, chart_imgs: list = None, insights: list = None) -> bytes:
     """All Buses ka summary + final table + saare charts ek landscape PDF me."""
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.add_page()
@@ -558,6 +608,7 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
         pdf.cell(0, 8, "Charts", ln=True)
         pdf.set_text_color(0, 0, 0)
         gap = 6
+        note_h = 14
         cw = (pdf.w - 2 * pdf.l_margin - gap) / 2
         chh = cw * 0.5
         y = pdf.get_y() + 2
@@ -565,11 +616,16 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
             col = i % 2
             if col == 0:
                 if i > 0:
-                    y += chh + 4
-                if y + chh > pdf.h - 10:
+                    y += chh + note_h + 3
+                if y + chh + note_h > pdf.h - 10:
                     pdf.add_page()
                     y = pdf.t_margin
-            pdf.image(io.BytesIO(img), x=pdf.l_margin + col * (cw + gap), y=y, w=cw)
+            x = pdf.l_margin + col * (cw + gap)
+            pdf.image(io.BytesIO(img), x=x, y=y, w=cw)
+            if insights and i < len(insights):
+                pdf.set_xy(x, y + chh + 0.5)
+                pdf.set_font("Helvetica", "I", 7)
+                pdf.multi_cell(cw, 3.5, _safe_pdf_text(insights[i]))
     return bytes(pdf.output())
 
 
@@ -624,10 +680,32 @@ def _all_buses_view(accessible):
                 })
         st.session_state[ckey] = (pd.DataFrame(rows), skipped)
 
-    base, skipped = st.session_state[ckey]
-    if base.empty:
+    computed, skipped = st.session_state[ckey]
+    if computed.empty:
         st.info("📭 Is period me kisi bhi bus ka record nahi mila.")
         return
+
+    # ── 💾 DB me saved edits (bus_report_adjustments) — calculated values ke upar override ──
+    skey = f"{ckey}_saved"
+    if load or skey not in st.session_state:
+        try:
+            st.session_state[skey] = _retry(get_bus_report_adjustments, year, month, period)
+        except Exception as e:
+            st.session_state[skey] = {}
+            st.warning(f"Saved edits load nahi hue (table / RLS policy check karo): {e}")
+    saved = st.session_state[skey]
+
+    base = computed.copy()
+    base[_EDIT_COLS] = base[_EDIT_COLS].astype(float)
+    for bus, vals in saved.items():
+        mask = base["Bus"] == bus
+        for dbc, col in _ADJ_MAP.items():
+            if dbc in vals:
+                base.loc[mask, col] = vals[dbc]
+
+    msg = st.session_state.pop("brall_msg", None)
+    if msg:
+        st.success(msg)
 
     salary_basis = st.radio(
         "Bachat me driver salary kaunsi count ho?", ["Expected", "Paid"],
@@ -640,14 +718,11 @@ def _all_buses_view(accessible):
 
     # ── ✏️ Editable kharche ──
     st.markdown("#### ✏️ Kharche edit karo")
-    ec1, ec2 = st.columns([5, 1])
-    with ec1:
-        st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit kar sakte ho — "
-                   "cards, final table, charts aur PDF sab isi ke hisaab se update honge. (DB me save nahi hota)")
-    with ec2:
-        if st.button("↩️ Reset edits", key="brall_reset", width='stretch'):
-            st.session_state["brall_ver"] = ver + 1
-            st.rerun()
+    st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — cards, final table, "
+               "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao.")
+    if saved:
+        st.caption(f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}")
+    btn_row = st.container()
 
     edited = st.data_editor(
         base, hide_index=True, width='stretch', key=f"brall_editor_{ckey}_{ver}",
@@ -661,6 +736,54 @@ def _all_buses_view(accessible):
     df["Total Expense"] = df["Fuel Cost"] + df["Vehicle Expenses"] + df["Other Expense"] + df[sal_col]
     df["Bachat"] = df["Final Payment"] - df["Total Expense"]
     tot = df.drop(columns=["Bus"]).sum()
+
+    with btn_row:
+        bb1, bb2, bb3 = st.columns(3)
+        save_clicked = bb1.button("💾 Save edits", key="brall_save", type="primary", width='stretch')
+        undo_clicked = bb2.button("↩️ Undo (unsaved)", key="brall_undo", width='stretch')
+        del_clicked = bb3.button("🗑️ Saved edits hatao", key="brall_del", width='stretch', disabled=not saved)
+
+    if undo_clicked:
+        st.session_state["brall_ver"] = ver + 1
+        st.rerun()
+
+    if save_clicked:
+        # sirf wahi buses save hongi jinke values calculated values se alag hain
+        comp_i = computed.set_index("Bus")[_EDIT_COLS].astype(float)
+        ed_i = df.set_index("Bus")[_EDIT_COLS].astype(float)
+        changed = ((ed_i - comp_i).abs() > 0.5).any(axis=1).values
+        changed_buses = list(ed_i.index[changed])
+        rows = [{"bus_number": bus, **{dbc: float(ed_i.loc[bus, col]) for dbc, col in _ADJ_MAP.items()}}
+                for bus in changed_buses]
+        stale = [b for b in saved if b not in changed_buses]   # wapas calculated jaisa kar diya -> saved row hatao
+        try:
+            if rows:
+                _retry(save_bus_report_adjustments, year, month, period, rows)
+            if stale:
+                _retry(delete_bus_report_adjustments, year, month, period, stale)
+        except Exception as e:
+            st.error(f"❌ Save nahi hua: {e}")
+        else:
+            st.session_state[skey] = {
+                r["bus_number"]: {k: v for k, v in r.items() if k != "bus_number"} for r in rows
+            }
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = (
+                f"✅ {len(rows)} bus ke edits save ho gaye." if rows
+                else "ℹ️ Calculated values se koi change nahi hai (saved edits hata diye)."
+            )
+            st.rerun()
+
+    if del_clicked:
+        try:
+            _retry(delete_bus_report_adjustments, year, month, period, list(saved.keys()))
+        except Exception as e:
+            st.error(f"❌ Delete nahi hua: {e}")
+        else:
+            st.session_state[skey] = {}
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = "🗑️ Saved edits hata diye — calculated values wapas aa gayi."
+            st.rerun()
 
     with cards:
         a, b, c, d = st.columns(4)
@@ -683,6 +806,7 @@ def _all_buses_view(accessible):
     # ── 📈 Charts ──
     st.markdown("#### 📈 Charts")
     ch = df.set_index("Bus")
+    insights = _chart_insights(ch, sal_col, salary_basis, tot)
     km = ch["Actual KM"].where(ch["Actual KM"] > 0)
     fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
 
@@ -690,14 +814,17 @@ def _all_buses_view(accessible):
     with g1:
         st.markdown("**Payment vs Expense vs Bachat**")
         st.bar_chart(ch[["Final Payment", "Total Expense", "Bachat"]], stack=False)
+        st.caption(insights[0])
     with g2:
         st.markdown("**Expense breakdown (bus-wise)**")
         st.bar_chart(ch[["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col]])
+        st.caption(insights[1])
 
     g3, g4 = st.columns(2)
     with g3:
         st.markdown("**Bachat (bus-wise)**")
         st.bar_chart(ch[["Bachat"]])
+        st.caption(insights[2])
     with g4:
         st.markdown("**Total expense split**")
         split = pd.DataFrame({
@@ -712,6 +839,7 @@ def _all_buses_view(accessible):
                 theta="Amount:Q", color=alt.Color("Category:N"), tooltip=["Category", "Amount"],
             )
             st.altair_chart(donut, width='stretch')
+            st.caption(insights[3])
 
     g5, g6 = st.columns(2)
     with g5:
@@ -722,9 +850,11 @@ def _all_buses_view(accessible):
             "Bachat/KM": ch["Bachat"] / km,
         }).fillna(0).round(2)
         st.bar_chart(perkm, stack=False)
+        st.caption(insights[4])
     with g6:
         st.markdown("**Bachat % of Final Payment**")
         st.bar_chart(pd.DataFrame({"Bachat %": (ch["Bachat"] / fp * 100)}).fillna(0).round(1))
+        st.caption(insights[5])
 
     # ── Best / worst bus ──
     best, worst = df.loc[df["Bachat"].idxmax()], df.loc[df["Bachat"].idxmin()]
@@ -744,7 +874,7 @@ def _all_buses_view(accessible):
     with dl1:
         st.download_button(
             "📥 Download PDF (summary + table + charts)",
-            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs),
+            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs, insights),
             file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
         )
     with dl2:
