@@ -1,3 +1,4 @@
+import io
 import time
 import streamlit as st
 import pandas as pd
@@ -424,9 +425,78 @@ def _fmt_num_table(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
+    """All Buses ke 6 charts ko matplotlib se PNG bytes me banata hai
+    (PDF me embed karne ke liye). matplotlib install na ho to [] return."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return []
+
+    def _png(fig):
+        buf = io.BytesIO()
+        fig.tight_layout()
+        fig.savefig(buf, format="png", dpi=150)
+        plt.close(fig)
+        return buf.getvalue()
+
+    def _bars(title, frame, colors, stacked=False):
+        fig, ax = plt.subplots(figsize=(6.4, 3.2))
+        frame.plot(kind="bar", ax=ax, color=colors, width=0.8, rot=0, stacked=stacked)
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("")
+        ax.axhline(0, color="black", linewidth=0.6)
+        ax.legend(fontsize=7)
+        return _png(fig)
+
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    imgs = []
+
+    imgs.append(_bars("Payment vs Expense vs Bachat", ch[["Final Payment", "Total Expense", "Bachat"]],
+                      ["#2E86AB", "#C0392B", "#27AE60"]))
+    imgs.append(_bars("Expense breakdown (bus-wise)",
+                      ch[["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col]],
+                      ["#E67E22", "#8E44AD", "#7F8C8D", "#2980B9"], stacked=True))
+
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    vals = ch["Bachat"]
+    ax.bar(ch.index.astype(str), vals, color=["#27AE60" if v >= 0 else "#C0392B" for v in vals])
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.set_title("Bachat (bus-wise)", fontsize=10)
+    imgs.append(_png(fig))
+
+    split = {
+        "Fuel": tot["Fuel Cost"], "Vehicle Expenses": tot["Vehicle Expenses"],
+        "Other Expense": tot["Other Expense"], f"Driver Salary ({salary_basis})": tot[sal_col],
+    }
+    split = {k: v for k, v in split.items() if v > 0}
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    if split:
+        ax.pie(list(split.values()), labels=list(split.keys()), autopct="%1.0f%%",
+               wedgeprops=dict(width=0.45), textprops={"fontsize": 7})
+    ax.set_title("Total expense split", fontsize=10)
+    imgs.append(_png(fig))
+
+    perkm = pd.DataFrame({
+        "Income/KM": ch["Income"] / km, "Expense/KM": ch["Total Expense"] / km, "Bachat/KM": ch["Bachat"] / km,
+    }).fillna(0)
+    imgs.append(_bars("Per KM: Income / Expense / Bachat (Rs/km)", perkm, ["#2E86AB", "#C0392B", "#27AE60"]))
+
+    pct = (ch["Bachat"] / fp * 100).fillna(0)
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    ax.bar(ch.index.astype(str), pct, color=["#27AE60" if v >= 0 else "#C0392B" for v in pct])
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.set_title("Bachat % of Final Payment", fontsize=10)
+    imgs.append(_png(fig))
+    return imgs
+
+
 def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
-                            tot: pd.Series, salary_basis: str) -> bytes:
-    """All Buses ka final table + summary ek landscape PDF me."""
+                            tot: pd.Series, salary_basis: str, chart_imgs: list = None) -> bytes:
+    """All Buses ka summary + final table + saare charts ek landscape PDF me."""
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=10)
@@ -480,6 +550,26 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
     pdf.cell(0, 6, _safe_pdf_text(
         f"Bachat = Final Payment - Total Expense (Fuel + Vehicle Exp + Other Exp + Driver Salary [{salary_basis}])"
     ), ln=True)
+
+    if chart_imgs:
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(139, 58, 58)
+        pdf.cell(0, 8, "Charts", ln=True)
+        pdf.set_text_color(0, 0, 0)
+        gap = 6
+        cw = (pdf.w - 2 * pdf.l_margin - gap) / 2
+        chh = cw * 0.5
+        y = pdf.get_y() + 2
+        for i, img in enumerate(chart_imgs):
+            col = i % 2
+            if col == 0:
+                if i > 0:
+                    y += chh + 4
+                if y + chh > pdf.h - 10:
+                    pdf.add_page()
+                    y = pdf.t_margin
+            pdf.image(io.BytesIO(img), x=pdf.l_margin + col * (cw + gap), y=y, w=cw)
     return bytes(pdf.output())
 
 
@@ -647,11 +737,14 @@ def _all_buses_view(accessible):
     # ── 📥 Downloads (sabse last me) ──
     st.markdown("<br>", unsafe_allow_html=True)
     fname = f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}"
+    chart_imgs = _build_chart_images(ch, sal_col, salary_basis, tot)
+    if not chart_imgs:
+        st.caption("⚠️ PDF me charts ke liye requirements.txt me `matplotlib` add karo.")
     dl1, dl2 = st.columns(2)
     with dl1:
         st.download_button(
-            "📥 Download PDF (final table + summary)",
-            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis),
+            "📥 Download PDF (summary + table + charts)",
+            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs),
             file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
         )
     with dl2:
