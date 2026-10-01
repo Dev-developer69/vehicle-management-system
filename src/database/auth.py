@@ -43,10 +43,10 @@ def _delete_session_token(token: str) -> None:
     try:
         supabase.table("user_sessions").delete().eq("token", token).execute()
     except Exception:
-        pass  # session already gone ya DB error — logout ko block nahi karna
+        pass  
 
 
-import time  # ✅ add this import at the top of auth.py
+import time  
 
 MAX_COOKIE_WAIT_RETRIES = 3
 
@@ -210,6 +210,27 @@ def get_maintenance_access() -> bool:
         .execute()
     if res.data:
         return bool(res.data[0].get("maintenance_access", False))
+    return False
+
+
+def get_bus_report_access() -> bool:
+    """Current user ko Bus Report access hai ya nahi.
+    NOTE: 'bus_report_access' = user_roles table me Bus Report wale checkbox
+    ka column. Agar DB me naam alag hai to neeche select() aur get() dono me
+    wahi naam likho."""
+    user = st.session_state.get("user")
+    if not user:
+        return False
+    # Admin/Manager ko hamesha access
+    if is_admin_or_manager():
+        return True
+    # Subordinate — DB se fetch karo
+    res = supabase.table("user_roles") \
+        .select("bus_report_access") \
+        .eq("user_id", user.id) \
+        .execute()
+    if res.data:
+        return bool(res.data[0].get("bus_report_access", False))
     return False
 
 # ──────────────────────────────────────────────
