@@ -1120,3 +1120,49 @@ def get_all_fuel_fills(bus_number: str) -> pd.DataFrame:
     res = supabase.table("fuel_fills").select("*").eq("bus_number", bus_number).order("date").order("created_at").execute()
     return _to_df(res.data or [], {"date": "Date", "quantity": "Quantity", "rate": "Rate", "amount": "Amount"},
                   ["id", "Date", "Quantity", "Rate", "Amount"])
+
+# ──────────────────────────────────────────────────────────────
+# db.py ke END me paste karo (supabase client wahi jo baaki functions use karte hain).
+# Table: public.bus_report_adjustments  — unique (bus_number, year, month, period)
+# ──────────────────────────────────────────────────────────────
+_ADJ_COLS = ["fuel_cost", "vehicle_expenses", "other_expense",
+             "driver_salary_expected", "driver_salary_paid"]
+
+
+def get_bus_report_adjustments(year: int, month: int, period: str) -> dict:
+    """All Buses report ke saved edits: {bus_number: {fuel_cost: .., vehicle_expenses: .., ...}}"""
+    res = (supabase.table("bus_report_adjustments")
+           .select("bus_number, " + ", ".join(_ADJ_COLS))
+           .eq("year", int(year)).eq("month", int(month)).eq("period", period)
+           .execute())
+    return {
+        r["bus_number"]: {c: float(r.get(c) or 0) for c in _ADJ_COLS}
+        for r in (res.data or [])
+    }
+
+
+def save_bus_report_adjustments(year: int, month: int, period: str, rows: list) -> None:
+    """rows = [{"bus_number": "7389", "fuel_cost": .., "vehicle_expenses": .., ...}, ...]
+    Upsert: (bus_number, year, month, period) pe purani row update hoti hai, nayi nahi banti."""
+    if not rows:
+        return
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    payload = [{
+        "bus_number": r["bus_number"], "year": int(year), "month": int(month), "period": period,
+        **{c: float(r.get(c) or 0) for c in _ADJ_COLS},
+        "updated_at": now,
+    } for r in rows]
+    supabase.table("bus_report_adjustments").upsert(
+        payload, on_conflict="bus_number,year,month,period"
+    ).execute()
+
+
+def delete_bus_report_adjustments(year: int, month: int, period: str, bus_numbers: list) -> None:
+    """Diye gaye buses ke saved edits hata deta hai (calculated values wapas aa jaati hain)."""
+    if not bus_numbers:
+        return
+    (supabase.table("bus_report_adjustments").delete()
+     .eq("year", int(year)).eq("month", int(month)).eq("period", period)
+     .in_("bus_number", list(bus_numbers))
+     .execute())
