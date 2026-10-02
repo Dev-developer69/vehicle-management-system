@@ -88,7 +88,7 @@ def _compute_final_payment(bus_number: str, total_income: float, total_actual_km
         raw = total_income - (total_actual_km * cfg["rate"]) - PERIOD_TAX
         tax_pct = 0.01
     else:
-        ipkm = (total_income - PERIOD_TAX) / total_actual_km if total_actual_km > 0 else 0
+        ipkm = round((total_income - PERIOD_TAX) / total_actual_km, 2) if total_actual_km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
         if ipkm < cfg["ipkm_threshold"]:
             raw = (ipkm - cfg["ipkm_deduction"]) * total_actual_km
         else:
