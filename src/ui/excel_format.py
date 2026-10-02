@@ -33,6 +33,28 @@ def fuel_label(bus_number: str) -> str:
 
 
 # ──────────────────────────────────────────────
+# ✅ HELPER: Load Factor (LF) — sabhi buses ke liye same (capacity 53, driver
+# mila kar). Official payment statement se verify kiya hua formula:
+#     LF = (Income ÷ Actual KM) ÷ 0.676      (% me, 2 decimal)
+# Jis din KM ya Income 0/khali ho (On Leave, bus nahi chali), LF khali rehta hai.
+# TOTAL row ka LF = Total Income ÷ Total Actual KM ÷ 0.676 (KM-weighted).
+# ──────────────────────────────────────────────
+LF_DIVISOR = 0.676
+
+
+def _load_factor(income, actual_km):
+    if income is None or actual_km is None or pd.isna(income) or pd.isna(actual_km):
+        return None
+    try:
+        income, actual_km = float(income), float(actual_km)
+    except (TypeError, ValueError):
+        return None
+    if actual_km <= 0 or income <= 0:
+        return None
+    return round(income / actual_km / LF_DIVISOR, 2)
+
+
+# ──────────────────────────────────────────────
 # HELPER: Vibrant, eye-catching HTML table — teal→purple gradient header,
 # soft glow border, glowing gradient TOTAL row (Driver Report jaisi hi style,
 # app-wide consistent look ke liye). st.dataframe ke bajaye yahi use karo.
@@ -87,6 +109,8 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
     merged (rowspan) into a single SUMMED value, Excel-style — every other
     column stays per-row/unchanged. Multiple non-overlapping groups (of any
     size) supported at once.
+    ✅ LF column (agar display_df me ho) bhi merge hota hai — group ke TOTAL
+    Income / TOTAL Actual KM se nikla hua ek hi LF.
     Original row order (jaisa display_df me hai, e.g. descending date) ko
     zyada se zyada preserve karta hai — group ke members already adjacent
     hote hain to kuch nahi hilta, warna sirf unhi rows ko ek saath la kar
@@ -123,6 +147,7 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
         date_vals = [r["Date"] for r in extracted]
         col_vals  = {c: [pd.to_numeric(r.get(c), errors="coerce") for r in extracted] for c in MERGE_COLS}
         col_sums  = {c: sum(v for v in col_vals[c] if pd.notna(v)) for c in MERGE_COLS}
+        group_lf  = _load_factor(col_sums["Income"], col_sums["Actual KM"])  # ✅ LF — group ke totals se
 
         lines = [
             f"{d} — Sch {sch:.0f} / Actual {act:.0f} / Income {inc:,.0f}"
@@ -133,10 +158,11 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
         lines.append(
             f"Total — Sch {col_sums['Scheduled KM']:.0f} / Actual {col_sums['Actual KM']:.0f} "
             f"/ Income {col_sums['Income']:,.0f}"
+            + (f" / LF {group_lf:.2f}" if group_lf is not None else "")
         )
         tooltip = "\n".join(lines)
 
-        rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip}
+        rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip, "lf": group_lf}
         group_breakdowns.append({
             "label": " + ".join(date_vals),
             "rows": [
@@ -145,7 +171,7 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
                     date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"]
                 )
             ],
-            "total": {"Date": "TOTAL", **col_sums},
+            "total": {"Date": "TOTAL", **col_sums, "LF": group_lf},
         })
         for i in range(insert_at + 1, insert_at + len(extracted)):
             skip_at.add(i)
@@ -178,6 +204,16 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
                     f"vertical-align:middle;background:{row_bg};color:#eee;cursor:help;'>{val:,.0f}</td>"
                 )
             elif c in MERGE_COLS and i in skip_at:
+                continue  # rowspan se cover ho gaya
+            elif c == "LF" and i in rowspan_at:
+                # ✅ LF — group ke total Income/KM se, merged cell
+                info = rowspan_at[i]
+                lf_txt = "" if info["lf"] is None else f"{info['lf']:.2f}"
+                html.append(
+                    f"<td rowspan='{info['span']}' style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;text-align:center;"
+                    f"vertical-align:middle;background:{row_bg};color:#eee;'>{lf_txt}</td>"
+                )
+            elif c == "LF" and i in skip_at:
                 continue  # rowspan se cover ho gaya
             else:
                 cell_val = r.get(c, "")
@@ -237,6 +273,12 @@ def build_total_row(df: pd.DataFrame, numeric_cols: list, label_col: str = "Driv
         elif col == "Avg":
             valid = pd.to_numeric(df["Avg"], errors="coerce").dropna()
             total[col] = round(float(valid.mean()), 2) if not valid.empty else 0.0
+        elif col == "LF":
+            # ✅ LF ka total sum nahi hota — Total Income ÷ Total Actual KM ÷ 0.676
+            _inc = pd.to_numeric(df["Income"], errors="coerce").fillna(0).sum()
+            _km  = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
+            _lf  = _load_factor(_inc, _km)
+            total[col] = _lf if _lf is not None else ""
         elif col in numeric_cols:
             total[col] = round(float(pd.to_numeric(df[col], errors="coerce").sum()), 3)
         else:
@@ -1045,6 +1087,15 @@ def editable_grid(bus_number: str):
                                   "Scheduled KM", "Actual KM", "Diesel", "Diesel KM",
                                   "Avg", "Income", "Remark", "Next"]]
 
+        # ── ✅ LF (Load Factor) — Income ke baad wala column. Har row ke liye
+        # (Income ÷ Actual KM) ÷ 0.676; jis din bus nahi chali / income 0 ho,
+        # khali. Combined groups ka LF neeche active_groups ke baad group-total
+        # se override hota hai. ──
+        display_df.insert(
+            display_df.columns.get_loc("Income") + 1, "LF",
+            [_load_factor(_inc, _km) for _inc, _km in zip(display_df["Income"], display_df["Actual KM"])],
+        )
+
         # ── ✅ Split-duty override — jis date ka split-duty entry hai, uska
         # Driver Name / Conductor Name column yahan grid mein khud "Naam1
         # (KM1) / Naam2 (KM2)" format mein dikhega, seedha DB se — manual
@@ -1086,6 +1137,23 @@ def editable_grid(bus_number: str):
             g for g in st.session_state[combine_key]
             if all(d in date_options for d in g["dates"])
         ]
+
+        # ── ✅ LF — combined group ke liye: group ke total Income ÷ total Actual KM
+        # se ek hi LF, group ki pehli member row pe; baaki member rows pe khali
+        # (taaki PDF me raw per-date split se galat LF na dikhe; HTML table me
+        # ye LF cell waise bhi merge ho jaata hai). ──
+        _lf_claimed = set()
+        for _g in active_groups:
+            if any(_d in _lf_claimed for _d in _g["dates"]):
+                continue  # overlapping/duplicate group — skip
+            _lf_claimed.update(_g["dates"])
+            _m = display_df["Date"].isin(_g["dates"])
+            if not _m.any():
+                continue
+            _g_inc = pd.to_numeric(display_df.loc[_m, "Income"], errors="coerce").fillna(0).sum()
+            _g_km  = pd.to_numeric(display_df.loc[_m, "Actual KM"], errors="coerce").fillna(0).sum()
+            display_df.loc[_m, "LF"] = float("nan")
+            display_df.loc[display_df.index[_m][0], "LF"] = _load_factor(_g_inc, _g_km)
 
         # Overlapping/duplicate groups detect karo (jaise purani testing se stale entries)
         # — inhi ki wajah se table half-broken dikhti thi, ab UI me clearly flag karte hain.
@@ -1163,6 +1231,7 @@ def editable_grid(bus_number: str):
                             ]
                             detail_rows.append({
                                 "Date": "TOTAL", "Scheduled KM": sch_sum, "Actual KM": act_sum, "Income": inc_sum,
+                                "LF": _load_factor(inc_sum, act_sum),
                             })
                             _render_html_table(pd.DataFrame(detail_rows))
 
