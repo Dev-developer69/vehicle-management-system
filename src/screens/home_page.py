@@ -3,8 +3,7 @@ from src.database.config import supabase
 from src.ui.home_base_layout import home_layout, image_backgroung
 from src.database.auth import (
     is_admin_or_manager, get_product_access_flags, get_maintenance_access,
-    get_bus_report_access,  
-    is_view_only,  
+    get_bus_report_access,
 )
 
 def home_page():
@@ -24,20 +23,18 @@ def home_page():
             st.session_state['login_state'] = 'driver_record'
             st.rerun()
     with col3:
-        if not is_view_only() and st.button("Expenses", type='secondary', key='btn3', width='stretch',
+        if st.button("Expenses", type='secondary', key='btn3', width='stretch',
                      icon=':material/payments:', icon_position='right'):
             st.session_state['login_state'] = 'expenses'
             st.rerun()
     st.divider()
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
-        # ✅ Admin/Manager — hamesha dikhega
         if is_admin_or_manager():
             if st.button("👥 Access Manager", type='primary', key='btn_access_mgr', width='stretch'):
                 st.session_state['login_state'] = 'access_manager'
                 st.rerun()
-        # ✅ Admin/Manager — hamesha
-        # Subordinate — sirf tab jab products_access = TRUE ho
+
         if is_admin_or_manager():
             show_products = True
         else:
@@ -53,11 +50,15 @@ def home_page():
                 st.session_state['login_state'] = 'maintenance'
                 st.rerun()
 
-        # ✅ Bus Report — admin/manager ko hamesha, subordinate ko tab jab
-        # user_roles me bus report access TRUE ho (pehle sirf admin/manager tha)
         if get_bus_report_access():
             if st.button("🚌 Bus Report", type='primary', key='btn_bus_report', width='stretch'):
                 st.session_state['login_state'] = 'bus_report'
+                st.rerun()
+
+        # ✅ NEW — KM Loss Analysis (sirf admin/manager, kyunki income/loss data hai)
+        if is_admin_or_manager():
+            if st.button("📉 KM Loss Analysis", type='primary', key='btn_km_loss', width='stretch'):
+                st.session_state['login_state'] = 'km_loss'
                 st.rerun()
 
     st.markdown("""
