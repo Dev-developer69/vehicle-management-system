@@ -43,10 +43,10 @@ def _delete_session_token(token: str) -> None:
     try:
         supabase.table("user_sessions").delete().eq("token", token).execute()
     except Exception:
-        pass  
+        pass  # session already gone ya DB error — logout ko block nahi karna
 
 
-import time  
+import time  # ✅ add this import at the top of auth.py
 
 MAX_COOKIE_WAIT_RETRIES = 3
 
@@ -104,6 +104,7 @@ def restore_session_from_cookie() -> None:
     })()
     st.session_state["access_token"] = token
     st.session_state.pop("role", None)
+    st.session_state.pop("view_only", None)
 
 def perform_logout() -> None:
 
@@ -115,7 +116,7 @@ def perform_logout() -> None:
         supabase.auth.sign_out()
     except Exception:
         pass
-    for key in ["user", "access_token", "login_state", "role"]:
+    for key in ["user", "access_token", "login_state", "role", "view_only"]:
         st.session_state.pop(key, None)
     st.rerun()
 
@@ -156,6 +157,39 @@ def get_accessible_vehicles() -> list:
 
 def is_admin_or_manager() -> bool:
     return get_current_role() in ("admin", "manager")
+
+
+# ──────────────────────────────────────────────
+# ✅ VIEW-ONLY USER (poore app ke liye) — user_roles.view_only = TRUE.
+# Aisa user sirf dekh sakta hai: koi edit/save/delete nahi, aur paisa wale
+# parts (income, payment, expenses, salary, bachat) nahi dikhte.
+# Admin/Manager kabhi view-only nahi hote. Har page me bas
+#     if is_view_only(): ...      ya      if can_see_finance(): ...
+# lagao — role ka logic yahin ek jagah hai.
+# ──────────────────────────────────────────────
+def is_view_only() -> bool:
+    user = st.session_state.get("user")
+    if not user:
+        return False
+    if is_admin_or_manager():
+        return False
+    cached = st.session_state.get("view_only")
+    if cached is not None:
+        return cached
+    try:
+        res = supabase.table("user_roles").select("view_only").eq("user_id", user.id).execute()
+        flag = bool(res.data[0].get("view_only", False)) if res.data else False
+    except Exception as e:
+        # column abhi bana hi nahi (SQL nahi chali) -> purana behaviour (koi lock-out nahi).
+        # Koi aur DB error -> safe side: view-only maan lo (cache nahi karte, agla rerun phir try karega).
+        return False if "view_only" in str(e) else True
+    st.session_state["view_only"] = flag
+    return flag
+
+
+def can_see_finance() -> bool:
+    """Income / Payment / Expenses / Salary / Bachat dekh sakta hai ya nahi."""
+    return not is_view_only()
 
 
 def get_product_access_flags() -> dict:
@@ -224,6 +258,9 @@ def get_bus_report_access() -> bool:
     # Admin/Manager ko hamesha access
     if is_admin_or_manager():
         return True
+    # View-only user ko Bus Report (income/bachat) nahi dikhta
+    if is_view_only():
+        return False
     # Subordinate — DB se fetch karo
     res = supabase.table("user_roles") \
         .select("bus_report_access") \
@@ -304,6 +341,7 @@ def login_page():
                     st.session_state["access_token"] = res.session.access_token
                     st.session_state["login_state"]  = None
                     st.session_state.pop("role", None)
+                    st.session_state.pop("view_only", None)
 
                     # ✅ Persistent cookie session — page reload ya browser
                     # dobara kholne par bhi login state bana rahega, jab tak
