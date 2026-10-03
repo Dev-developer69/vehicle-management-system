@@ -24,6 +24,7 @@ from src.database.db import (
     get_duty_splits, save_duty_split, delete_duty_split,
     get_drivers_for_buses, check_driver_clash,  # ✅ added: driver dropdown + clash check
 )
+from src.database.auth import is_view_only  # ✅ view-only user ke liye
 
 # ──────────────────────────────────────────────
 # HELPER: Diesel vs CNG label (AT7389 is CNG)
@@ -59,18 +60,22 @@ def _load_factor(income, actual_km):
 # soft glow border, glowing gradient TOTAL row (Driver Report jaisi hi style,
 # app-wide consistent look ke liye). st.dataframe ke bajaye yahi use karo.
 # ──────────────────────────────────────────────
-def _render_html_table(df: pd.DataFrame, total_row: dict = None):
+def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool = False):
+    # compact=True -> chhota padding/font (jyada columns wali tables ke liye, jaise Bus Report)
+    th_pad = "8px 6px" if compact else "12px 10px"
+    td_pad = "6px" if compact else "10px"
+    fs     = "0.8rem" if compact else "0.88rem"
     cols = list(df.columns)
     html = [
         "<div style='overflow-x:auto;border-radius:14px;"
         "border:1px solid rgba(123,140,255,0.35);"
         "box-shadow:0 4px 24px rgba(20,160,133,0.15), 0 0 0 1px rgba(255,255,255,0.03) inset;'>"
-        "<table style='width:100%;border-collapse:collapse;color:#f0f0f0;font-size:0.88rem;'>"
+        f"<table style='width:100%;border-collapse:collapse;color:#f0f0f0;font-size:{fs};'>"
     ]
     html.append("<thead><tr>")
     for c in cols:
         html.append(
-            f"<th style='padding:12px 10px;text-align:left;white-space:nowrap;"
+            f"<th style='padding:{th_pad};text-align:left;white-space:nowrap;"
             f"background:linear-gradient(90deg,#14A085,#7B8CFF);color:#fff;"
             f"font-weight:700;letter-spacing:0.3px;'>{c}</th>"
         )
@@ -83,7 +88,7 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None):
             val = r.get(c, "")
             val = "" if pd.isna(val) else val
             html.append(
-                f"<td style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;"
+                f"<td style='border-bottom:1px solid rgba(123,140,255,0.12);padding:{td_pad};"
                 f"white-space:nowrap;background:{row_bg};color:#eee;'>{val}</td>"
             )
         html.append("</tr>")
@@ -93,7 +98,7 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None):
         for c in cols:
             val = total_row.get(c, "")
             html.append(
-                f"<td style='padding:12px 10px;white-space:nowrap;"
+                f"<td style='padding:{th_pad};white-space:nowrap;"
                 f"color:#FFD700;font-weight:800;font-size:0.95rem;"
                 f"text-shadow:0 0 8px rgba(255,215,0,0.35);'>{val}</td>"
             )
@@ -467,9 +472,72 @@ def _split_duty_section(bus_number: str, date_options: list):
 
 
 # ──────────────────────────────────────────────
+# ✅ VIEW-ONLY Vehicle Records — sirf dekhna: koi entry/edit/delete/combine/
+# split nahi; Income, LF, Payment Summary aur PDF nahi (paisa wale parts).
+# ──────────────────────────────────────────────
+def _view_only_records(bus_number: str):
+    st.markdown(f"### Vehicle Records {bus_number} 🚐")
+    st.caption("👁️ View-only mode — data edit nahi ho sakta, aur income/payment is account me nahi dikhta.")
+
+    fetch_key = f"vo_fetched_{bus_number}"
+    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
+    with col_year:
+        year = year_selectbox(key=f"vo_year_{bus_number}")
+    with col1:
+        month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
+                             format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"vo_month_{bus_number}")
+    with col2:
+        default_half = "1-15" if date.today().day <= 15 else "16-31"
+        half = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
+                        horizontal=True, key=f"vo_half_{bus_number}")
+    with col3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("🔄 Load", key=f"vo_refresh_{bus_number}", width='stretch'):
+            st.session_state.pop(fetch_key, None)
+            st.rerun()
+
+    if fetch_key not in st.session_state:
+        st.session_state[fetch_key] = get_vehicle_records(bus_number)
+    fetched_df = st.session_state[fetch_key]
+    if fetched_df.empty:
+        st.info("No records found.")
+        return
+
+    df = fetched_df.copy()
+    df["Date"] = pd.to_datetime(df["Date"])
+    if "Next" not in df.columns:
+        df["Next"] = False
+    start, end           = _get_date_range(year, month, half)
+    prev_start, prev_end = shift_period_back(year, month, half)
+    normal_mask  = (df["Date"] >= start) & (df["Date"] <= end) & (df["Next"] == False)
+    shifted_mask = (df["Date"] >= prev_start) & (df["Date"] <= prev_end) & (df["Next"] == True)
+    df = df[normal_mask | shifted_mask].copy()
+    df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
+    if "Diesel KM" not in df.columns:
+        df["Diesel KM"] = 0
+    df["Avg"] = (
+        pd.to_numeric(df["Diesel KM"], errors="coerce") /
+        pd.to_numeric(df["Diesel"], errors="coerce").replace(0, float("nan"))
+    ).round(2)
+    if "Remark" not in df.columns:
+        df["Remark"] = ""
+    # ❌ Income / LF / payment — jaan-boojh ke columns me shamil nahi
+    df = df[["Date", "Status", "Driver Name", "Conductor Name", "Scheduled KM", "Actual KM",
+             "Diesel", "Diesel KM", "Avg", "Remark", "Next"]]
+
+    _render_html_table(df)
+    total_row = build_total_row(df, ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg"], label_col="Driver Name")
+    _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=total_row.iloc[0].to_dict())
+
+
+# ──────────────────────────────────────────────
 # 1. VEHICLE RECORDS
 # ──────────────────────────────────────────────
 def editable_grid(bus_number: str):
+    if is_view_only():
+        _view_only_records(bus_number)
+        return
+
     numeric_cols = ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg", "Income"]
     key          = f"grid_{bus_number}"
     fetch_key    = f"fetched_{bus_number}"
