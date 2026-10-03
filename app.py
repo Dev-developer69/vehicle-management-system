@@ -28,8 +28,9 @@ from src.database.auth import (
     login_page, is_logged_in, get_current_role,
     get_accessible_vehicles, is_admin_or_manager,
     get_maintenance_access,
-    get_bus_report_access,  
-    restore_session_from_cookie, perform_logout,  
+    get_bus_report_access,  # ✅ NEW — Bus Report access flag (user_roles)
+    is_view_only,  # ✅ NEW — view-only user (paisa wale parts + edit band)
+    restore_session_from_cookie, perform_logout,  # ✅ NEW — persistent login
 )
 from src.database.config import supabase
 from src.screens.home_page import home_page
@@ -61,7 +62,7 @@ def render_sidebar():
             st.session_state['login_state'] = None
             st.rerun()
 
-        if st.button("💬 Data Assistant", key="sb_chat_assistant", use_container_width=True):
+        if not is_view_only() and st.button("💬 Data Assistant", key="sb_chat_assistant", use_container_width=True):
             chat_assistant_dialog()
 
         st.divider()
@@ -73,6 +74,8 @@ def render_sidebar():
 
 
 def inject_floating_chat_button():
+    if is_view_only():   # Data Assistant income/bachat bata sakta hai — view-only user ko nahi
+        return
     st.markdown("""
         <style>
         div.st-key-floating_chat_container {
@@ -102,11 +105,20 @@ def inject_floating_chat_button():
             chat_assistant_dialog()
 
 
+# ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
+FINANCE_ONLY_PAGES = {
+    'expenses', 'bus_report', 'access_manager',
+    '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
+}
+
+
 def main():
     if 'login_state' not in st.session_state:
         st.session_state['login_state'] = None
 
-
+    # ✅ Sabse pehle — agar browser cookie me valid session-token mila,
+    # is_logged_in() check se PEHLE hi session_state["user"] restore ho
+    # jaata hai, taaki page reload par login screen na dikhe.
     restore_session_from_cookie()
 
     if not is_logged_in():
@@ -117,6 +129,11 @@ def main():
     render_sidebar()
     inject_sidebar_shortcut()
     inject_floating_chat_button()
+
+    # ✅ View-only user: paisa wale pages direct open na ho sakein (button hide hone ke baad bhi)
+    if is_view_only() and st.session_state['login_state'] in FINANCE_ONLY_PAGES:
+        st.error("❌ Access denied..")
+        return
 
     # ── Routing ──
     match st.session_state['login_state']:
@@ -201,7 +218,8 @@ def main():
             else:
                 st.error("❌ Access denied..")
         case 'bus_report':
-            
+            # ✅ pehle sirf is_admin_or_manager() tha — ab user_roles ka
+            # bus report access flag bhi check hota hai (subordinate ke liye)
             if get_bus_report_access():
                 bus_report_view()
             else:
