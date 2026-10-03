@@ -1676,25 +1676,53 @@ def diesel_view(bus_number: str = ""):
 
     # ── ✅ Naya fill add karo — ek din mein jitni baar chaho fill kar sakte ho ──
     st.markdown(f"#### ➕ Add {fuel} Fill")
-    fc1, fc2, fc3, fc4 = st.columns([2, 2, 2, 1])
+    # reset counter — Add ke baad Amount/Qty inputs khali ho jaate hain (warna purana Amount
+    # agle fill ki quantity ko override kar deta)
+    _rk_key = f"fill_rk_{bus_number}"
+    _rk     = st.session_state.get(_rk_key, 0)
+
+    fc1, fc2, fc3, fc4, fc5 = st.columns([2, 2, 2, 2, 1])
     with fc1:
         fill_date = st.date_input("Date", value=date.today(), key=f"fill_date_{bus_number}")
     with fc2:
-        fill_qty = st.number_input(f"{fuel} (L)", min_value=0.0, step=0.01, format="%.2f",
-                                    key=f"fill_qty_{bus_number}")
+        fill_amount = st.number_input("Amount (₹)", min_value=0.0, step=100.0, format="%.2f",
+                                       help=f"Rupye bharoge to {fuel} apne aap = Amount ÷ Rate se nikal jayega",
+                                       key=f"fill_amt_{bus_number}_{_rk}")
     with fc3:
+        fill_qty = st.number_input(f"{fuel} (L)", min_value=0.0, step=0.01, format="%.2f",
+                                    key=f"fill_qty_{bus_number}_{_rk}")
+    with fc4:
         fill_rate = st.number_input("Rate (₹/L)", min_value=0.0, step=0.01, format="%.2f",
                                      value=universal_rate, key=f"fill_rate_{bus_number}")
-    with fc4:
+
+    # ✅ Amount (₹) bhara ho to quantity = Amount ÷ Rate (Amount ko priority, {fuel} (L) wali value ignore).
+    # Amount hi nahi bhara to {fuel} (L) jaisa pehle tha waisa.
+    save_qty = None
+    if fill_amount > 0:
+        if fill_rate > 0:
+            save_qty = round(fill_amount / fill_rate, 4)
+            st.caption(
+                f"💰 ₹{fill_amount:,.2f} ÷ ₹{fill_rate:.2f} = **{save_qty:.2f} {fuel}** — Add dabate hi yahi "
+                f"quantity lagegi ({fuel} (L) wali value ignore hogi)."
+            )
+        else:
+            st.caption("⚠️ Amount se quantity nikalne ke liye Rate 0 se zyada daalo.")
+    elif fill_qty > 0:
+        save_qty = fill_qty
+
+    with fc5:
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("Add", key=f"fill_add_{bus_number}", width='stretch'):
-            if fill_qty > 0:
-                save_fuel_fill(bus_number, str(fill_date), fill_qty, fill_rate)
+            if save_qty and save_qty > 0:
+                save_fuel_fill(bus_number, str(fill_date), save_qty, fill_rate)
+                st.session_state[_rk_key] = _rk + 1   # inputs reset
                 st.session_state.pop(f"fills_df_{bus_number}", None)
                 st.success("✅ Entry added!")
                 st.rerun()
+            elif fill_amount > 0:
+                st.warning("⚠️ Rate 0 se zyada daalo, tabhi Amount se quantity nikal sakti hai.")
             else:
-                st.warning(f"⚠️ {fuel} quantity 0 se zyada honi chahiye.")
+                st.warning(f"⚠️ {fuel} quantity ya Amount 0 se zyada honi chahiye.")
 
     fetch_key = f"fills_df_{bus_number}"
     if load or fetch_key not in st.session_state:
