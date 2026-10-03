@@ -56,6 +56,34 @@ def _load_factor(income, actual_km):
 
 
 # ──────────────────────────────────────────────
+# ✅ HELPER: Avg (km per L/kg) — Vehicle Records table ke "Avg" column ka rule:
+#   • Diesel KM bhara ho (>0)  -> Diesel KM ÷ Diesel   (seedha)
+#   • Diesel KM nahi bhara     -> Actual KM ÷ Diesel
+#   • Diesel 0/khali ho        -> khali
+# Combined (km-cycle) group me: group ka total Diesel KM / Actual KM aur total Diesel
+# jod kar usi rule se ek Avg (group ki pehli row pe, HTML me merged cell).
+# ──────────────────────────────────────────────
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(f) else f
+
+
+def _avg_value(diesel, diesel_km, actual_km):
+    d = _num(diesel)
+    if d is None or d <= 0:
+        return None
+    dk, ak = _num(diesel_km), _num(actual_km)
+    if dk is not None and dk > 0:
+        return round(dk / d, 2)
+    if ak is not None and ak > 0:
+        return round(ak / d, 2)
+    return None
+
+
+# ──────────────────────────────────────────────
 # HELPER: Vibrant, eye-catching HTML table — teal→purple gradient header,
 # soft glow border, glowing gradient TOTAL row (Driver Report jaisi hi style,
 # app-wide consistent look ke liye). st.dataframe ke bajaye yahi use karo.
@@ -153,6 +181,10 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
         col_vals  = {c: [pd.to_numeric(r.get(c), errors="coerce") for r in extracted] for c in MERGE_COLS}
         col_sums  = {c: sum(v for v in col_vals[c] if pd.notna(v)) for c in MERGE_COLS}
         group_lf  = _load_factor(col_sums["Income"], col_sums["Actual KM"])  # ✅ LF — group ke totals se
+        # ✅ Avg — group ka total Diesel / Diesel KM / Actual KM se (rule: _avg_value)
+        dsl_vals  = [_num(r.get("Diesel")) or 0.0 for r in extracted]
+        dkm_vals  = [_num(r.get("Diesel KM")) or 0.0 for r in extracted]
+        group_avg = _avg_value(sum(dsl_vals), sum(dkm_vals), col_sums["Actual KM"])
 
         lines = [
             f"{d} — Sch {sch:.0f} / Actual {act:.0f} / Income {inc:,.0f}"
@@ -164,19 +196,21 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
             f"Total — Sch {col_sums['Scheduled KM']:.0f} / Actual {col_sums['Actual KM']:.0f} "
             f"/ Income {col_sums['Income']:,.0f}"
             + (f" / LF {group_lf:.2f}" if group_lf is not None else "")
+            + (f" / Avg {group_avg:.2f}" if group_avg is not None else "")
         )
         tooltip = "\n".join(lines)
 
-        rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip, "lf": group_lf}
+        rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip, "lf": group_lf, "avg": group_avg}
         group_breakdowns.append({
             "label": " + ".join(date_vals),
             "rows": [
-                {"Date": d, "Scheduled KM": sch, "Actual KM": act, "Income": inc}
-                for d, sch, act, inc in zip(
-                    date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"]
+                {"Date": d, "Scheduled KM": sch, "Actual KM": act, "Income": inc, "Diesel": dsl, "Diesel KM": dkm}
+                for d, sch, act, inc, dsl, dkm in zip(
+                    date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"], dsl_vals, dkm_vals
                 )
             ],
-            "total": {"Date": "TOTAL", **col_sums, "LF": group_lf},
+            "total": {"Date": "TOTAL", **col_sums, "Diesel": sum(dsl_vals), "Diesel KM": sum(dkm_vals),
+                      "LF": group_lf, "Avg": group_avg},
         })
         for i in range(insert_at + 1, insert_at + len(extracted)):
             skip_at.add(i)
@@ -219,6 +253,16 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
                     f"vertical-align:middle;background:{row_bg};color:#eee;'>{lf_txt}</td>"
                 )
             elif c == "LF" and i in skip_at:
+                continue  # rowspan se cover ho gaya
+            elif c == "Avg" and i in rowspan_at:
+                # ✅ Avg — group ka total Diesel/KM se, merged cell
+                info = rowspan_at[i]
+                avg_txt = "" if info["avg"] is None else f"{info['avg']:.2f}"
+                html.append(
+                    f"<td rowspan='{info['span']}' style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;text-align:center;"
+                    f"vertical-align:middle;background:{row_bg};color:#eee;'>{avg_txt}</td>"
+                )
+            elif c == "Avg" and i in skip_at:
                 continue  # rowspan se cover ho gaya
             else:
                 cell_val = r.get(c, "")
@@ -515,10 +559,7 @@ def _view_only_records(bus_number: str):
     df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
     if "Diesel KM" not in df.columns:
         df["Diesel KM"] = 0
-    df["Avg"] = (
-        pd.to_numeric(df["Diesel KM"], errors="coerce") /
-        pd.to_numeric(df["Diesel"], errors="coerce").replace(0, float("nan"))
-    ).round(2)
+    df["Avg"] = [_avg_value(_d, _dk, _ak) for _d, _dk, _ak in zip(df["Diesel"], df["Diesel KM"], df["Actual KM"])]
     if "Remark" not in df.columns:
         df["Remark"] = ""
     # ❌ Income / LF / payment — jaan-boojh ke columns me shamil nahi
@@ -1144,10 +1185,11 @@ def editable_grid(bus_number: str):
         display_df["Date"]   = display_df["Date"].dt.strftime("%Y-%m-%d")
         if "Diesel KM" not in display_df.columns:
             display_df["Diesel KM"] = 0
-        display_df["Avg"] = (
-            pd.to_numeric(display_df["Diesel KM"], errors="coerce") /
-            pd.to_numeric(display_df["Diesel"], errors="coerce").replace(0, float("nan"))
-        ).round(2)
+        # ✅ Avg: Diesel KM bhara ho to Diesel KM ÷ Diesel, warna Actual KM ÷ Diesel (combined groups neeche override)
+        display_df["Avg"] = [
+            _avg_value(_dsl, _dkm, _akm)
+            for _dsl, _dkm, _akm in zip(display_df["Diesel"], display_df["Diesel KM"], display_df["Actual KM"])
+        ]
         for col, default in [("Income", 0), ("Remark", "")]:
             if col not in display_df.columns:
                 display_df[col] = default
@@ -1222,6 +1264,11 @@ def editable_grid(bus_number: str):
             _g_km  = pd.to_numeric(display_df.loc[_m, "Actual KM"], errors="coerce").fillna(0).sum()
             display_df.loc[_m, "LF"] = float("nan")
             display_df.loc[display_df.index[_m][0], "LF"] = _load_factor(_g_inc, _g_km)
+            # ✅ Avg bhi group ke total Diesel / Diesel KM / Actual KM se (pehli member row pe)
+            _g_dsl = pd.to_numeric(display_df.loc[_m, "Diesel"], errors="coerce").fillna(0).sum()
+            _g_dkm = pd.to_numeric(display_df.loc[_m, "Diesel KM"], errors="coerce").fillna(0).sum()
+            display_df.loc[_m, "Avg"] = float("nan")
+            display_df.loc[display_df.index[_m][0], "Avg"] = _avg_value(_g_dsl, _g_dkm, _g_km)
 
         # Overlapping/duplicate groups detect karo (jaise purani testing se stale entries)
         # — inhi ki wajah se table half-broken dikhti thi, ab UI me clearly flag karte hain.
@@ -1300,6 +1347,11 @@ def editable_grid(bus_number: str):
                             detail_rows.append({
                                 "Date": "TOTAL", "Scheduled KM": sch_sum, "Actual KM": act_sum, "Income": inc_sum,
                                 "LF": _load_factor(inc_sum, act_sum),
+                                "Avg": _avg_value(
+                                    pd.to_numeric(display_df.loc[display_df["Date"].isin(dates), "Diesel"], errors="coerce").fillna(0).sum(),
+                                    pd.to_numeric(display_df.loc[display_df["Date"].isin(dates), "Diesel KM"], errors="coerce").fillna(0).sum(),
+                                    act_sum,
+                                ),
                             })
                             _render_html_table(pd.DataFrame(detail_rows))
 
