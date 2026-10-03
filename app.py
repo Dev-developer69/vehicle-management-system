@@ -24,6 +24,7 @@ from src.vehicle_records.vehicle_at7389 import page_AT7389, expense_AT7389
 from src.screens.products_manager import products_page
 from src.screens.chat_assistant import chat_assistant_dialog
 from src.screens.bus_report import bus_report_view
+from src.screens.km_loss_analysis import render as km_loss_page  # ✅ NEW — KM Loss Analysis
 from src.database.auth import (
     login_page, is_logged_in, get_current_role,
     get_accessible_vehicles, is_admin_or_manager,
@@ -107,7 +108,7 @@ def inject_floating_chat_button():
 
 # ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
 FINANCE_ONLY_PAGES = {
-    'expenses', 'bus_report', 'access_manager',
+    'expenses', 'bus_report', 'access_manager', 'km_loss',  # ✅ km_loss add kiya
     '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
 }
 
@@ -222,6 +223,12 @@ def main():
             # bus report access flag bhi check hota hai (subordinate ke liye)
             if get_bus_report_access():
                 bus_report_view()
+            else:
+                st.error("❌ Access denied..")
+        case 'km_loss':
+            # ✅ NEW — sirf admin/manager (home page button jaisa hi rule)
+            if is_admin_or_manager():
+                km_loss_page()
             else:
                 st.error("❌ Access denied..")
         case None:
