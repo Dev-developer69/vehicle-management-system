@@ -407,10 +407,12 @@ _ADJ_MAP = {
 _EDIT_COLS = ["Fuel Cost", "Vehicle Expenses", "Other Expense",
               "Driver Salary (Expected)", "Driver Salary (Paid)"]
 
+# Concise display names — Final Table, editor aur PDF me same (width kam karne ke liye)
 _PDF_SHORT = {
     "Present Days": "Days", "Actual KM": "KM", "Final Payment": "Final Pay",
-    "Fuel Cost": "Fuel", "Vehicle Expenses": "Vehicle Exp", "Other Expense": "Other Exp",
-    "Driver Salary (Expected)": "Drv Sal (Exp)", "Driver Salary (Paid)": "Drv Sal (Paid)",
+    "Fuel Cost": "Fuel", "Payment - Fuel": "Pay-Fuel",
+    "Vehicle Expenses": "Veh Exp", "Other Expense": "Other",
+    "Driver Salary (Expected)": "Salary (Exp)", "Driver Salary (Paid)": "Salary (Paid)",
     "Total Expense": "Total Exp",
 }
 
@@ -721,31 +723,67 @@ def _all_buses_view(accessible):
     st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — cards, final table, "
                "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao.")
     if saved:
-        st.caption(f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}")
+        st.caption(
+            f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}. Saved row ki values calculated values ko "
+            f"override karti hain — kisi bus ka asli expense/salary bhar diya ho aur yahan apne aap change na ho, "
+            f"to us row ka **↩️ Reset** tick karke **'Tick kiye rows reset'** dabao (us bus ke saved edits hat jayenge, "
+            f"calculated values wapas). Reset se page ke unsaved edits bhi undo ho jaate hain, to pehle Save kar lo."
+        )
     btn_row = st.container()
 
-    edited = st.data_editor(
-        base, hide_index=True, width='stretch', key=f"brall_editor_{ckey}_{ver}",
-        disabled=[c for c in base.columns if c not in _EDIT_COLS],
-        column_config={c: st.column_config.NumberColumn(c, min_value=0, step=100, format="%d") for c in _EDIT_COLS},
+    # 💾 = is bus ka saved edit laga hua hai; ↩️ Reset = tick karke us row ke edits hatao
+    editor_in = base.copy()
+    editor_in.insert(1, "Saved", ["💾" if b in saved else "" for b in editor_in["Bus"]])
+    editor_in["Reset"] = False
+    _editor_cfg = {c: st.column_config.NumberColumn(_PDF_SHORT.get(c, c), min_value=0, step=100, format="%d", width="small")
+                   for c in _EDIT_COLS}
+    for _c in ("Present Days", "Actual KM", "Income", "Final Payment"):   # disabled columns — sirf chhota label
+        _editor_cfg[_c] = st.column_config.NumberColumn(_PDF_SHORT.get(_c, _c), format="%d", width="small")
+    _editor_cfg["Saved"] = st.column_config.TextColumn("Saved", width="small")
+    _editor_cfg["Reset"] = st.column_config.CheckboxColumn(
+        "↩️ Reset", width="small", help="Tick karke 'Tick kiye rows reset' dabao — us bus ke saved edits hat ke calculated values wapas aa jayengi",
     )
+    edited = st.data_editor(
+        editor_in, hide_index=True, width='stretch', key=f"brall_editor_{ckey}_{ver}",
+        disabled=[c for c in editor_in.columns if c not in _EDIT_COLS + ["Reset"]],
+        column_config=_editor_cfg,
+    )
+    reset_buses = [b for b, r in zip(edited["Bus"], edited["Reset"]) if r is True or r == True]
 
-    df = edited.copy()
+    df = edited.drop(columns=["Saved", "Reset"]).copy()
     for c in _EDIT_COLS:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
     df["Total Expense"] = df["Fuel Cost"] + df["Vehicle Expenses"] + df["Other Expense"] + df[sal_col]
     df["Bachat"] = df["Final Payment"] - df["Total Expense"]
+    # ✅ Pay-Fuel = Final Payment − Fuel Cost (Fuel Cost ke theek baad wala column)
+    df.insert(df.columns.get_loc("Fuel Cost") + 1, "Payment - Fuel", df["Final Payment"] - df["Fuel Cost"])
     tot = df.drop(columns=["Bus"]).sum()
 
     with btn_row:
-        bb1, bb2, bb3 = st.columns(3)
+        bb1, bb2, bb3, bb4 = st.columns(4)
         save_clicked = bb1.button("💾 Save edits", key="brall_save", type="primary", width='stretch')
         undo_clicked = bb2.button("↩️ Undo (unsaved)", key="brall_undo", width='stretch')
-        del_clicked = bb3.button("🗑️ Saved edits hatao", key="brall_del", width='stretch', disabled=not saved)
+        reset_clicked = bb3.button("↩️ Tick kiye rows reset", key="brall_reset_rows", width='stretch',
+                                   disabled=not reset_buses)
+        del_clicked = bb4.button("🗑️ Saare saved edits hatao", key="brall_del", width='stretch', disabled=not saved)
 
     if undo_clicked:
         st.session_state["brall_ver"] = ver + 1
         st.rerun()
+
+    if reset_clicked:
+        # tick kiye hue buses ke saved edits DB se hatao -> calculated values wapas
+        to_del = [b for b in reset_buses if b in saved]
+        try:
+            if to_del:
+                _retry(delete_bus_report_adjustments, year, month, period, to_del)
+        except Exception as e:
+            st.error(f"❌ Reset nahi hua: {e}")
+        else:
+            st.session_state[skey] = {b: v for b, v in saved.items() if b not in reset_buses}
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = f"↩️ {', '.join(reset_buses)} — calculated values wapas aa gayi."
+            st.rerun()
 
     if save_clicked:
         # sirf wahi buses save hongi jinke values calculated values se alag hain
@@ -801,7 +839,7 @@ def _all_buses_view(accessible):
     # ── 📋 Final table (Vehicle Records jaisa gradient-header style) ──
     st.markdown("#### 📋 Final Table")
     show = _with_total_row(df)
-    _render_html_table(_fmt_num_table(show))
+    _render_html_table(_fmt_num_table(show).rename(columns=_PDF_SHORT), compact=True)
 
     # ── 📈 Charts ──
     st.markdown("#### 📈 Charts")
