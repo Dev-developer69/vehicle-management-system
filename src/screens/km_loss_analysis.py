@@ -116,7 +116,7 @@ def _breakdown_episodes(loss_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ───────────────────────── Page ─────────────────────────
-HOME_STATE = "home"  # <-- apne app mein home page ka login_state value yahan daalo
+HOME_STATE = None  # aapke router mein home = login_state None
 
 
 def render():
