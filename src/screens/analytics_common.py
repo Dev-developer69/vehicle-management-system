@@ -139,11 +139,50 @@ def load_maintenance(buses: tuple) -> pd.DataFrame:
 
 # ───────────── UI helpers ─────────────
 
-def header(title: str) -> None:
+_CSS = """
+<style>
+.an-banner{background:linear-gradient(135deg,#4f46e5 0%,#7c3aed 55%,#c026d3 100%);padding:22px 28px;
+  border-radius:18px;margin:6px 0 18px;box-shadow:0 8px 24px rgba(79,70,229,.35)}
+.an-banner h1{color:#fff;margin:0;padding:0;font-size:1.9rem}
+.an-banner p{color:rgba(255,255,255,.88);margin:4px 0 0;font-size:.95rem}
+.an-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:6px 0 14px}
+.an-kpi{border-radius:16px;padding:16px 18px;background:rgba(124,58,237,.10);
+  border:1px solid rgba(124,58,237,.30);border-left:5px solid var(--c,#7c3aed)}
+.an-kpi .l{font-size:.78rem;opacity:.75;text-transform:uppercase;letter-spacing:.06em}
+.an-kpi .v{font-size:1.65rem;font-weight:700;line-height:1.3;color:var(--c,inherit)}
+.an-kpi .s{font-size:.8rem;opacity:.7}
+.an-card{border-radius:18px;padding:20px 22px 12px;margin-top:8px;background:rgba(124,58,237,.12);
+  border:1px solid rgba(124,58,237,.35);border-top:5px solid var(--c,#7c3aed);min-height:112px}
+.an-card .t{font-size:1.25rem;font-weight:700}
+.an-card .d{font-size:.88rem;opacity:.75;margin-top:4px}
+[data-testid="stMain"] h3{border-left:5px solid #7c3aed;padding-left:12px;margin-top:1.4rem}
+[data-testid="stDataFrame"]{border-radius:14px;overflow:hidden}
+</style>
+"""
+
+
+def inject_css() -> None:
+    st.markdown(_CSS, unsafe_allow_html=True)
+
+
+def banner(title: str, subtitle: str = "") -> None:
+    st.markdown(f'<div class="an-banner"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
+
+
+def kpi_cards(items) -> None:
+    """items = [(label, value, sub, color_hex), ...]"""
+    html = "".join(
+        f'<div class="an-kpi" style="--c:{c}"><div class="l">{l}</div><div class="v">{v}</div>'
+        f'<div class="s">{sub}</div></div>' for l, v, sub, c in items)
+    st.markdown(f'<div class="an-kpis">{html}</div>', unsafe_allow_html=True)
+
+
+def header(title: str, subtitle: str = "") -> None:
+    inject_css()
     if st.button("⬅ Back", key=f"back_{title}"):
         st.session_state["login_state"] = HOME_STATE
         st.rerun()
-    st.title(title)
+    banner(title, subtitle)
 
 
 def filters(default_days: int, key: str):
