@@ -55,10 +55,10 @@ def home_page():
                 st.session_state['login_state'] = 'bus_report'
                 st.rerun()
 
-        # ✅ NEW — KM Loss Analysis (sirf admin/manager, kyunki income/loss data hai)
+        # ✅ NEW — Analytics hub (KM Loss, Profit, Mileage, Staff Scorecard) — sirf admin/manager
         if is_admin_or_manager():
-            if st.button("📉 KM Loss Analysis", type='primary', key='btn_km_loss', width='stretch'):
-                st.session_state['login_state'] = 'km_loss'
+            if st.button("📊 Analytics", type='primary', key='btn_analytics', width='stretch'):
+                st.session_state['login_state'] = 'analytics'
                 st.rerun()
 
     st.markdown("""
