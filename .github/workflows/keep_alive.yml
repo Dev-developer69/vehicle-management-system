@@ -1,19 +1,106 @@
-name: Keep Streamlit App Awake
+# Streamlit app ko jagaye rakhne wala workflow.
+# ⚠️ Isko APP ke repo me MAT rakho — ek ALAG chhote repo me rakho:  .github/workflows/keepalive.yml
+#    (heartbeat commit app ke repo me hua to Streamlit har baar app redeploy kar dega.)
+# Repo > Settings > Actions > General > Workflow permissions > "Read and write permissions" ON karo.
+name: Keep Streamlit app awake
 
 on:
   schedule:
-    # Har 12 minute mein chalta hai — Streamlit Cloud free tier ~7 din ki
-    # inactivity ke baad sleep karta hai, isliye har kuch minute ka ping
-    # kaafi hai. GitHub Actions ka minimum reliable interval ~5 min hota
-    # hai (schedule thoda delay bhi kar sakta hai load ke hisaab se).
-    - cron: '*/12 * * * *'
-  workflow_dispatch:  # Actions tab se manually bhi chala sakte ho, testing ke liye
+    - cron: "0 */6 * * *"      # har 6 ghante (Streamlit 12 ghante bina traffic ke sula deta hai)
+  workflow_dispatch:           # Actions tab se "Run workflow" se haath se bhi chala sakte ho
+
+permissions:
+  contents: write
 
 jobs:
-  ping:
+  visit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      APP_URL: "https://YOUR-APP-NAME.streamlit.app"   # <-- apne app ka URL yahan likho
     steps:
-      - name: Ping the app so it doesn't sleep
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright + Chromium
         run: |
-          curl -sSf -o /dev/null -w "HTTP %{http_code}\n" \
-            "https://https://vehicle-management-system-69.streamlit.app/" || true
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Open the app like a real visitor (wake it if asleep)
+        run: |
+          python - <<'PY'
+          import os, sys, time
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["APP_URL"].rstrip("/") + "/"
+          print("Visiting:", url)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+
+              # 1) Sleep screen aaya? to "Yes, get this app back up!" dabao
+              woke = False
+              for locator in (
+                  page.get_by_role("button", name="Yes, get this app back up!"),
+                  page.locator('[data-testid="wakeup-button-viewer"]'),
+              ):
+                  try:
+                      locator.first.wait_for(state="visible", timeout=20_000)
+                      locator.first.click()
+                      woke = True
+                      print("App so raha tha -> wake button dabaya")
+                      break
+                  except Exception:
+                      continue
+              if not woke:
+                  print("Sleep screen nahi mili (app jaag raha hai ya load ho raha hai)")
+
+              # 2) Asli app render hone ka wait (app iframe ke andar hota hai)
+              ok = False
+              deadline = time.time() + 180
+              while time.time() < deadline and not ok:
+                  for fr in page.frames:
+                      try:
+                          if fr.locator('[data-testid="stApp"]').count() > 0:
+                              ok = True
+                              break
+                      except Exception:
+                          pass
+                  if not ok:
+                      time.sleep(3)
+
+              if not ok:
+                  print("FAIL: app render nahi hua")
+                  page.screenshot(path="fail.png")
+                  browser.close()
+                  sys.exit(1)
+
+              time.sleep(10)   # session register hone do
+              print("OK: app render hua, traffic register ho gaya")
+              browser.close()
+          PY
+
+      - name: Upload screenshot on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fail-screenshot
+          path: fail.png
+          if-no-files-found: ignore
+
+      # GitHub 60 din bina commit ke scheduled workflows chup-chaap band kar deta hai —
+      # ye chhota commit schedule ko zinda rakhta hai.
+      - name: Heartbeat commit
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .last-run
+          git config user.name  "keepalive-bot"
+          git config user.email "keepalive-bot@users.noreply.github.com"
+          git add .last-run
+          git commit -m "keepalive heartbeat" || echo "nothing to commit"
+          git push
