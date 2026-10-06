@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from src.database.config import supabase
-from src.screens.analytics_common import header, filters, load_records, clean_name, fetch_all
+from src.screens.analytics_common import header, filters, kpi_cards, load_records, clean_name, fetch_all
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -67,8 +67,15 @@ def _show(df, col, role, absent_reason, with_mileage, ab, min_duties):
         return
     sc = _add_score(sc)
     sc.index.name = role
+    medals = [("🥇", "#f59e0b"), ("🥈", "#94a3b8"), ("🥉", "#b45309")]
+    kpi_cards([(f"{m} {n}", f"{r['Score']:.0f}/100",
+                f"{r['Duties']:.0f} duties · ₹{r['Income/KM']:.1f}/KM" if pd.notna(r["Income/KM"]) else f"{r['Duties']:.0f} duties", c)
+               for (m, c), (n, r) in zip(medals, sc.head(3).iterrows())])
     st.bar_chart(sc["Score"])
-    st.dataframe(sc.round(2), use_container_width=True)
+    st.dataframe(sc.round(2), use_container_width=True, column_config={
+        "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%d"),
+        "KM completion %": st.column_config.NumberColumn("KM completion %", format="%.1f%%"),
+    })
 
     st.markdown(f"**{role} × Bus (Income/KM)**")
     ok = df[(df["Status"] != "On Leave") & (~df["Pending"]) & (df[col] != "") & (df["Actual"] > 0) & (df["Income"] > 0)]
@@ -78,7 +85,7 @@ def _show(df, col, role, absent_reason, with_mileage, ab, min_duties):
 
 
 def render():
-    header("🧑‍✈️ Staff Scorecard")
+    header("🧑‍✈️ Staff Scorecard", "Driver aur Conductor ka income, KM, mileage aur absence ek jagah")
     d1, d2, buses = filters(60, "ss")
     if not buses:
         return
