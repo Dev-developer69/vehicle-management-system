@@ -8,7 +8,7 @@ import streamlit as st
 
 from src.database.db import compute_role_duty_credits
 from src.screens.analytics_common import (
-    header, filters, load_records, load_splits, load_rates, rate_for, fetch_rows,
+    header, filters, kpi_cards, load_records, load_splits, load_rates, rate_for, fetch_rows,
 )
 
 # fuel fuel_fills se already aa raha hai, isliye vehicle_expenses ki ye categories skip (double count na ho)
@@ -84,7 +84,7 @@ def _why(r, fl) -> str:
 
 
 def render():
-    header("💰 Profit per Bus")
+    header("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi — aur kyu")
     d1, d2, buses = filters(30, "pf")
     if not buses:
         return
@@ -94,11 +94,16 @@ def render():
         return
 
     tot = pnl[["KM", "Income", "Fuel", "Expenses", "Salary", "Profit"]].sum()
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Income", f"₹{tot['Income']:,.0f}")
-    k2.metric("Total Cost", f"₹{tot['Fuel'] + tot['Expenses'] + tot['Salary']:,.0f}")
-    k3.metric("Profit", f"₹{tot['Profit']:,.0f}")
-    k4.metric("Profit / KM", f"₹{tot['Profit'] / tot['KM']:.1f}")
+    cost = tot["Fuel"] + tot["Expenses"] + tot["Salary"]
+    kpi_cards([
+        ("Income", f"₹{tot['Income']:,.0f}", f"{tot['KM']:,.0f} KM chala", "#4f46e5"),
+        ("Total Cost", f"₹{cost:,.0f}",
+         f"Fuel ₹{tot['Fuel']:,.0f} · Exp ₹{tot['Expenses']:,.0f} · Sal ₹{tot['Salary']:,.0f}", "#f59e0b"),
+        ("Profit", f"₹{tot['Profit']:,.0f}",
+         f"Margin {tot['Profit'] / tot['Income'] * 100 if tot['Income'] else 0:.1f}%",
+         "#16a34a" if tot["Profit"] >= 0 else "#dc2626"),
+        ("Profit / KM", f"₹{tot['Profit'] / tot['KM']:.1f}", f"Income/KM ₹{tot['Income'] / tot['KM']:.1f}", "#06b6d4"),
+    ])
 
     for c, name in [("Income", "Income/KM"), ("Fuel", "Fuel/KM"), ("Expenses", "Exp/KM"),
                     ("Salary", "Salary/KM"), ("Profit", "Profit/KM")]:
@@ -114,7 +119,13 @@ def render():
     st.dataframe(
         pnl[["Bus", "KM", "Income", "Fuel", "Expenses", "Salary", "Profit",
              "Profit/KM", "Margin %", "Kyu?"]].round(1),
-        use_container_width=True, hide_index=True)
+        use_container_width=True, hide_index=True,
+        column_config={
+            **{c: st.column_config.NumberColumn(c, format="₹%.0f") for c in ["Income", "Fuel", "Expenses", "Salary", "Profit"]},
+            "KM": st.column_config.NumberColumn("KM", format="%.0f"),
+            "Profit/KM": st.column_config.NumberColumn("Profit/KM", format="₹%.1f"),
+            "Margin %": st.column_config.NumberColumn("Margin %", format="%.1f%%"),
+        })
 
     st.subheader("Income kahan gayi? (cost breakup)")
     st.bar_chart(pnl.set_index("Bus")[["Fuel", "Expenses", "Salary", "Profit"]])
