@@ -6,7 +6,7 @@ Rakho: src/screens/mileage_alert.py
 import pandas as pd
 import streamlit as st
 
-from src.screens.analytics_common import header, filters, load_records, load_maintenance
+from src.screens.analytics_common import header, filters, kpi_cards, load_records, load_maintenance
 
 _RES_COLS = ["Bus", "Status", "Fuel entries", "Baseline", "Recent avg", "Change %", "Last service", "Kyu?"]
 
@@ -45,7 +45,7 @@ def _kyu(g: pd.DataFrame, recent_n: int, thr: float, last_service: str | None, d
 
 
 def render():
-    header("⛽ Mileage Drop Alert")
+    header("⛽ Mileage Drop Alert", "Mileage kyu gira — driver ka asar ya maintenance ka")
     d1, d2, buses = filters(120, "ml")
     if not buses:
         return
@@ -91,10 +91,18 @@ def render():
     res["_o"] = res["Status"].map(order)
     res = res.sort_values(["_o", "Change %"]).drop(columns="_o")
 
-    alerts = int((res["Status"] == "🔴 Alert").sum())
-    (st.error if alerts else st.success)(f"{alerts} bus mein mileage {thr}% se zyada gira hai." if alerts
-                                         else "Kisi bus mein bada mileage drop nahi.")
-    st.dataframe(res, use_container_width=True, hide_index=True)
+    cnt = res["Status"].value_counts()
+    kpi_cards([
+        ("🔴 Alert", int(cnt.get("🔴 Alert", 0)), f"{thr}% se zyada girawat", "#dc2626"),
+        ("🟡 Watch", int(cnt.get("🟡 Watch", 0)), f"{thr / 2:.1f}% se zyada girawat", "#f59e0b"),
+        ("🟢 OK", int(cnt.get("🟢 OK", 0)), "Mileage theek", "#16a34a"),
+        ("⚪ Data kam", int(cnt.get("⚪ Data kam", 0)), f"{recent_n + 3}+ fuel entries chahiye", "#64748b"),
+    ])
+    st.dataframe(res, use_container_width=True, hide_index=True, column_config={
+        "Change %": st.column_config.NumberColumn("Change %", format="%.1f%%"),
+        "Baseline": st.column_config.NumberColumn("Baseline", format="%.2f km/l"),
+        "Recent avg": st.column_config.NumberColumn("Recent avg", format="%.2f km/l"),
+    })
     st.caption("Baseline = purani entries ka (Diesel KM ÷ Diesel), Recent = aakhri entries ka same ratio. "
                "Diesel KM bharna zaroori hai, warna entry count nahi hogi.")
 
