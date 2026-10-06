@@ -25,6 +25,10 @@ from src.screens.products_manager import products_page
 from src.screens.chat_assistant import chat_assistant_dialog
 from src.screens.bus_report import bus_report_view
 from src.screens.km_loss_analysis import render as km_loss_page  # ✅ NEW — KM Loss Analysis
+from src.screens.profit_per_bus import render as profit_bus_page  # ✅ NEW — Profit per Bus
+from src.screens.mileage_alert import render as mileage_alert_page  # ✅ NEW — Mileage Drop Alert
+from src.screens.staff_scorecard import render as staff_scorecard_page  # ✅ NEW — Staff Scorecard
+from src.screens.analytics_hub import render as analytics_hub_page  # ✅ NEW — Analytics hub
 from src.database.auth import (
     login_page, is_logged_in, get_current_role,
     get_accessible_vehicles, is_admin_or_manager,
@@ -106,9 +110,17 @@ def inject_floating_chat_button():
             chat_assistant_dialog()
 
 
+# ✅ NEW — analytics pages (sirf admin/manager): login_state -> page function
+ANALYTICS_PAGES = {
+    'profit_bus': profit_bus_page,
+    'mileage_alert': mileage_alert_page,
+    'staff_score': staff_scorecard_page,
+}
+
 # ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
 FINANCE_ONLY_PAGES = {
-    'expenses', 'bus_report', 'access_manager', 'km_loss',  # ✅ km_loss add kiya
+    'expenses', 'bus_report', 'access_manager', 'km_loss', 'analytics',
+    *ANALYTICS_PAGES,  # ✅ profit_bus, mileage_alert, staff_score
     '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
 }
 
@@ -229,6 +241,18 @@ def main():
             # ✅ NEW — sirf admin/manager (home page button jaisa hi rule)
             if is_admin_or_manager():
                 km_loss_page()
+            else:
+                st.error("❌ Access denied..")
+        case 'analytics':
+            # ✅ NEW — hub: KM Loss + Profit + Mileage + Staff Scorecard buttons (sirf admin/manager)
+            if is_admin_or_manager():
+                analytics_hub_page()
+            else:
+                st.error("❌ Access denied..")
+        case page if page in ANALYTICS_PAGES:
+            # ✅ NEW — Profit per Bus / Mileage Drop Alert / Staff Scorecard (sirf admin/manager)
+            if is_admin_or_manager():
+                ANALYTICS_PAGES[page]()
             else:
                 st.error("❌ Access denied..")
         case None:
