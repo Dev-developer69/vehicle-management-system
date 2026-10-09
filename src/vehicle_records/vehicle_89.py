@@ -4,7 +4,7 @@ from src.ui.bento_ui import bento_layout, title_tile
 
 
 def _header(label: str, title: str, back_target: str):
-    c_title, c_home, c_back = st.columns([8, 2, 2])
+    c_title, c_home, c_back = st.columns([6, 3, 3])
     with c_title:
         title_tile(label, title)
     with c_home:
