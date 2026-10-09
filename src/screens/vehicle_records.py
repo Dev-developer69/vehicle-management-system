@@ -12,7 +12,7 @@ from src.database.db import (
     get_income_records_raw, get_dated_diesel_records_raw, get_maintenance_records,
     get_vehicle_payment_config, get_fuel_fills,
     get_conductor_income_records_raw, get_dated_income_records_raw,
-    get_vehicle_records, get_all_fuel_fills,  # ✅ NEW — km-weighted diesel forecast ke liye
+    get_vehicle_records, get_all_fuel_fills,  
 )
 from src.ml.mileage_anomaly import (
     compute_mileage_baseline, mileage_zscore, mileage_alert_status, baseline_summary_rows,
@@ -50,6 +50,14 @@ VEHICLE_MAP = {
 DIESEL_PRICE_PER_L = 95.69
 
 COLORS = ["#14A085", "#7B8CFF", "#FFB347", "#FF5252", "#00D4FF", "#FF69B4"]
+
+# Quick Overview bus cards ke liye per-bus accent (sirf cards, charts ke COLORS alag)
+CARD_ACCENTS = ["#38BDF8", "#A78BFA", "#F472B6", "#FFB347", "#7B8CFF"]
+
+
+def _hex_rgb(h: str) -> str:
+    h = h.lstrip("#")
+    return f"{int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)}"
 
 
 SYSTEM_PROMPT = (
@@ -583,10 +591,12 @@ def quick_overview(bus_list: list):
         with card_cols[i]:
             _eff = row["Avg_Efficiency"]
             eff_color = "#69F0AE" if _eff >= 90 else "#FFD97A" if _eff >= 80 else "#FF8A80"
+            acc = CARD_ACCENTS[i % len(CARD_ACCENTS)]
             st.markdown(f"""
-            <div class='sp-card'>
+            <div class='sp-card' style='--tint:{_hex_rgb(acc)};--a1:.26;--a2:.05;
+                 border-color:{acc}73 !important;box-shadow:0 12px 32px {acc}26 !important;'>
                 <div style='font-size:1.1rem;font-weight:500;margin-bottom:8px;'>
-                    🚌 {row["Bus"]}</div>
+                    <span style='color:{acc};'>●</span> {row["Bus"]}</div>
                 <div style='opacity:.75;font-size:0.78rem;'>Actual KM</div>
                 <div style='font-size:1.3rem;font-weight:600;'>{int(row["Actual_KM"]):,}</div>
                 <div style='opacity:.75;font-size:0.78rem;margin-top:4px;'>Efficiency</div>
