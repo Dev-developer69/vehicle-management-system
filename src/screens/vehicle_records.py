@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date
-from src.ui.home_base_layout import home_layout
+from src.ui.spatial_ui import spatial_layout
 from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase
 from src.database.db import (
@@ -143,12 +143,7 @@ def _show_insight(prompt: str, key: str = ""):
     provider  = st.session_state.get("ai_provider", "Groq")
 
     def _render(insight: str, regen_key: str):
-        st.markdown(f"""
-        <div style='background:rgba(123,140,255,0.12);border-left:3px solid #7B8CFF;
-                    border-radius:6px;padding:10px 14px;margin-top:6px;
-                    font-size:0.85rem;color:#d0eaff;white-space:pre-line;'>{insight}
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(f"<div class='sp-insight'>{insight}</div>", unsafe_allow_html=True)
         if st.button("🔄 Regenerate", key=regen_key, help="Fetch fresh insight from AI"):
             st.session_state.pop(cache_key, None)
             # Delete from Supabase so fresh insight is fetched
@@ -209,7 +204,7 @@ def _compute_bus_final_payment(bus_number: str, total_income: float, total_actua
 
 def _plotly_dark(fig):
     fig.update_layout(
-        paper_bgcolor="#0d2626",
+        paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font=dict(color="white", size=11),
         margin=dict(t=30, b=10, l=10, r=10),
@@ -340,6 +335,9 @@ def _split_km_combines_for_forecast(raw_rows: list, fields: list) -> list:
 
 
 def vehicle_records():
+    # ✅ Spatial UI — glass theme + base color, sabse pehle inject hota hai
+    spatial_layout("#1B3B6F")
+
     col1, col2 = st.columns(2)
     with col1:
         st.header("Select Vehicle", text_alignment='center')
@@ -348,13 +346,6 @@ def vehicle_records():
                      icon=':material/home:', shortcut='control+backspace'):
             st.session_state['login_state'] = None
             st.rerun()
-
-    home_layout()
-    st.markdown("""
-        <style>
-            .stApp { background: #1B3B6F !important; color: #F0F0F0 !important; }
-        </style>
-    """, unsafe_allow_html=True)
 
     accessible = get_accessible_vehicles()
     visible_vehicles = [bus for bus in VEHICLE_MAP.keys() if bus in accessible]
@@ -394,12 +385,10 @@ def vehicle_records():
     st.markdown("<br>", unsafe_allow_html=True)
     quick_overview(visible_vehicles)
 
-    st.markdown("""
-        <div style='position:fixed;bottom:20px;width:100%;text-align:center;
-                    color:white;font-size:0.9rem;'>
-            <p>Created with ❤️ by Dev-developer69</p>
-        </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        "<div class='sp-footer'>Created with ❤️ by Dev-developer69</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def quick_overview(bus_list: list):
@@ -445,8 +434,7 @@ def quick_overview(bus_list: list):
     if upcoming:
         next_fest = upcoming[0]
         st.markdown(f"""
-        <div style='background:linear-gradient(90deg,#FFB347,#FF8C42);border-radius:10px;
-                    padding:10px 16px;margin-bottom:10px;color:#1a1a1a;font-weight:600;'>
+        <div class='sp-banner'>
             🎉 {next_fest['name']} in {next_fest['days_away']} din ({next_fest['date'].strftime('%d %b')})
             — income surge expect karo, staffing/schedule pehle se plan kar lo.
         </div>
@@ -594,15 +582,14 @@ def quick_overview(bus_list: list):
     for i, (_, row) in enumerate(summary.iterrows()):
         with card_cols[i]:
             st.markdown(f"""
-            <div style='background:#14A085;border-radius:12px;padding:16px;
-                        text-align:center;border:1px solid rgba(255,255,255,0.2);'>
-                <div style='font-size:1.1rem;font-weight:600;color:white;margin-bottom:8px;'>
+            <div class='sp-card' style='--tint:20,160,133;'>
+                <div style='font-size:1.1rem;font-weight:500;margin-bottom:8px;'>
                     🚌 {row["Bus"]}</div>
-                <div style='color:#d0f5ee;font-size:0.78rem;'>Actual KM</div>
-                <div style='color:white;font-size:1.3rem;font-weight:700;'>{int(row["Actual_KM"]):,}</div>
-                <div style='color:#d0f5ee;font-size:0.78rem;margin-top:4px;'>Efficiency</div>
-                <div style='color:#FFD700;font-size:1rem;font-weight:600;'>{row["Avg_Efficiency"]}%</div>
-                <div style='color:#d0f5ee;font-size:0.75rem;margin-top:4px;'>
+                <div style='opacity:.75;font-size:0.78rem;'>Actual KM</div>
+                <div style='font-size:1.3rem;font-weight:600;'>{int(row["Actual_KM"]):,}</div>
+                <div style='opacity:.75;font-size:0.78rem;margin-top:4px;'>Efficiency</div>
+                <div style='color:#FFD97A;font-size:1rem;font-weight:500;'>{row["Avg_Efficiency"]}%</div>
+                <div style='opacity:.75;font-size:0.75rem;margin-top:4px;'>
                     Consistency: {row["Consistency_%"]}% · {int(row["Days"])} days</div>
             </div>
             """, unsafe_allow_html=True)
@@ -683,7 +670,7 @@ def quick_overview(bus_list: list):
                     "Days: %{customdata[1]:.0f} (%{customdata[2]})<extra></extra>"
                 ),
             ))
-    
+
             # Markers on top (separate trace so fill doesn't clip them)
             fig.add_trace(go.Scatter(
                 x=series.index, y=series.values,
@@ -691,7 +678,7 @@ def quick_overview(bus_list: list):
                 marker=dict(size=7, color=color, line=dict(width=1.5, color="#0d2626")),
                 hoverinfo="skip",
             ))
-    
+
             # Highlight ring on the latest point
             fig.add_trace(go.Scatter(
                 x=[series.index[-1]], y=[series.values[-1]],
@@ -700,7 +687,7 @@ def quick_overview(bus_list: list):
                             line=dict(width=2, color=color)),
                 hoverinfo="skip",
             ))
-    
+
             # Callout on the best day
             best_idx = series.idxmax()
             fig.add_annotation(
@@ -711,7 +698,7 @@ def quick_overview(bus_list: list):
                 font=dict(size=11, color=color),
                 bgcolor="rgba(13,38,38,0.85)", bordercolor=color, borderwidth=1, borderpad=4,
             )
-    
+
         fig = _plotly_dark(fig)
         fig.update_layout(
             xaxis=dict(type="date", tickformat="%d %b", gridcolor="rgba(255,255,255,0.06)",
@@ -823,19 +810,19 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
             index="date", columns="bus_number",
             values="efficiency_pct", aggfunc="mean"
         ).sort_index()
-    
+
         fig = go.Figure()
-    
+
         for i, col in enumerate(eff_pivot.columns):
             color = bus_color_map.get(str(col), COLORS[i % len(COLORS)])
             series = eff_pivot[col].dropna()
             if series.empty:
                 continue
-    
+
             h = color.lstrip("#")
             r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
             fill_color = f"rgba({r},{g},{b},0.12)"
-    
+
             # Glowing gradient area under the line
             fig.add_trace(go.Scatter(
                 x=series.index, y=series.values,
@@ -844,7 +831,7 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
                 fill="tozeroy", fillcolor=fill_color,
                 hovertemplate="<b>%{fullData.name}</b><br>%{x|%d %b}<br>%{y:.1f}%<extra></extra>",
             ))
-    
+
             # Markers on top
             fig.add_trace(go.Scatter(
                 x=series.index, y=series.values,
@@ -852,7 +839,7 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
                 marker=dict(size=7, color=color, line=dict(width=1.5, color="#0d2626")),
                 hoverinfo="skip",
             ))
-    
+
             # Highlight ring on the latest point
             fig.add_trace(go.Scatter(
                 x=[series.index[-1]], y=[series.values[-1]],
@@ -861,7 +848,7 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
                             line=dict(width=2, color=color)),
                 hoverinfo="skip",
             ))
-    
+
             # Callout on the best (highest efficiency) day
             best_idx = series.idxmax()
             fig.add_annotation(
@@ -872,9 +859,9 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
                 font=dict(size=11, color=color),
                 bgcolor="rgba(13,38,38,0.85)", bordercolor=color, borderwidth=1, borderpad=4,
             )
-    
+
         fig.add_hline(y=100, line_dash="dash", line_color="gray", annotation_text="100% target")
-    
+
         fig = _plotly_dark(fig)
         fig.update_layout(
             xaxis=dict(type="date", tickformat="%d %b", gridcolor="rgba(255,255,255,0.06)",
@@ -887,16 +874,16 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
             plot_bgcolor="rgba(0,0,0,0)",
         )
         _render_chart(fig, key="qo_chart_efficiency")
-    
+
         st.markdown("**Best & Worst Day per Bus:**")
         bw_cols = st.columns(len(summary))
         for i, (_, row) in enumerate(summary.iterrows()):
             with bw_cols[i]:
                 st.markdown(f"""
-                <div style='background:#1e1e3a;border-radius:8px;padding:10px;text-align:center;'>
+                <div class='sp-card' style='padding:10px;'>
                     <b>🚌 {row["Bus"]}</b><br>
                     <span style='color:#69F0AE;'>Best: {int(row["Best_KM_Day"])} km</span><br>
-                    <span style='color:#FF5252;'>Worst: {int(row["Worst_KM_Day"])} km</span>
+                    <span style='color:#FF8A80;'>Worst: {int(row["Worst_KM_Day"])} km</span>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -1453,11 +1440,10 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 
         if best_conductor_row is not None:
             st.markdown(f"""
-            <div style='background:#14A085;border-radius:12px;padding:16px;margin-top:12px;
-                        border:1px solid rgba(255,255,255,0.2);'>
-                <span style='color:#d0f5ee;font-size:0.85rem;'>🏆 Best conductor (income/km)</span><br>
-                <span style='color:white;font-size:1.2rem;font-weight:700;'>{best_conductor_row["Conductor"].title()}</span>
-                <span style='color:#FFD700;font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
+            <div class='sp-card' style='--tint:20,160,133;text-align:left;margin-top:12px;'>
+                <span style='opacity:.8;font-size:0.85rem;'>🏆 Best conductor (income/km)</span><br>
+                <span style='font-size:1.2rem;font-weight:600;'>{best_conductor_row["Conductor"].title()}</span>
+                <span style='color:#FFD97A;font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
             </div>
             """, unsafe_allow_html=True)
 
