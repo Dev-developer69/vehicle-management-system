@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date
-from src.ui.spatial_ui import spatial_layout
+from src.ui.bento_ui import bento_layout
 from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase
 from src.database.db import (
@@ -336,7 +336,7 @@ def _split_km_combines_for_forecast(raw_rows: list, fields: list) -> list:
 
 def vehicle_records():
     # ✅ Spatial UI — glass theme + base color, sabse pehle inject hota hai
-    spatial_layout("#1B3B6F")
+    bento_layout()
 
     col1, col2 = st.columns(2)
     with col1:
@@ -581,14 +581,16 @@ def quick_overview(bus_list: list):
     card_cols = st.columns(len(summary))
     for i, (_, row) in enumerate(summary.iterrows()):
         with card_cols[i]:
+            _eff = row["Avg_Efficiency"]
+            eff_color = "#69F0AE" if _eff >= 90 else "#FFD97A" if _eff >= 80 else "#FF8A80"
             st.markdown(f"""
-            <div class='sp-card' style='--tint:20,160,133;'>
+            <div class='sp-card'>
                 <div style='font-size:1.1rem;font-weight:500;margin-bottom:8px;'>
                     🚌 {row["Bus"]}</div>
                 <div style='opacity:.75;font-size:0.78rem;'>Actual KM</div>
                 <div style='font-size:1.3rem;font-weight:600;'>{int(row["Actual_KM"]):,}</div>
                 <div style='opacity:.75;font-size:0.78rem;margin-top:4px;'>Efficiency</div>
-                <div style='color:#FFD97A;font-size:1rem;font-weight:500;'>{row["Avg_Efficiency"]}%</div>
+                <div style='color:{eff_color};font-size:1rem;font-weight:500;'>{row["Avg_Efficiency"]}%</div>
                 <div style='opacity:.75;font-size:0.75rem;margin-top:4px;'>
                     Consistency: {row["Consistency_%"]}% · {int(row["Days"])} days</div>
             </div>
@@ -1440,7 +1442,7 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 
         if best_conductor_row is not None:
             st.markdown(f"""
-            <div class='sp-card' style='--tint:20,160,133;text-align:left;margin-top:12px;'>
+            <div class='sp-card' style='--tint:80,200,150;--a1:.22;--a2:.06;text-align:left;margin-top:12px;'>
                 <span style='opacity:.8;font-size:0.85rem;'>🏆 Best conductor (income/km)</span><br>
                 <span style='font-size:1.2rem;font-weight:600;'>{best_conductor_row["Conductor"].title()}</span>
                 <span style='color:#FFD97A;font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
