@@ -48,6 +48,24 @@ h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; font-weight: 500 
 [data-testid="stMetricLabel"] p { color: var(--muted) !important; font-size: .8rem; }
 [data-testid="stDataFrame"] { padding: 8px; overflow: hidden; }
 
+/* ---- colored metric tiles (column position ke hisaab se) ---- */
+:is([data-testid="stColumn"], [data-testid="column"]):nth-child(4n+1) [data-testid="stMetric"] {
+    --tint: 56,189,248;  --a1: .26; --a2: .05; --line: rgba(56,189,248,.45);
+    box-shadow: 0 12px 32px rgba(56,189,248,.16), inset 0 1px 0 rgba(255,255,255,.16) !important;
+}
+:is([data-testid="stColumn"], [data-testid="column"]):nth-child(4n+2) [data-testid="stMetric"] {
+    --tint: 167,139,250; --a1: .28; --a2: .05; --line: rgba(167,139,250,.50);
+    box-shadow: 0 12px 32px rgba(167,139,250,.18), inset 0 1px 0 rgba(255,255,255,.16) !important;
+}
+:is([data-testid="stColumn"], [data-testid="column"]):nth-child(4n+3) [data-testid="stMetric"] {
+    --tint: 244,114,182; --a1: .26; --a2: .05; --line: rgba(244,114,182,.45);
+    box-shadow: 0 12px 32px rgba(244,114,182,.16), inset 0 1px 0 rgba(255,255,255,.16) !important;
+}
+:is([data-testid="stColumn"], [data-testid="column"]):nth-child(4n) [data-testid="stMetric"] {
+    --tint: 255,179,71;  --a1: .26; --a2: .05; --line: rgba(255,179,71,.45);
+    box-shadow: 0 12px 32px rgba(255,179,71,.15), inset 0 1px 0 rgba(255,255,255,.16) !important;
+}
+
 /* ---- custom blocks ---- */
 .sp-card   { padding: 16px; text-align: center; }
 .sp-banner { --tint: 255,179,71; --a1: .22; --a2: .06; padding: 12px 18px; font-size: .9rem; margin-bottom: 10px; }
