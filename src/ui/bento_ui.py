@@ -4,13 +4,13 @@ _CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300..700&display=swap');
 
-:root { --accent: #8FD6B0; --line: rgba(255,255,255,.09); --muted: rgba(235,238,248,.6); }
+:root { --accent: #8FD6B0; --line: rgba(255,255,255,.14); --muted: rgba(235,238,248,.6); }
 
 .stApp {
     background:
-        radial-gradient(circle at 8% 10%,  rgba(124,58,237,.28) 0, transparent 40%),
-        radial-gradient(circle at 95% 15%, rgba(6,182,212,.22) 0, transparent 40%),
-        radial-gradient(circle at 70% 100%, rgba(244,114,182,.16) 0, transparent 45%),
+        radial-gradient(circle at 8% 10%,   rgba(124,58,237,.50) 0, transparent 42%),
+        radial-gradient(circle at 96% 14%,  rgba(56,130,246,.42) 0, transparent 42%),
+        radial-gradient(circle at 70% 100%, rgba(236,72,153,.32) 0, transparent 46%),
         __BG__ !important;
     background-attachment: fixed !important;
     font-family: 'Outfit', sans-serif;
@@ -26,7 +26,7 @@ h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; font-weight: 500 
 [data-testid="stMetric"], [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stAlert"],
 [data-testid="stPlotlyChart"], .sp-card, .sp-banner, .sp-insight, .bento-title,
 .stTabs [data-baseweb="tab-list"] {
-    background: linear-gradient(145deg, rgba(var(--tint,255,255,255), var(--a1,.09)), rgba(var(--tint,255,255,255), var(--a2,.035))) !important;
+    background: linear-gradient(145deg, rgba(var(--tint,255,255,255), var(--a1,.14)), rgba(var(--tint,255,255,255), var(--a2,.05))) !important;
     backdrop-filter: blur(20px) saturate(120%);
     -webkit-backdrop-filter: blur(20px) saturate(120%);
     border: 1px solid var(--line) !important;
@@ -66,9 +66,20 @@ button[kind="primary"], button[kind="secondary"], button[kind="tertiary"] {
     box-shadow: inset 0 1px 0 rgba(255,255,255,.18) !important;
     transition: transform .25s cubic-bezier(.2,.8,.2,1), filter .2s !important;
 }
-button[kind="primary"]   { background: rgba(143,214,176,.18) !important; border-color: rgba(143,214,176,.45) !important; color: #CFF3E0 !important; }
-button[kind="secondary"] { background: rgba(88,101,242,.22) !important; }
-button[kind="tertiary"]  { background: rgba(45,106,79,.30) !important; border-color: rgba(255,255,255,.14) !important; }
+button[kind="primary"] {
+    background: linear-gradient(135deg, rgba(143,214,176,.50), rgba(143,214,176,.18)) !important;
+    border-color: rgba(143,214,176,.60) !important; color: #fff !important;
+}
+button[kind="secondary"] {
+    background: linear-gradient(135deg, rgba(99,102,241,.60), rgba(139,92,246,.35)) !important;
+    border-color: rgba(167,139,250,.60) !important;
+    box-shadow: 0 8px 24px rgba(99,102,241,.30), inset 0 1px 0 rgba(255,255,255,.25) !important;
+}
+button[kind="tertiary"] {
+    background: linear-gradient(135deg, rgba(236,72,153,.50), rgba(244,114,182,.22)) !important;
+    border-color: rgba(244,114,182,.55) !important;
+    box-shadow: 0 8px 24px rgba(236,72,153,.25), inset 0 1px 0 rgba(255,255,255,.25) !important;
+}
 button[kind="primary"]:hover, button[kind="secondary"]:hover, button[kind="tertiary"]:hover {
     transform: translateY(-2px) !important; filter: brightness(1.2);
 }
@@ -85,9 +96,9 @@ button[kind="primary"]:hover, button[kind="secondary"]:hover, button[kind="terti
     justify-content: flex-start !important; width: 100%;
 }
 .st-key-nav_back button { border-color: rgba(143,214,176,.5) !important; color: var(--accent) !important; }
-.st-key-tile_vehicle button { background: rgba(60,160,100,.28) !important; }
-.st-key-tile_driver  button { background: rgba(90,110,220,.28) !important; }
-.st-key-tile_diesel  button { background: rgba(220,150,70,.26) !important; }
+.st-key-tile_vehicle button { background: linear-gradient(145deg, rgba(56,189,248,.34), rgba(56,189,248,.08)) !important; }
+.st-key-tile_driver  button { background: linear-gradient(145deg, rgba(167,139,250,.36), rgba(167,139,250,.08)) !important; }
+.st-key-tile_diesel  button { background: linear-gradient(145deg, rgba(255,179,71,.34), rgba(255,179,71,.08)) !important; }
 
 /* ---- inputs ---- */
 div[data-baseweb="input"], div[data-baseweb="select"] > div, div[data-baseweb="textarea"] {
