@@ -24,7 +24,7 @@ h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; font-weight: 500 
 
 /* ---- soft glass tiles (display blocks) ---- */
 [data-testid="stMetric"], [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stAlert"],
-[data-testid="stPlotlyChart"], .sp-card, .sp-banner, .sp-insight, .bento-title,
+[data-testid="stPlotlyChart"], .sp-card, .sp-banner, .sp-insight,
 .stTabs [data-baseweb="tab-list"] {
     background: linear-gradient(145deg, rgba(var(--tint,255,255,255), var(--a1,.14)), rgba(var(--tint,255,255,255), var(--a2,.05))) !important;
     backdrop-filter: blur(20px) saturate(120%);
@@ -53,9 +53,9 @@ h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; font-weight: 500 
 .sp-banner { --tint: 255,179,71; --a1: .22; --a2: .06; padding: 12px 18px; font-size: .9rem; margin-bottom: 10px; }
 .sp-insight{ padding: 12px 16px; margin-top: 8px; font-size: .85rem; white-space: pre-line; }
 .sp-footer { text-align: center; color: rgba(235,238,248,.45); font-size: .8rem; margin-top: 2rem; }
-.bento-title { padding: 16px 22px; min-height: 96px; display: flex; flex-direction: column; justify-content: space-between; }
-.bento-title small { color: var(--muted); font-size: .8rem; }
-.bento-title b { font-size: 1.9rem; font-weight: 500; letter-spacing: -.02em; }
+.page-title { display: flex; flex-direction: column; line-height: 1.15; }
+.page-title small { color: var(--muted); font-size: .8rem; }
+.page-title b { font-size: 1.7rem; font-weight: 500; letter-spacing: -.02em; }
 
 /* ---- buttons (normal size) ---- */
 button[kind="primary"], button[kind="secondary"], button[kind="tertiary"] {
@@ -84,22 +84,6 @@ button[kind="primary"]:hover, button[kind="secondary"]:hover, button[kind="terti
     transform: translateY(-2px) !important; filter: brightness(1.2);
 }
 
-/* ---- big bento tiles: only for keys nav_* / tile_* ---- */
-.st-key-nav_home button, .st-key-nav_back button,
-.st-key-tile_vehicle button, .st-key-tile_driver button, .st-key-tile_diesel button {
-    border-radius: 22px !important; align-items: flex-start !important; padding: 16px 20px !important;
-}
-.st-key-nav_home button, .st-key-nav_back button { min-height: 96px; }
-.st-key-tile_vehicle button, .st-key-tile_driver button, .st-key-tile_diesel button { min-height: 120px; font-size: 1.05rem !important; }
-.st-key-nav_home button > div, .st-key-nav_back button > div,
-.st-key-tile_vehicle button > div, .st-key-tile_driver button > div, .st-key-tile_diesel button > div {
-    justify-content: flex-start !important; width: 100%;
-}
-.st-key-nav_back button { border-color: rgba(143,214,176,.5) !important; color: var(--accent) !important; }
-.st-key-tile_vehicle button { background: linear-gradient(145deg, rgba(56,189,248,.34), rgba(56,189,248,.08)) !important; }
-.st-key-tile_driver  button { background: linear-gradient(145deg, rgba(167,139,250,.36), rgba(167,139,250,.08)) !important; }
-.st-key-tile_diesel  button { background: linear-gradient(145deg, rgba(255,179,71,.34), rgba(255,179,71,.08)) !important; }
-
 /* ---- inputs ---- */
 div[data-baseweb="input"], div[data-baseweb="select"] > div, div[data-baseweb="textarea"] {
     background: rgba(255,255,255,.05) !important;
@@ -120,5 +104,5 @@ def bento_layout(bg: str = "#0E1220"):
 
 
 def title_tile(label: str, title: str):
-    st.markdown(f"<div class='bento-title'><small>{label}</small><b>{title}</b></div>",
+    st.markdown(f"<div class='page-title'><small>{label}</small><b>{title}</b></div>",
                 unsafe_allow_html=True)
