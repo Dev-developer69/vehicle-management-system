@@ -1,6 +1,5 @@
 import streamlit as st
 from src.ui.excel_format import editable_grid, expenses, driver_salary, diesel_view
-from src.ui.minimalist_ui import minimalist_layout
 
 
 def _nav_buttons(back_target: str):
@@ -18,13 +17,11 @@ def _nav_buttons(back_target: str):
 
 
 def page_7389():
-    minimalist_layout()
     _nav_buttons('vehicle_record')
     editable_grid(bus_number='7389')
 
 
 def expense_7389():
-    minimalist_layout()
     st.header("Expense 7389", text_alignment='center')
     _nav_buttons('expenses')
 
