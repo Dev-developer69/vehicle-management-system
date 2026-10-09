@@ -4,7 +4,7 @@ from src.ui.bento_ui import bento_layout, title_tile
 
 
 def _header(label: str, title: str, back_target: str):
-    c_title, c_home, c_back = st.columns([6, 3, 3])
+    c_title, c_home, c_back = st.columns([6, 2, 2], vertical_alignment="center")
     with c_title:
         title_tile(label, title)
     with c_home:
@@ -22,8 +22,7 @@ def _header(label: str, title: str, back_target: str):
 def page_7389():
     bento_layout()
     _header("Vehicle records", "Bus 7389", 'vehicle_record')
-    with st.container(border=True):
-        editable_grid(bus_number='7389')
+    editable_grid(bus_number='7389')
 
 
 def expense_7389():
@@ -34,12 +33,12 @@ def expense_7389():
         st.session_state['expense_tab'] = None
 
     tabs = [
-        ('vehicle', 'Vehicle Expense', ':material/receipt_long:',     5),
-        ('driver',  'Driver Salary',   ':material/person:',            4),
-        ('diesel',  'Diesel View',     ':material/local_gas_station:', 3),
+        ('vehicle', 'Vehicle Expense', ':material/receipt_long:'),
+        ('driver',  'Driver Salary',   ':material/person:'),
+        ('diesel',  'Diesel View',     ':material/local_gas_station:'),
     ]
-    cols = st.columns([t[3] for t in tabs])
-    for col, (key, label, icon, _) in zip(cols, tabs):
+    cols = st.columns(len(tabs))
+    for col, (key, label, icon) in zip(cols, tabs):
         with col:
             active = st.session_state['expense_tab'] == key
             if st.button(label, key=f"tile_{key}", icon=icon, width='stretch',
@@ -47,11 +46,9 @@ def expense_7389():
                 st.session_state['expense_tab'] = key
                 st.rerun()
 
-    if st.session_state['expense_tab']:
-        with st.container(border=True):
-            if st.session_state['expense_tab'] == 'vehicle':
-                expenses(bus_number='7389')
-            elif st.session_state['expense_tab'] == 'driver':
-                driver_salary(bus_number='7389')
-            elif st.session_state['expense_tab'] == 'diesel':
-                diesel_view(bus_number='7389')
+    if st.session_state['expense_tab'] == 'vehicle':
+        expenses(bus_number='7389')
+    elif st.session_state['expense_tab'] == 'driver':
+        driver_salary(bus_number='7389')
+    elif st.session_state['expense_tab'] == 'diesel':
+        diesel_view(bus_number='7389')
