@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date
-from src.ui.bento_ui import bento_layout
+from src.ui.bento_ui import bento_layout, is_light
 from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase
 from src.database.db import (
@@ -12,7 +12,7 @@ from src.database.db import (
     get_income_records_raw, get_dated_diesel_records_raw, get_maintenance_records,
     get_vehicle_payment_config, get_fuel_fills,
     get_conductor_income_records_raw, get_dated_income_records_raw,
-    get_vehicle_records, get_all_fuel_fills,  
+    get_vehicle_records, get_all_fuel_fills,  # ✅ NEW — km-weighted diesel forecast ke liye
 )
 from src.ml.mileage_anomaly import (
     compute_mileage_baseline, mileage_zscore, mileage_alert_status, baseline_summary_rows,
@@ -58,6 +58,11 @@ CARD_ACCENTS = ["#38BDF8", "#A78BFA", "#F472B6", "#FFB347", "#7B8CFF"]
 def _hex_rgb(h: str) -> str:
     h = h.lstrip("#")
     return f"{int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)}"
+
+
+def _c(dark: str, light: str) -> str:
+    """Theme ke hisaab se color: dark mode me `dark`, light mode me `light`."""
+    return light if is_light() else dark
 
 
 SYSTEM_PROMPT = (
@@ -232,6 +237,11 @@ def _plotly_dark(fig):
 
 def _render_chart(fig, key: str):
     """Mobile-friendly plotly render — mode-bar chhupao, responsive banao."""
+    if is_light():
+        fig.update_layout(font=dict(color="#1B2030"))
+        fig.update_xaxes(gridcolor="rgba(30,40,80,0.10)")
+        fig.update_yaxes(gridcolor="rgba(30,40,80,0.10)")
+        fig.update_annotations(bgcolor="rgba(255,255,255,0.85)")
     st.plotly_chart(
         fig, width='stretch', key=key,
         config={"displayModeBar": False, "responsive": True},
@@ -433,7 +443,7 @@ def quick_overview(bus_list: list):
     <div style='display:flex;align-items:center;gap:10px;margin-bottom:0.5rem;'>
         <span style='font-size:1.5rem;'>📊</span>
         <span style='font-size:1.2rem;font-weight:600;'>Quick Overview</span>
-        <span style='font-size:0.85rem;color:#aaa;margin-left:8px;'>{period_label}</span>
+        <span style='font-size:0.85rem;color:var(--muted);margin-left:8px;'>{period_label}</span>
     </div>
     """, unsafe_allow_html=True)
 
@@ -590,7 +600,7 @@ def quick_overview(bus_list: list):
     for i, (_, row) in enumerate(summary.iterrows()):
         with card_cols[i]:
             _eff = row["Avg_Efficiency"]
-            eff_color = "#69F0AE" if _eff >= 90 else "#FFD97A" if _eff >= 80 else "#FF8A80"
+            eff_color = _c("#69F0AE", "#1E8E5A") if _eff >= 90 else _c("#FFD97A", "#B7791F") if _eff >= 80 else _c("#FF8A80", "#C62828")
             acc = CARD_ACCENTS[i % len(CARD_ACCENTS)]
             st.markdown(f"""
             <div class='sp-card' style='--tint:{_hex_rgb(acc)};--a1:.26;--a2:.05;
@@ -894,8 +904,8 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
                 st.markdown(f"""
                 <div class='sp-card' style='padding:10px;'>
                     <b>🚌 {row["Bus"]}</b><br>
-                    <span style='color:#69F0AE;'>Best: {int(row["Best_KM_Day"])} km</span><br>
-                    <span style='color:#FF8A80;'>Worst: {int(row["Worst_KM_Day"])} km</span>
+                    <span style='color:{_c("#69F0AE", "#1E8E5A")};'>Best: {int(row["Best_KM_Day"])} km</span><br>
+                    <span style='color:{_c("#FF8A80", "#C62828")};'>Worst: {int(row["Worst_KM_Day"])} km</span>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -1455,7 +1465,7 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
             <div class='sp-card' style='--tint:80,200,150;--a1:.22;--a2:.06;text-align:left;margin-top:12px;'>
                 <span style='opacity:.8;font-size:0.85rem;'>🏆 Best conductor (income/km)</span><br>
                 <span style='font-size:1.2rem;font-weight:600;'>{best_conductor_row["Conductor"].title()}</span>
-                <span style='color:#FFD97A;font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
+                <span style='color:{_c("#FFD97A", "#B7791F")};font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
             </div>
             """, unsafe_allow_html=True)
 
