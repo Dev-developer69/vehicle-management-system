@@ -1,5 +1,4 @@
 import io
-import html
 import time
 import streamlit as st
 import pandas as pd
@@ -38,86 +37,71 @@ def _retry(fn, *args, tries=3, **kwargs):
 
 
 # ══════════════════════════════════════════════
-# 📒 LEDGER (khata) STYLE — Bus Report ka design.
-# Hisaab ki parchi jaisa look: har line "label ........ value",
-# kharche minus me, neeche double-line total. Single Bus aur
-# All Buses dono views isi ko use karte hain.
+# 🎨 THEME — poore Bus Report page ke saare colors yahin se badlo.
+# Sirf in 5 values ko change karo, baaki sab (page bg, cards, Final Bachat
+# box, Salary strip) apne aap badal jayega. Ready-made options neeche hain.
 # ══════════════════════════════════════════════
-_LEDGER_CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=DM+Sans:wght@400;500;700&display=swap');
-.ldg-sheet{
-    background:#34191c;border:1px solid rgba(201,162,39,.45);border-radius:6px;
-    padding:clamp(14px,4vw,30px);font-family:'Fraunces',Georgia,serif;color:#fff;
-    background-image:repeating-linear-gradient(180deg,transparent 0 35px,rgba(201,162,39,.07) 35px 36px);
+THEME = {
+    "page_bg":   "#0B1F26",   # page ka background
+    "card_from": "#1D6F7A",   # card gradient — upar-left
+    "card_to":   "#0B1F26",   # card gradient — neeche-right
+    "accent":    "#E0B04B",   # Final Bachat box ka doosra rang
+    "soft":      "#CFE8EA",   # chhota/label text
 }
-.ldg-title{margin:0;font-size:clamp(1.15rem,4vw,1.7rem);font-weight:700;}
-.ldg-meta{color:#f5d9cf;font-size:clamp(.78rem,2.8vw,.9rem);margin:2px 0 14px;font-family:'DM Sans',sans-serif;}
-.ldg-h{
-    margin:20px 0 4px;color:#C9A227;border-bottom:2px solid #C9A227;padding-bottom:4px;
-    display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;
-    font-family:'DM Sans',sans-serif;font-size:clamp(.82rem,2.9vw,.95rem);
-}
-.ldg-h.free{margin-top:26px;}
-.ldg-ln{display:flex;align-items:baseline;gap:8px;padding:7px 0;font-size:clamp(.92rem,3.4vw,1.02rem);}
-.ldg-ln i{flex:1;min-width:12px;border-bottom:1.5px dotted rgba(245,217,207,.45);transform:translateY(-4px);}
-.ldg-ln b{font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;}
-.ldg-s{display:block;color:#f5d9cf;font-size:clamp(.68rem,2.5vw,.78rem);font-family:'DM Sans',sans-serif;}
-.ldg-ln.minus b{color:#f0a9a0;}
-.ldg-ln.good b{color:#9BE38A;}
-.ldg-ln.bad b{color:#FF7A7A;}
-.ldg-total{
-    margin-top:14px;padding:14px 0 4px;border-top:3px double #C9A227;
-    display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;
-}
-.ldg-total span{font-size:clamp(.95rem,3.4vw,1.1rem);}
-.ldg-total b{font-size:clamp(1.6rem,6.5vw,2.5rem);color:#FFF3D0;font-weight:700;}
-.ldg-total.neg b{color:#FF7A7A;}
+# Deep teal + gold (abhi):  #0B1F26 / #1D6F7A / #0B1F26 / #E0B04B / #CFE8EA
+# Midnight navy:            #0C1424 / #2B4C8C / #0C1424 / #F2C14E / #D6E0F5
+# Forest green:             #0E1F17 / #2F7A4F / #0E1F17 / #D9B44A / #D5EBDD
+# Royal purple:             #1A1026 / #6B3FA0 / #1A1026 / #F0B35A / #E6D9F5
+# Purana maroon:            #2B1518 / #8B3A3A / #2B1518 / #C9A227 / #f5d9cf
 
+_GLOSSY_CSS = """
+<style>
+.gl-card{
+    position:relative;overflow:hidden;text-align:center;min-height:88px;padding:14px;border-radius:14px;
+    background:linear-gradient(145deg,__FROM__,__TO__);
+    border:1px solid rgba(255,255,255,.2);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 8px 20px rgba(0,0,0,.35);
+}
+.gl-card::before,.gl-hero::before{
+    content:"";position:absolute;inset:0 0 55% 0;pointer-events:none;
+    background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,0));
+}
+.gl-card>*,.gl-hero>*{position:relative;}
+.gl-label{color:__SOFT__;font-size:clamp(.72rem,2.8vw,.85rem);}
+.gl-value{color:#fff;font-size:clamp(1.05rem,4.2vw,1.35rem);font-weight:700;margin-top:4px;}
+.gl-sub{color:__SOFT__;font-size:clamp(.68rem,2.6vw,.78rem);margin-top:3px;}
+.gl-strip{
+    position:relative;overflow:hidden;border-radius:12px;padding:12px 20px;margin-top:10px;
+    display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;
+    border:1px solid rgba(255,255,255,.18);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 6px 16px rgba(0,0,0,.3);
+    background:linear-gradient(135deg,#3D6B2E,#1f3a18);
+}
+.gl-strip.bad{background:linear-gradient(135deg,#7a1d1d,#3a0b0b);}
+.gl-strip span{color:#eee;font-size:clamp(.78rem,2.8vw,.9rem);}
+.gl-strip b{color:#9BE38A;font-size:clamp(1rem,3.6vw,1.2rem);font-weight:700;}
+.gl-strip.bad b{color:#FF7A7A;}
+.gl-hero{
+    position:relative;overflow:hidden;text-align:center;border-radius:16px;padding:22px 16px;margin-top:16px;
+    background:linear-gradient(110deg,__FROM__ 0%,__ACCENT__ 140%);
+    border:1px solid rgba(255,255,255,.28);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 12px 28px rgba(0,0,0,.4);
+}
+.gl-hero.neg{background:linear-gradient(110deg,#7a1d1d,#c0392b);}
+.gl-hero span{color:#fff;font-size:clamp(.8rem,2.8vw,.9rem);}
+.gl-hero b{display:block;margin-top:4px;color:#fff;font-size:clamp(1.5rem,6vw,2rem);font-weight:800;}
 </style>
 """
 
 
-def _esc(v) -> str:
-    return html.escape(str(v))
-
-
-def _ledger_h(title: str, right: str = "", free: bool = False) -> str:
-    """Section heading (amber underline). free=True -> sheet ke bahar use karne ke liye."""
-    return f"<div class='ldg-h{' free' if free else ''}'><span>{_esc(title)}</span><span>{_esc(right)}</span></div>"
-
-
-def _ledger_ln(label: str, value: str, sub: str = "", kind: str = "") -> str:
-    """Ek hisaab ki line: label ........ value. kind = '' | 'minus' | 'good' | 'bad'."""
-    sub_html = f"<span class='ldg-s'>{_esc(sub)}</span>" if sub else ""
-    return f"<div class='ldg-ln {kind}'><span>{_esc(label)}{sub_html}</span><i></i><b>{_esc(value)}</b></div>"
-
-
-def _ledger_sheet(title: str, meta: str, body: str, total_label: str, total_value: str, negative: bool = False) -> None:
-    # NOTE: HTML ek hi line me (no blank lines / leading spaces) — warna Streamlit markdown
-    # usko code-block samajh leta hai.
-    st.markdown(
-        f"<div class='ldg-sheet'>"
-        f"<h2 class='ldg-title'>{_esc(title)}</h2>"
-        f"<div class='ldg-meta'>{_esc(meta)}</div>"
-        f"{body}"
-        f"<div class='ldg-total{' neg' if negative else ''}'><span>{_esc(total_label)}</span><b>{_esc(total_value)}</b></div>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-
-
-_rs = lambda v: f"₹{v:,.0f}"
-
-
 def _page_style():
-    """Bus Report page ka background color (deep maroon/amber theme) +
-    mobile-responsive font/padding fixes + Streamlit ka default
-    header/toolbar hide (login_page jaisa hi pattern) + ledger CSS."""
-    st.markdown("""
+    """Bus Report page ka background (THEME se) + glossy card CSS +
+    mobile-responsive fixes + Streamlit ka default header/toolbar hide."""
+    css = """
         <style>
             [data-testid="stAppViewContainer"] {
-                background: #2B1518 !important;
+                background:
+                    radial-gradient(900px 500px at 12% -10%, rgba(255,255,255,0.07), transparent 60%),
+                    __BG__ !important;
             }
             [data-testid="stHeader"],
             [data-testid="stToolbar"],
@@ -149,8 +133,13 @@ def _page_style():
                 }
             }
         </style>
-    """, unsafe_allow_html=True)
-    st.markdown(_LEDGER_CSS, unsafe_allow_html=True)
+    """.replace("__BG__", THEME["page_bg"])
+    st.markdown(css, unsafe_allow_html=True)
+    st.markdown(
+        _GLOSSY_CSS.replace("__FROM__", THEME["card_from"]).replace("__TO__", THEME["card_to"])
+                   .replace("__SOFT__", THEME["soft"]).replace("__ACCENT__", THEME["accent"]),
+        unsafe_allow_html=True,
+    )
 
 
 def _compute_final_payment(bus_number: str, total_income: float, total_actual_km: float):
@@ -268,22 +257,15 @@ def _validity_status(label: str, val_date):
 
 
 def _metric_card(label: str, value: str, sublabel: str = ""):
-    """App-wide gradient-card style (maroon/amber theme). Font-sizes clamp() se
-    scale hote hain taaki mobile pe bhi text readable rahe."""
-    sub_html = (
-        f"<div style='color:#f5d9cf;font-size:clamp(0.68rem,2.6vw,0.78rem);"
-        f"margin-top:3px;'>{sublabel}</div>"
-        if sublabel else ""
+    """Glossy gradient card (THEME ke rang). Font-sizes clamp() se scale hote hain
+    taaki mobile pe bhi text readable rahe. HTML ek hi line me hai (markdown
+    usko code-block na samjhe)."""
+    sub_html = f"<div class='gl-sub'>{sublabel}</div>" if sublabel else ""
+    st.markdown(
+        f"<div class='gl-card'><div class='gl-label'>{label}</div>"
+        f"<div class='gl-value'>{value}</div>{sub_html}</div>",
+        unsafe_allow_html=True,
     )
-    st.markdown(f"""
-    <div style='background:linear-gradient(135deg,#8B3A3A,#2B1518);border-radius:12px;
-                padding:14px;text-align:center;border:1px solid rgba(255,255,255,0.18);
-                min-height:88px;'>
-        <div style='color:#f5d9cf;font-size:clamp(0.72rem,2.8vw,0.85rem);'>{label}</div>
-        <div style='color:white;font-size:clamp(1.05rem,4.2vw,1.35rem);font-weight:700;margin-top:4px;'>{value}</div>
-        {sub_html}
-    </div>
-    """, unsafe_allow_html=True)
 
 
 def _get_vehicle_records_for_period(bus_number: str, year: int, month: int, period: str) -> pd.DataFrame:
@@ -790,7 +772,7 @@ def _all_buses_view(accessible):
     sal_col = f"Driver Salary ({salary_basis})"
 
     st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
-    cards = st.container()   # cards + hisaab neeche edit hone ke baad fill honge
+    cards = st.container()   # cards neeche edit hone ke baad fill honge
 
     # ── ✏️ Editable kharche ──
     st.markdown("#### ✏️ Kharche edit karo")
@@ -897,7 +879,7 @@ def _all_buses_view(accessible):
             st.session_state["brall_msg"] = "🗑️ Saved edits hata diye — calculated values wapas aa gayi."
             st.rerun()
 
-    # ── Cards (edits ke baad ke totals) + neeche Hisaab ledger ──
+    # ── Cards (edits ke baad ke totals) ──
     with cards:
         a, b, c, d = st.columns(4)
         with a:
@@ -910,22 +892,6 @@ def _all_buses_view(accessible):
         with d:
             _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
                          sublabel=f"Driver salary ({salary_basis}) ₹{tot[sal_col]:,.0f}")
-
-        st.markdown("<br>", unsafe_allow_html=True)
-        body = _ledger_h("Kharche", f"Total {_rs(tot['Total Expense'])}")
-        body += _ledger_ln("Final Payment", _rs(tot["Final Payment"]))
-        body += _ledger_ln("Fuel", "− " + _rs(tot["Fuel Cost"]), "", "minus")
-        body += _ledger_ln("Vehicle expenses", "− " + _rs(tot["Vehicle Expenses"]), "", "minus")
-        body += _ledger_ln("Other expense", "− " + _rs(tot["Other Expense"]), "", "minus")
-        body += _ledger_ln(f"Driver salary ({salary_basis})", "− " + _rs(tot[sal_col]), "", "minus")
-        _ledger_sheet(
-            title="Hisaab",
-            meta=f"{date(2000, month, 1).strftime('%B')} {year} · {period} · Bachat = Final Payment − Total Expense",
-            body=body,
-            total_label="Total Bachat",
-            total_value=_rs(tot["Bachat"]),
-            negative=tot["Bachat"] < 0,
-        )
 
     # ── 📋 Final table (Vehicle Records jaisa gradient-header style) ──
     st.markdown("#### 📋 Final Table")
@@ -1366,34 +1332,16 @@ def bus_report_view():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # ══════════════════════════════════════════════
-    # 📒 HISAAB (ledger) — cards upar headline numbers dikhate hain;
-    # yeh sheet Final Bachat ka poora calculation line-by-line dikhati hai
-    # (purane Salary Savings box + Final Bachat gradient box ki jagah).
-    # ══════════════════════════════════════════════
-    body = _ledger_h("Final Bachat ka hisaab", "Final Payment − Diesel − Expenses − Expected Salary")
-    body += _ledger_ln("Final Payment", fmt_rs(full["final_payment"]),
-                       f"{int(full['tax_pct']*100)}% tax + fixed deduction minus")
-    body += _ledger_ln(fuel, "− " + fmt_rs(full["diesel_cost"]), "", "minus")
-    body += _ledger_ln("Vehicle expenses", "− " + fmt_rs(full["expenses"]), "", "minus")
-    body += _ledger_ln("Expected driver salary", "− " + fmt_rs(full["expected_salary"]), "", "minus")
-    _ledger_sheet(
-        title="Hisaab",
-        meta=f"{bus_number} · {month_label} {year} · {br_period}",
-        body=body,
-        total_label="Final Bachat",
-        total_value=fmt_rs(final_bachat),
-        negative=final_bachat < 0,
-    )
-
-    # Salary bachat (Expected − Paid) total ke neeche
+    # ── Salary bachat strip + Final Bachat hero box (glossy) ──
     st.markdown(
-        "<div class='ldg-sheet' style='margin-top:10px;padding-top:6px;padding-bottom:6px;'>"
-        + _ledger_ln("Driver salary paid", fmt_rs(full["salary_paid"]))
-        + _ledger_ln("Salary bachat (Expected − Paid)",
-                     ("+ " if salary_savings >= 0 else "− ") + fmt_rs(abs(salary_savings)),
-                     "", "good" if salary_savings >= 0 else "bad")
-        + "</div>",
+        f"<div class='gl-strip{' bad' if salary_savings < 0 else ''}'>"
+        f"<span>💰 Salary Savings/Bachat (Expected − Paid)</span><b>{fmt_rs(salary_savings)}</b></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"<div class='gl-hero{' neg' if final_bachat < 0 else ''}'>"
+        f"<span>Final Bachat (Final Payment − Diesel − Expenses − Expected Driver Salary)</span>"
+        f"<b>{fmt_rs(final_bachat)}</b></div>",
         unsafe_allow_html=True,
     )
 
