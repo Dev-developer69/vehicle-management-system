@@ -1,7 +1,9 @@
 import streamlit as st
 from src.database.config import supabase, supabase_admin
 from src.database.auth import get_current_role, is_admin_or_manager
-from src.ui.home_base_layout import home_layout, page_bg
+from src.ui.bento_ui import bento_layout
+
+ROLES = ["admin", "manager", "subordinate"]
 
 
 # ══════════════════════════════════════════════
@@ -63,8 +65,11 @@ def _delete_user(user_id: str):
     supabase.table("vehicle_access").delete().eq("user_id", user_id).execute()
 
 
-def _update_role(user_id: str, new_role: str):
-    supabase.table("user_roles").update({"role": new_role}).eq("user_id", user_id).execute()
+def _update_role(user_id: str, new_role: str) -> bool:
+    """Role update karta hai. True = row update hui; False = kuch update nahi hua
+    (jaise RLS/permission ki wajah se) — caller error dikha sakta hai."""
+    res = supabase.table("user_roles").update({"role": new_role}).eq("user_id", user_id).execute()
+    return bool(res.data)
 
 
 def _get_product_access_flags(user_id: str) -> dict:
@@ -111,8 +116,7 @@ def _set_bus_report_access(user_id: str, value: bool):
 # ══════════════════════════════════════════════
 
 def access_manager_page():
-    home_layout()
-    page_bg("#5C2018")  # Rust Red
+    bento_layout()
     col1, col2 = st.columns(2)
     with col1:
         if st.button('Home page', type='secondary', width='stretch',
@@ -126,6 +130,7 @@ def access_manager_page():
 
     role         = get_current_role()
     current_user = st.session_state.get("user")
+    my_id        = getattr(current_user, "id", None)
 
     st.markdown("## 👥 Access Manager")
 
@@ -142,12 +147,40 @@ def access_manager_page():
             for u in users:
                 with st.expander(f"{u['email']}  —  `{u['role'].upper()}`"):
                     if role == "admin":
-                        new_role = st.selectbox(
+                        cur_role = u["role"] if u["role"] in ROLES else "subordinate"
+                        sel_role = st.selectbox(
                             "Role",
-                            ["admin", "manager", "subordinate"],
-                            index=["admin", "manager", "subordinate"].index(u["role"]),
+                            ROLES,
+                            index=ROLES.index(cur_role),
                             key=f"role_{u['user_id']}",
                         )
+
+                        # Apna khud ka admin role hata diya to admin access hi chala jayega — block
+                        self_demote = (u["user_id"] == my_id) and sel_role != "admin"
+                        if self_demote:
+                            st.warning("⚠️ Apna khud ka admin role nahi hata sakte — access chala jayega.")
+
+                        if st.button(
+                            "💾 Save Role",
+                            key=f"save_role_{u['user_id']}",
+                            type="primary",
+                            disabled=(sel_role == u["role"]) or self_demote,
+                        ):
+                            ok, err = False, None
+                            try:
+                                ok = _update_role(u["user_id"], sel_role)
+                            except Exception as e:
+                                err = e
+                            if err is not None:
+                                st.error(f"❌ Role update fail: {err}")
+                            elif not ok:
+                                st.error("❌ Role update nahi hua — permissions (RLS) check karo.")
+                            else:
+                                st.toast(f"✅ {u['email']} ka role {sel_role} ho gaya")
+                                st.rerun()
+                    else:
+                        st.caption("Sirf admin role badal sakta hai.")
+
         st.divider()
         st.markdown("### ➕ Add New User")
         c1, c2, c3 = st.columns([2, 2, 1])
