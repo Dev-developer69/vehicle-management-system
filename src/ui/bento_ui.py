@@ -5,7 +5,7 @@ _DARK = """
 :root {
   --fg:#EBEEF8; --muted:rgba(235,238,248,.6); --line:rgba(255,255,255,.14); --accent:#8FD6B0;
   --bg-image:
-    radial-gradient(circle at 8% 10%,   rgba(124,58,237,.50) 0, transparent 42%),
+    radial-gradient(circle at 8% 10%,   rgba(__ACC__,.50) 0, transparent 42%),
     radial-gradient(circle at 96% 14%,  rgba(56,130,246,.42) 0, transparent 42%),
     radial-gradient(circle at 70% 100%, rgba(236,72,153,.32) 0, transparent 46%),
     __BG__;
@@ -27,7 +27,7 @@ _LIGHT = """
 :root {
   --fg:#1B2030; --muted:rgba(27,32,48,.62); --line:rgba(30,40,80,.12); --accent:#2DA06E;
   --bg-image:
-    radial-gradient(circle at 8% 8%,    rgba(88,101,242,.22) 0, transparent 42%),
+    radial-gradient(circle at 8% 8%,    rgba(__ACC__,.22) 0, transparent 42%),
     radial-gradient(circle at 96% 14%,  rgba(14,165,233,.16) 0, transparent 42%),
     radial-gradient(circle at 70% 100%, rgba(244,114,182,.20) 0, transparent 46%),
     #EEF1F8;
@@ -156,16 +156,25 @@ def is_light() -> bool:
     return bool(st.session_state.get("ui_light", False))
 
 
-def _build_css(light: bool, bg: str = "#0E1220") -> str:
-    tokens = (_LIGHT if light else _DARK).replace("__BG__", bg)
+def _hex_rgb(h: str) -> str:
+    h = h.lstrip("#")
+    return f"{int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)}"
+
+
+def _build_css(light: bool, bg: str = "#0E1220", accent: str = None) -> str:
+    # accent = page ka apna rang (pehla bada glow blob). Na do to default violet/indigo.
+    default_acc = "88,101,242" if light else "124,58,237"
+    acc = _hex_rgb(accent) if accent else default_acc
+    tokens = (_LIGHT if light else _DARK).replace("__BG__", bg).replace("__ACC__", acc)
     return f"<style>{tokens}{_COMMON}</style>"
 
 
-def bento_layout(bg: str = "#0E1220"):
+def bento_layout(bg: str = "#0E1220", accent: str = None):
     """Theme CSS inject karta hai + top-right me Light/Dark toggle dikhata hai.
-    Har page ke start me ek baar call karo."""
+    Har page ke start me ek baar call karo. bg = dark mode ka base color,
+    accent = is page ka apna rang (hex), jaise bus ka rang."""
     _init_theme()
-    st.markdown(_build_css(is_light(), bg), unsafe_allow_html=True)
+    st.markdown(_build_css(is_light(), bg, accent), unsafe_allow_html=True)
     with st.container(key="theme_toggle"):
         st.toggle(":material/light_mode: Light", key="ui_light")
     want = "light" if is_light() else "dark"
