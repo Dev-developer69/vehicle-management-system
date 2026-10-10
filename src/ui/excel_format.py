@@ -107,6 +107,18 @@ _TBL_CSS = "".join(l.strip() for l in """<style>
 </style>""".splitlines())
 
 
+def _cell(v):
+    """NaN ya 'nan' string ko khali dikhao."""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return "" if str(v).strip().lower() == "nan" else v
+
+
 def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool = False):
     # compact=True -> chhota padding/font (jyada columns wali tables ke liye, jaise Bus Report)
     cols = list(df.columns)
@@ -117,9 +129,7 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool =
     for r in df.to_dict("records"):
         html.append("<tr>")
         for c in cols:
-            val = r.get(c, "")
-            val = "" if pd.isna(val) else val
-            html.append(f"<td>{val}</td>")
+            html.append(f"<td>{_cell(r.get(c, ''))}</td>")
         html.append("</tr>")
 
     if total_row:
@@ -129,7 +139,7 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool =
         html.append("</tr>")
 
     html.append("</tbody></table></div>")
-    st.markdown("".join(html), unsafe_allow_html=True)
+    st.markdown("".join(html).replace("\n", " "), unsafe_allow_html=True)
 
 
 def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
@@ -182,8 +192,9 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
         dkm_vals  = [_num(r.get("Diesel KM")) or 0.0 for r in extracted]
         group_avg = _avg_value(sum(dsl_vals), sum(dkm_vals), col_sums["Actual KM"])
 
+        _z = lambda v: 0.0 if pd.isna(v) else float(v)  # NaN -> 0 (tooltip me 'nan' na dikhe)
         lines = [
-            f"{d} — Sch {sch:.0f} / Actual {act:.0f} / Income {inc:,.0f}"
+            f"{d} — Sch {_z(sch):.0f} / Actual {_z(act):.0f} / Income {_z(inc):,.0f}"
             for d, sch, act, inc in zip(
                 date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"]
             )
@@ -194,7 +205,7 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
             + (f" / LF {group_lf:.2f}" if group_lf is not None else "")
             + (f" / Avg {group_avg:.2f}" if group_avg is not None else "")
         )
-        tooltip = "\n".join(lines)
+        tooltip = "&#10;".join(lines)  # ✅ real "\n" nahi — markdown HTML block toot jata hai
 
         rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip, "lf": group_lf, "avg": group_avg}
         group_breakdowns.append({
@@ -239,13 +250,11 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
             elif c == "Avg" and i in skip_at:
                 continue  # rowspan se cover ho gaya
             else:
-                cell_val = r.get(c, "")
-                cell_val = "" if pd.isna(cell_val) else cell_val
-                html.append(f"<td>{cell_val}</td>")
+                html.append(f"<td>{_cell(r.get(c, ''))}</td>")
         html.append("</tr>")
 
     html.append("</tbody></table></div>")
-    st.markdown("".join(html), unsafe_allow_html=True)
+    st.markdown("".join(html).replace("\n", " "), unsafe_allow_html=True)
     groups_text = ", ".join(" + ".join(g["dates"] if isinstance(g, dict) else g) for g in groups)
     st.caption(f"🔗 Combined: {groups_text}")
 
