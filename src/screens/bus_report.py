@@ -74,14 +74,6 @@ _LEDGER_CSS = """
 .ldg-total b{font-size:clamp(1.6rem,6.5vw,2.5rem);color:#FFF3D0;font-weight:700;}
 .ldg-total.neg b{color:#FF7A7A;}
 
-/* All Buses — ledger table */
-.ldg-scroll{overflow-x:auto;padding:8px 6px;}
-.ldg-tbl{border-collapse:collapse;width:100%;font-family:'DM Sans',sans-serif;font-size:clamp(.72rem,2.6vw,.88rem);white-space:nowrap;}
-.ldg-tbl th{color:#C9A227;text-align:right;padding:8px 10px;border-bottom:2px solid #C9A227;font-weight:700;}
-.ldg-tbl td{text-align:right;padding:7px 10px;border-bottom:1px dotted rgba(245,217,207,.3);font-variant-numeric:tabular-nums;}
-.ldg-tbl th:first-child,.ldg-tbl td:first-child{text-align:left;position:sticky;left:0;background:#34191c;font-weight:700;}
-.ldg-tbl tr.tot td{border-top:3px double #C9A227;border-bottom:0;font-weight:700;color:#FFF3D0;}
-.ldg-tbl td.neg{color:#FF7A7A;}
 </style>
 """
 
@@ -111,28 +103,6 @@ def _ledger_sheet(title: str, meta: str, body: str, total_label: str, total_valu
         f"{body}"
         f"<div class='ldg-total{' neg' if negative else ''}'><span>{_esc(total_label)}</span><b>{_esc(total_value)}</b></div>"
         f"</div>",
-        unsafe_allow_html=True,
-    )
-
-
-def _ledger_table(df: pd.DataFrame) -> None:
-    """All Buses ka Final Table — ledger style (sticky Bus column, TOTAL row pe double line)."""
-    cols = list(df.columns)
-    head = "".join(f"<th>{_esc(_PDF_SHORT.get(c, c))}</th>" for c in cols)
-    rows = []
-    for _, r in df.reset_index(drop=True).iterrows():
-        cells = []
-        for c in cols:
-            v = r[c]
-            if c == "Bus":
-                cells.append(f"<td>{_esc(v)}</td>")
-            else:
-                neg = c == "Bachat" and v < 0
-                cells.append(f"<td class='{'neg' if neg else ''}'>{v:,.0f}</td>")
-        rows.append(f"<tr class='{'tot' if r['Bus'] == 'TOTAL' else ''}'>{''.join(cells)}</tr>")
-    st.markdown(
-        f"<div class='ldg-sheet ldg-scroll'><table class='ldg-tbl'><thead><tr>{head}</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>",
         unsafe_allow_html=True,
     )
 
@@ -298,8 +268,8 @@ def _validity_status(label: str, val_date):
 
 
 def _metric_card(label: str, value: str, sublabel: str = ""):
-    """Purana gradient-card (ab Bus Report me use nahi hota — ledger ne le liya).
-    Agar kisi doosre page ne yahan se import kiya ho to isliye rakha hai."""
+    """App-wide gradient-card style (maroon/amber theme). Font-sizes clamp() se
+    scale hote hain taaki mobile pe bhi text readable rahe."""
     sub_html = (
         f"<div style='color:#f5d9cf;font-size:clamp(0.68rem,2.6vw,0.78rem);"
         f"margin-top:3px;'>{sublabel}</div>"
@@ -525,6 +495,15 @@ def _with_total_row(df: pd.DataFrame) -> pd.DataFrame:
     tot = df.drop(columns=["Bus"]).sum()
     out = df.reset_index(drop=True).copy()
     out.loc[len(out)] = ["TOTAL"] + [tot[c] for c in out.columns[1:]]
+    return out
+
+
+def _fmt_num_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Numbers ko comma-format me convert (Vehicle Records table jaisa look)."""
+    out = df.copy()
+    for col in out.columns:
+        if col != "Bus":
+            out[col] = out[col].map(lambda v: f"{v:,.0f}")
     return out
 
 
@@ -810,10 +789,11 @@ def _all_buses_view(accessible):
     )
     sal_col = f"Driver Salary ({salary_basis})"
 
-    cards = st.container()   # summary ledger neeche edit hone ke baad fill hoga
+    st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
+    cards = st.container()   # cards + hisaab neeche edit hone ke baad fill honge
 
     # ── ✏️ Editable kharche ──
-    st.markdown(_ledger_h("Kharche edit karo", free=True), unsafe_allow_html=True)
+    st.markdown("#### ✏️ Kharche edit karo")
     st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — summary, final table, "
                "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao.")
     if saved:
@@ -917,33 +897,43 @@ def _all_buses_view(accessible):
             st.session_state["brall_msg"] = "🗑️ Saved edits hata diye — calculated values wapas aa gayi."
             st.rerun()
 
-    # ── 📒 Summary ledger (edits ke baad ke totals) ──
+    # ── Cards (edits ke baad ke totals) + neeche Hisaab ledger ──
     with cards:
-        month_label = date(2000, month, 1).strftime("%B")
-        body = _ledger_h("Summary", f"{len(df)} buses · {tot['Actual KM']:,.0f} km")
-        body += _ledger_ln("Income", _rs(tot["Income"]), "reference — bachat Final Payment se banti hai")
+        a, b, c, d = st.columns(4)
+        with a:
+            _metric_card("🛣️ Total KM", f"{tot['Actual KM']:,.0f}", sublabel=f"{len(df)} buses")
+        with b:
+            _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
+        with c:
+            _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
+                         sublabel=f"Fuel ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses'] + tot['Other Expense']:,.0f}")
+        with d:
+            _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
+                         sublabel=f"Driver salary ({salary_basis}) ₹{tot[sal_col]:,.0f}")
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        body = _ledger_h("Kharche", f"Total {_rs(tot['Total Expense'])}")
         body += _ledger_ln("Final Payment", _rs(tot["Final Payment"]))
-        body += _ledger_h("Kharche", f"Total {_rs(tot['Total Expense'])}")
         body += _ledger_ln("Fuel", "− " + _rs(tot["Fuel Cost"]), "", "minus")
         body += _ledger_ln("Vehicle expenses", "− " + _rs(tot["Vehicle Expenses"]), "", "minus")
         body += _ledger_ln("Other expense", "− " + _rs(tot["Other Expense"]), "", "minus")
         body += _ledger_ln(f"Driver salary ({salary_basis})", "− " + _rs(tot[sal_col]), "", "minus")
         _ledger_sheet(
-            title=f"All Buses — {month_label} {year}",
-            meta=f"{period} · Bachat = Final Payment − Total Expense",
+            title="Hisaab",
+            meta=f"{date(2000, month, 1).strftime('%B')} {year} · {period} · Bachat = Final Payment − Total Expense",
             body=body,
             total_label="Total Bachat",
             total_value=_rs(tot["Bachat"]),
             negative=tot["Bachat"] < 0,
         )
 
-    # ── 📋 Final table (ledger style) ──
-    st.markdown(_ledger_h("Final Table", free=True), unsafe_allow_html=True)
+    # ── 📋 Final table (Vehicle Records jaisa gradient-header style) ──
+    st.markdown("#### 📋 Final Table")
     show = _with_total_row(df)
-    _ledger_table(show)
+    _render_html_table(_fmt_num_table(show).rename(columns=_PDF_SHORT), compact=True)
 
     # ── 📈 Charts ──
-    st.markdown(_ledger_h("Charts", free=True), unsafe_allow_html=True)
+    st.markdown("#### 📈 Charts")
     ch = df.set_index("Bus")
     insights = _chart_insights(ch, sal_col, salary_basis, tot)
     km = ch["Actual KM"].where(ch["Actual KM"] > 0)
@@ -1312,46 +1302,84 @@ def bus_report_view():
     salary_savings = full["expected_salary"] - full["salary_paid"]
     final_bachat = full["final_payment"] - full["diesel_cost"] - full["expenses"] - full["expected_salary"]
 
-    # ══════════════════════════════════════════════
-    # 📒 LEDGER — Summary, Fuel, Payment, Kharche aur Final Bachat
-    # ek hisaab ki parchi me. Pehle yeh sab alag-alag cards the.
-    # ══════════════════════════════════════════════
     month_label = date(2000, br_month, 1).strftime("%B")
-    body = ""
 
-    # Summary
-    body += _ledger_h("Summary", f"{full['actual_km']:,.0f} km · {full['efficiency']}% efficiency")
-    body += _ledger_ln("Present days", fmt_int(full["present_days"]), _sub("", "present_days", fmt_int))
-    body += _ledger_ln("On leave", fmt_int(full["leave_days"]), _sub("", "leave_days", fmt_int))
-    body += _ledger_ln("Efficiency", f"{full['efficiency']}%", _sub("Actual ÷ Schedule KM", "efficiency", fmt_pct))
+    # ── Duty summary ──
+    st.markdown(f"#### 📊 {bus_number} — {month_label} {year} ({br_period}) Summary")
+    s1, s2, s3, s4 = st.columns(4)
+    with s1: _metric_card("📅 Present Days", str(full["present_days"]), sublabel=_sub("", "present_days", fmt_int))
+    with s2: _metric_card("🏖️ On Leave", str(full["leave_days"]), sublabel=_sub("", "leave_days", fmt_int))
+    with s3: _metric_card("🛣️ Actual KM", f"{full['actual_km']:,.0f}")
+    with s4: _metric_card("🎯 Efficiency", f"{full['efficiency']}%", sublabel=_sub("", "efficiency", fmt_pct))
 
-    # Fuel
-    exp_cost_sub = f"@ {fuel_avg} {unit} · ₹{price:.2f}/{price_unit}"
-    if show_split:
-        exp_cost_sub += f" · {fmt_rs(_exp_cost(p1_metrics['actual_km']))}  ·  {fmt_rs(_exp_cost(p2_metrics['actual_km']))}"
-    body += _ledger_h(fuel, data_note or "")
-    body += _ledger_ln(f"Total {fuel}", f"{full['diesel']:.2f} L", _sub(f"{full['diesel_days']} din", "diesel", fmt_l))
-    body += _ledger_ln("Total cost", fmt_rs(full["diesel_cost"]), _sub("", "diesel_cost", fmt_rs))
-    body += _ledger_ln("Avg (Diesel KM basis)", f"{full['avg_diesel_km']:.2f} km/L", _sub("", "avg_diesel_km", fmt_kml))
-    body += _ledger_ln("Avg (Actual KM basis)", f"{display_avg_actual_km:.2f} km/L", avg_actual_sub)
-    body += _ledger_ln(f"Expected {fuel} cost", fmt_rs(expected_fuel_cost), exp_cost_sub)
+    st.markdown("<br>", unsafe_allow_html=True)
 
-    # Payment
-    body += _ledger_h("Payment")
-    body += _ledger_ln("Payment (tax se pehle)", fmt_rs(full["raw_payment"]), _sub("", "raw_payment", fmt_rs))
+    # ── Diesel/CNG ──
+    def _expected_cost_sub():
+        base = f"@ {fuel_avg} {unit} · ₹{price:.2f}/{price_unit}"
+        if data_note:
+            base += f"<br>{data_note}"
+        if not show_split:
+            return base
+        return (f"{base}<br>{fmt_rs(_exp_cost(p1_metrics['actual_km']))}"
+                f"  ·  {fmt_rs(_exp_cost(p2_metrics['actual_km']))}")
+
+    st.markdown(f"#### ⛽ {fuel}")
+    d1, d2, d3, d4, d5 = st.columns(5)
+    with d1:
+        _metric_card(f"Total {fuel}", f"{full['diesel']:.2f} L",
+                     sublabel=_sub(f"{full['diesel_days']} din", "diesel", fmt_l))
+    with d2:
+        _metric_card("Total Cost", f"₹{full['diesel_cost']:,.0f}", sublabel=_sub("", "diesel_cost", fmt_rs))
+    with d3:
+        _metric_card("Avg (Diesel KM basis)", f"{full['avg_diesel_km']:.2f} km/L",
+                     sublabel=_sub("", "avg_diesel_km", fmt_kml))
+    with d4:
+        _metric_card("Avg (Actual KM basis)", f"{display_avg_actual_km:.2f} km/L", sublabel=avg_actual_sub)
+    with d5:
+        _metric_card(f"Expected {fuel} Cost", f"₹{expected_fuel_cost:,.0f}", sublabel=_expected_cost_sub())
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Payment ──
+    st.markdown("#### 💰 Payment")
+    p1, p2 = st.columns(2)
+    with p1:
+        _metric_card("Payment", f"₹{full['raw_payment']:,.0f}",
+                     sublabel=_sub("tax/deduction se pehle", "raw_payment", fmt_rs))
+    with p2:
+        _metric_card("Final Payment", f"₹{full['final_payment']:,.0f}",
+                     sublabel=_sub(f"{int(full['tax_pct']*100)}% tax + fixed deduction minus", "final_payment", fmt_rs))
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Expenses & Driver Salary ──
+    st.markdown("#### 🧾 Expenses & Driver Salary")
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        _metric_card("Vehicle Expenses", f"₹{full['expenses']:,.0f}", sublabel=_sub("", "expenses", fmt_rs))
+    with e2:
+        _metric_card("Driver Salary Paid", f"₹{full['salary_paid']:,.0f}", sublabel=_sub("", "salary_paid", fmt_rs))
+    with e3:
+        _metric_card("Expected Driver Salary", f"₹{full['expected_salary']:,.0f}",
+                     sublabel=_sub("duties × per-duty rate se", "expected_salary", fmt_rs))
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ══════════════════════════════════════════════
+    # 📒 HISAAB (ledger) — cards upar headline numbers dikhate hain;
+    # yeh sheet Final Bachat ka poora calculation line-by-line dikhati hai
+    # (purane Salary Savings box + Final Bachat gradient box ki jagah).
+    # ══════════════════════════════════════════════
+    body = _ledger_h("Final Bachat ka hisaab", "Final Payment − Diesel − Expenses − Expected Salary")
     body += _ledger_ln("Final Payment", fmt_rs(full["final_payment"]),
-                       _sub(f"{int(full['tax_pct']*100)}% tax + fixed deduction minus", "final_payment", fmt_rs))
-
-    # Kharche (Final Bachat formula: diesel + expenses + expected salary)
-    body += _ledger_h("Kharche")
+                       f"{int(full['tax_pct']*100)}% tax + fixed deduction minus")
     body += _ledger_ln(fuel, "− " + fmt_rs(full["diesel_cost"]), "", "minus")
-    body += _ledger_ln("Vehicle expenses", "− " + fmt_rs(full["expenses"]), _sub("", "expenses", fmt_rs), "minus")
-    body += _ledger_ln("Expected driver salary", "− " + fmt_rs(full["expected_salary"]),
-                       _sub("duties × per-duty rate se", "expected_salary", fmt_rs), "minus")
-
+    body += _ledger_ln("Vehicle expenses", "− " + fmt_rs(full["expenses"]), "", "minus")
+    body += _ledger_ln("Expected driver salary", "− " + fmt_rs(full["expected_salary"]), "", "minus")
     _ledger_sheet(
-        title=f"Bus Report — {bus_number}",
-        meta=f"{month_label} {year} · {br_period}",
+        title="Hisaab",
+        meta=f"{bus_number} · {month_label} {year} · {br_period}",
         body=body,
         total_label="Final Bachat",
         total_value=fmt_rs(final_bachat),
@@ -1361,7 +1389,7 @@ def bus_report_view():
     # Salary bachat (Expected − Paid) total ke neeche
     st.markdown(
         "<div class='ldg-sheet' style='margin-top:10px;padding-top:6px;padding-bottom:6px;'>"
-        + _ledger_ln("Driver salary paid", fmt_rs(full["salary_paid"]), _sub("", "salary_paid", fmt_rs))
+        + _ledger_ln("Driver salary paid", fmt_rs(full["salary_paid"]))
         + _ledger_ln("Salary bachat (Expected − Paid)",
                      ("+ " if salary_savings >= 0 else "− ") + fmt_rs(abs(salary_savings)),
                      "", "good" if salary_savings >= 0 else "bad")
@@ -1369,8 +1397,10 @@ def bus_report_view():
         unsafe_allow_html=True,
     )
 
+    st.markdown("<br>", unsafe_allow_html=True)
+
     # ── Maintenance ──
-    st.markdown(_ledger_h("Maintenance", free=True), unsafe_allow_html=True)
+    st.markdown("#### 🔧 Maintenance")
     overdue_shown = False
     if not maint_all.empty:
         due_check = maint_all[maint_all["Next Due Date"].notna()].copy()
@@ -1391,7 +1421,7 @@ def bus_report_view():
 
     # ── Driver Salary detail (is period ke liye) ──
     if not sal.empty:
-        st.markdown(_ledger_h("Driver Salary Records (is period)", free=True), unsafe_allow_html=True)
+        st.markdown("#### 👤 Driver Salary Records (is period)")
         show_sal = sal.drop(columns=["id", "Updated By"], errors="ignore").copy()
         show_sal["Date"] = show_sal["Date"].dt.strftime("%Y-%m-%d")
         _render_html_table(show_sal)
