@@ -21,7 +21,6 @@ def _header(label: str, title: str, back_target: str):
 
 def page_7389():
     bento_layout()
-    _header("Vehicle records", "Bus 7389", 'vehicle_record')
     editable_grid(bus_number='7389')
 
 
