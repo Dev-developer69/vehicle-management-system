@@ -84,52 +84,48 @@ def _avg_value(diesel, diesel_km, actual_km):
 
 
 # ──────────────────────────────────────────────
-# HELPER: Vibrant, eye-catching HTML table — teal→purple gradient header,
-# soft glow border, glowing gradient TOTAL row (Driver Report jaisi hi style,
-# app-wide consistent look ke liye). st.dataframe ke bajaye yahi use karo.
+# HELPER: Theme-aware HTML table — soft glass wrapper, violet-tint header,
+# zebra rows, violet→pink TOTAL row. Colors bento_ui.py ke CSS variables
+# (--fg, --line, --opaque, --shadow, --m1/--m2/--m3) se aate hain, isliye
+# dark/light toggle ke saath badalte hain. Variables na milein (bento_layout()
+# na chalaya ho) to dark fallback use hota hai — table tab bhi sahi dikhti hai.
+# st.dataframe ke bajaye yahi use karo.
 # ──────────────────────────────────────────────
+_TBL_CSS = "".join(l.strip() for l in """<style>
+.sp-tbl-wrap{overflow-x:auto;border-radius:18px;border:1px solid var(--line,rgba(255,255,255,.14));background:var(--opaque,rgba(14,18,32,.68));box-shadow:var(--shadow,0 10px 30px rgba(0,0,0,.25));}
+.sp-tbl{width:100%;border-collapse:collapse;font-size:.88rem;color:var(--fg,#EBEEF8);}
+.sp-tbl.compact{font-size:.8rem;}
+.sp-tbl th{padding:12px 10px;text-align:left;white-space:nowrap;font-weight:600;letter-spacing:.2px;background:rgba(var(--m2,167,139,250),.20);color:var(--fg,#EBEEF8);border-bottom:1px solid var(--line,rgba(255,255,255,.14));}
+.sp-tbl td{padding:10px;white-space:nowrap;border-bottom:1px solid var(--line,rgba(255,255,255,.14));color:var(--fg,#EBEEF8);}
+.sp-tbl.compact th{padding:8px 6px;}
+.sp-tbl.compact td{padding:6px;}
+.sp-tbl tbody tr:nth-child(even) td{background:rgba(128,128,170,.07);}
+.sp-tbl tbody tr:hover td{background:rgba(var(--m1,56,189,248),.10);}
+.sp-tbl td.mg{text-align:center;vertical-align:middle;}
+.sp-tbl td.mg-tip{cursor:help;}
+.sp-tbl tbody tr.sp-total td{font-weight:700;font-size:.95rem;background:linear-gradient(90deg,rgba(var(--m2,167,139,250),.22),rgba(var(--m3,244,114,182),.16));border-bottom:none;}
+</style>""".splitlines())
+
+
 def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool = False):
     # compact=True -> chhota padding/font (jyada columns wali tables ke liye, jaise Bus Report)
-    th_pad = "8px 6px" if compact else "12px 10px"
-    td_pad = "6px" if compact else "10px"
-    fs     = "0.8rem" if compact else "0.88rem"
     cols = list(df.columns)
-    html = [
-        "<div style='overflow-x:auto;border-radius:14px;"
-        "border:1px solid rgba(123,140,255,0.35);"
-        "box-shadow:0 4px 24px rgba(20,160,133,0.15), 0 0 0 1px rgba(255,255,255,0.03) inset;'>"
-        f"<table style='width:100%;border-collapse:collapse;color:#f0f0f0;font-size:{fs};'>"
-    ]
-    html.append("<thead><tr>")
-    for c in cols:
-        html.append(
-            f"<th style='padding:{th_pad};text-align:left;white-space:nowrap;"
-            f"background:linear-gradient(90deg,#14A085,#7B8CFF);color:#fff;"
-            f"font-weight:700;letter-spacing:0.3px;'>{c}</th>"
-        )
+    html = [_TBL_CSS, f"<div class='sp-tbl-wrap'><table class='sp-tbl{' compact' if compact else ''}'><thead><tr>"]
+    html += [f"<th>{c}</th>" for c in cols]
     html.append("</tr></thead><tbody>")
 
-    for i, r in enumerate(df.to_dict("records")):
-        row_bg = "#182838" if i % 2 == 0 else "#1E2B3D"
+    for r in df.to_dict("records"):
         html.append("<tr>")
         for c in cols:
             val = r.get(c, "")
             val = "" if pd.isna(val) else val
-            html.append(
-                f"<td style='border-bottom:1px solid rgba(123,140,255,0.12);padding:{td_pad};"
-                f"white-space:nowrap;background:{row_bg};color:#eee;'>{val}</td>"
-            )
+            html.append(f"<td>{val}</td>")
         html.append("</tr>")
 
     if total_row:
-        html.append("<tr style='background:linear-gradient(90deg,rgba(20,160,133,0.35),rgba(123,140,255,0.35));'>")
+        html.append("<tr class='sp-total'>")
         for c in cols:
-            val = total_row.get(c, "")
-            html.append(
-                f"<td style='padding:{th_pad};white-space:nowrap;"
-                f"color:#FFD700;font-weight:800;font-size:0.95rem;"
-                f"text-shadow:0 0 8px rgba(255,215,0,0.35);'>{val}</td>"
-            )
+            html.append(f"<td>{total_row.get(c, '')}</td>")
         html.append("</tr>")
 
     html.append("</tbody></table></div>")
@@ -216,58 +212,36 @@ def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
             skip_at.add(i)
 
     cols = list(display_df.columns)
-    html = [
-        "<div style='overflow-x:auto;border-radius:14px;"
-        "border:1px solid rgba(123,140,255,0.35);"
-        "box-shadow:0 4px 24px rgba(20,160,133,0.15), 0 0 0 1px rgba(255,255,255,0.03) inset;'>"
-        "<table style='width:100%;border-collapse:collapse;color:#f0f0f0;font-size:0.88rem;'>"
-    ]
-    html.append("<thead><tr>")
-    for c in cols:
-        html.append(
-            f"<th style='padding:12px 10px;text-align:left;white-space:nowrap;"
-            f"background:linear-gradient(90deg,#14A085,#7B8CFF);color:#fff;"
-            f"font-weight:700;letter-spacing:0.3px;'>{c}</th>"
-        )
+    html = [_TBL_CSS, "<div class='sp-tbl-wrap'><table class='sp-tbl'><thead><tr>"]
+    html += [f"<th>{c}</th>" for c in cols]
     html.append("</tr></thead><tbody>")
 
     for i, r in enumerate(rows):
-        row_bg = "#182838" if i % 2 == 0 else "#1E2B3D"
         html.append("<tr>")
         for c in cols:
             if c in MERGE_COLS and i in rowspan_at:
                 info = rowspan_at[i]
-                val = info["sums"][c]
-                html.append(
-                    f"<td rowspan='{info['span']}' title=\"{info['tooltip']}\" style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;text-align:center;"
-                    f"vertical-align:middle;background:{row_bg};color:#eee;cursor:help;'>{val:,.0f}</td>"
-                )
+                html.append(f"<td class='mg mg-tip' rowspan='{info['span']}' title=\"{info['tooltip']}\">{info['sums'][c]:,.0f}</td>")
             elif c in MERGE_COLS and i in skip_at:
                 continue  # rowspan se cover ho gaya
             elif c == "LF" and i in rowspan_at:
                 # ✅ LF — group ke total Income/KM se, merged cell
                 info = rowspan_at[i]
                 lf_txt = "" if info["lf"] is None else f"{info['lf']:.2f}"
-                html.append(
-                    f"<td rowspan='{info['span']}' style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;text-align:center;"
-                    f"vertical-align:middle;background:{row_bg};color:#eee;'>{lf_txt}</td>"
-                )
+                html.append(f"<td class='mg' rowspan='{info['span']}'>{lf_txt}</td>")
             elif c == "LF" and i in skip_at:
                 continue  # rowspan se cover ho gaya
             elif c == "Avg" and i in rowspan_at:
                 # ✅ Avg — group ka total Diesel/KM se, merged cell
                 info = rowspan_at[i]
                 avg_txt = "" if info["avg"] is None else f"{info['avg']:.2f}"
-                html.append(
-                    f"<td rowspan='{info['span']}' style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;text-align:center;"
-                    f"vertical-align:middle;background:{row_bg};color:#eee;'>{avg_txt}</td>"
-                )
+                html.append(f"<td class='mg' rowspan='{info['span']}'>{avg_txt}</td>")
             elif c == "Avg" and i in skip_at:
                 continue  # rowspan se cover ho gaya
             else:
                 cell_val = r.get(c, "")
                 cell_val = "" if pd.isna(cell_val) else cell_val
-                html.append(f"<td style='border-bottom:1px solid rgba(123,140,255,0.12);padding:10px;white-space:nowrap;background:{row_bg};color:#eee;'>{cell_val}</td>")
+                html.append(f"<td>{cell_val}</td>")
         html.append("</tr>")
 
     html.append("</tbody></table></div>")
