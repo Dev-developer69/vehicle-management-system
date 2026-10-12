@@ -23,6 +23,7 @@ from src.vehicle_records.vehicle_50 import page_2350, expense_2350
 from src.vehicle_records.vehicle_at7389 import page_AT7389, expense_AT7389
 from src.screens.products_manager import products_page
 from src.screens.chat_assistant import chat_assistant_dialog
+from src.screens.ai_analyst import ai_analyst_page  # ✅ NEW — AI Analyst (digest + agent)
 from src.screens.bus_report import bus_report_view
 from src.screens.km_loss_analysis import render as km_loss_page  # ✅ NEW — KM Loss Analysis
 from src.screens.profit_per_bus import render as profit_bus_page  # ✅ NEW — Profit per Bus
@@ -69,6 +70,11 @@ def render_sidebar():
 
         if not is_view_only() and st.button("💬 Data Assistant", key="sb_chat_assistant", use_container_width=True):
             chat_assistant_dialog()
+
+        # ✅ NEW — AI Analyst: har page se ek click me (view-only user ko income data nahi milta, analyst khud handle karta hai)
+        if st.button("🧠 AI Analyst", key="sb_ai_analyst", use_container_width=True):
+            st.session_state['login_state'] = 'ai_analyst'
+            st.rerun()
 
         st.divider()
         # ✅ Cookie + DB session cleanup ab yahin ek jagah se hota hai
@@ -237,6 +243,11 @@ def main():
                 bus_report_view()
             else:
                 st.error("❌ Access denied..")
+        case 'ai_analyst':
+            # ✅ NEW — AI Analyst: sabko khula. Kitna data dikhega ye ai_analyst.py khud tay karta hai
+            # (sirf accessible buses; view-only ko income/expense/salary nahi). Sirf admin/manager tak
+            # seemit karna ho to: `if is_admin_or_manager(): ... else: st.error(...)`
+            ai_analyst_page()
         case 'km_loss':
             # ✅ NEW — sirf admin/manager (home page button jaisa hi rule)
             if is_admin_or_manager():
