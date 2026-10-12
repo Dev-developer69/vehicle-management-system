@@ -104,16 +104,22 @@ SYSTEM_PROMPT = (
 def _call_groq(prompt: str) -> str:
     from groq import Groq
     client = Groq(api_key=st.secrets["GROQ_API_KEY"])
+    # ⚠️ llama-3.1-8b-instant Groq par 2026-08-16 ko band ho gaya — replacement: openai/gpt-oss-20b.
+    # gpt-oss reasoning model hai: reasoning tokens bhi max_tokens me ginte hain, isliye limit badi rakhi hai.
     chat = client.chat.completions.create(
-        model="llama-3.1-8b-instant",
+        model=st.secrets.get("GROQ_INSIGHT_MODEL", "openai/gpt-oss-20b"),
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user",   "content": prompt},
         ],
-        max_tokens=300,
+        max_tokens=1500,
         temperature=0.1,  # low temp = less hallucination
+        extra_body={"reasoning_effort": "low"},
     )
-    return chat.choices[0].message.content.strip()
+    text = (chat.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("Groq ne khali jawab diya — dobara try karo")
+    return text
 
 
 def _call_claude_api(prompt: str) -> str:
