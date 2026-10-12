@@ -1,18 +1,43 @@
 """
 Profit per Bus — kis bus mein paisa banta hai aur kyu nahi.
-Profit = Income − Fuel − Expenses − Driver Salary (due)
+Profit = Payment − Fuel − Expenses − Driver Salary (due)
+Payment = bus ke saved Payment Config (Standard / IPKM Slab) se, is period ke Income + Actual KM par,
+          tax aur final fixed deduction ke baad — bilkul vehicle page ke "Payment Summary" jaisa.
 Rakho: src/screens/profit_per_bus.py
 """
+from datetime import date
+
 import pandas as pd
 import streamlit as st
 
-from src.database.db import compute_role_duty_credits
+from src.database.auth import get_accessible_vehicles
+from src.database.db import compute_role_duty_credits, get_vehicle_payment_config
 from src.screens.analytics_common import (
-    header, filters, kpi_cards, load_records, load_splits, load_rates, rate_for, fetch_rows,
+    header, kpi_cards, load_records, load_splits, load_rates, rate_for, fetch_rows,
 )
+from src.ui.excel_format import year_selectbox, _get_date_range
 
 # fuel fuel_fills se already aa raha hai, isliye vehicle_expenses ki ye categories skip (double count na ho)
 _FUEL_CATS = {"fuel", "diesel", "cng"}
+
+PERIOD_TAX = 11700  # ✅ har period (1-15 / 16-31) ke liye ek baar fixed — Payment Summary jaisa
+
+
+def _final_payment(cfg: dict, income: float, km: float) -> float:
+    """Payment Summary wala formula: method ke hisaab se raw payment, phir 1%/2% tax aur final fixed deduction minus."""
+    if km <= 0 and income <= 0:
+        return 0.0  # is period me bus chali hi nahi / data nahi — tax/deduction mat lagao
+    if cfg["method"] == "standard":
+        raw = income - km * cfg["rate"] - PERIOD_TAX
+        tax_pct = 0.01
+    else:
+        ipkm = round((income - PERIOD_TAX) / km, 2) if km > 0 else 0  # statement IPKM 2 decimal tak round karta hai
+        if ipkm < cfg["ipkm_threshold"]:
+            raw = (ipkm - cfg["ipkm_deduction"]) * km
+        else:
+            raw = (cfg["ipkm_threshold"] - cfg["ipkm_deduction"]) * km
+        tax_pct = 0.02
+    return raw - raw * tax_pct - cfg["final_deduction"]
 
 
 @st.cache_data(ttl=300, show_spinner="Profit calculate ho raha hai...")
@@ -24,6 +49,10 @@ def _pnl(buses: tuple, d1: str, d2: str):
     ok["Income"] = ok["Income"].fillna(0)
     km = ok.groupby("Bus")["Actual"].sum()
     income = ok.groupby("Bus")["Income"].sum()
+
+    # ── Payment (har bus ke apne Payment Config se) ──
+    payment = {b: _final_payment(get_vehicle_payment_config(b), float(income.get(b, 0.0)), float(km.get(b, 0.0)))
+               for b in buses}
 
     # ── Fuel ──
     fuel = pd.Series(dtype=float)
@@ -60,11 +89,12 @@ def _pnl(buses: tuple, d1: str, d2: str):
 
     out = pd.DataFrame({"Bus": list(buses)})
     out["KM"] = out["Bus"].map(km).fillna(0.0)
-    out["Income"] = out["Bus"].map(income).fillna(0.0)
+    out["Income"] = out["Bus"].map(income).fillna(0.0)      # gross income — sirf Payment nikalne ke liye
+    out["Payment"] = out["Bus"].map(payment).fillna(0.0)
     out["Fuel"] = out["Bus"].map(fuel).fillna(0.0)
     out["Expenses"] = out["Bus"].map(exp).fillna(0.0)
     out["Salary"] = out["Bus"].map(sal).fillna(0.0)
-    out["Profit"] = out["Income"] - out["Fuel"] - out["Expenses"] - out["Salary"]
+    out["Profit"] = out["Payment"] - out["Fuel"] - out["Expenses"] - out["Salary"]
     return out, cats
 
 
@@ -74,7 +104,7 @@ def _why(r, fl) -> str:
     if r["Profit/KM"] >= fl["profit"]:
         return "✅ Fleet average se behtar"
     comp = {
-        "Income/KM kam": r["Income/KM"] - fl["inc"],
+        "Payment/KM kam": r["Payment/KM"] - fl["pay"],
         "Fuel/KM zyada": -(r["Fuel/KM"] - fl["fuel"]),
         "Expense/KM zyada": -(r["Exp/KM"] - fl["exp"]),
         "Salary/KM zyada": -(r["Salary/KM"] - fl["sal"]),
@@ -83,33 +113,58 @@ def _why(r, fl) -> str:
     return f"{k} (₹{abs(comp[k]):.1f}/KM)" if comp[k] < 0 else "Mixed"
 
 
+def _period_filter(key: str = "pf"):
+    """Year · Month · Period (1-15 / 16-31) — baaki pages jaisa. Returns (d1, d2, label)."""
+    c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
+    with c1:
+        year = year_selectbox(key=f"{key}_year")
+    with c2:
+        month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
+                             format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"{key}_month")
+    with c3:
+        default_half = "1-15" if date.today().day <= 15 else "16-31"
+        period = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
+                          horizontal=True, key=f"{key}_period")
+    with c4:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("🔄 Load", key=f"{key}_refresh", width='stretch'):
+            st.cache_data.clear()
+            st.rerun()
+    start, end = _get_date_range(year, month, period)
+    return str(start.date()), str(end.date()), f"{date(2000, month, 1).strftime('%B')} {year} ({period})"
+
+
 def render():
     header("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi — aur kyu")
-    d1, d2, buses = filters(30, "pf")
+    d1, d2, label = _period_filter("pf")
+    buses = sorted(get_accessible_vehicles() or [])   # ✅ Buses selector hata diya — saari accessible buses
     if not buses:
+        st.warning("⚠️ Aapko kisi vehicle ka access nahi diya gaya.")
         return
+    st.caption(f"📅 {label}")
+
     pnl, cats = _pnl(tuple(buses), d1, d2)
     if pnl.empty or pnl["KM"].sum() <= 0:
         st.info("Is period mein data nahi hai.")
         return
 
-    tot = pnl[["KM", "Income", "Fuel", "Expenses", "Salary", "Profit"]].sum()
+    tot = pnl[["KM", "Payment", "Fuel", "Expenses", "Salary", "Profit"]].sum()
     cost = tot["Fuel"] + tot["Expenses"] + tot["Salary"]
     kpi_cards([
-        ("Income", f"₹{tot['Income']:,.0f}", f"{tot['KM']:,.0f} KM chala", "#4f46e5"),
+        ("Payment", f"₹{tot['Payment']:,.0f}", f"{tot['KM']:,.0f} KM chala", "#4f46e5"),
         ("Total Cost", f"₹{cost:,.0f}",
          f"Fuel ₹{tot['Fuel']:,.0f} · Exp ₹{tot['Expenses']:,.0f} · Sal ₹{tot['Salary']:,.0f}", "#f59e0b"),
         ("Profit", f"₹{tot['Profit']:,.0f}",
-         f"Margin {tot['Profit'] / tot['Income'] * 100 if tot['Income'] else 0:.1f}%",
+         f"Margin {tot['Profit'] / tot['Payment'] * 100 if tot['Payment'] > 0 else 0:.1f}%",
          "#16a34a" if tot["Profit"] >= 0 else "#dc2626"),
-        ("Profit / KM", f"₹{tot['Profit'] / tot['KM']:.1f}", f"Income/KM ₹{tot['Income'] / tot['KM']:.1f}", "#06b6d4"),
+        ("Profit / KM", f"₹{tot['Profit'] / tot['KM']:.1f}", f"Payment/KM ₹{tot['Payment'] / tot['KM']:.1f}", "#06b6d4"),
     ])
 
-    for c, name in [("Income", "Income/KM"), ("Fuel", "Fuel/KM"), ("Expenses", "Exp/KM"),
+    for c, name in [("Payment", "Payment/KM"), ("Fuel", "Fuel/KM"), ("Expenses", "Exp/KM"),
                     ("Salary", "Salary/KM"), ("Profit", "Profit/KM")]:
         pnl[name] = (pnl[c] / pnl["KM"].where(pnl["KM"] > 0)).fillna(0)
-    pnl["Margin %"] = (pnl["Profit"] / pnl["Income"].where(pnl["Income"] > 0) * 100).fillna(0)
-    fl = {"inc": tot["Income"] / tot["KM"], "fuel": tot["Fuel"] / tot["KM"], "exp": tot["Expenses"] / tot["KM"],
+    pnl["Margin %"] = (pnl["Profit"] / pnl["Payment"].where(pnl["Payment"] > 0) * 100).fillna(0)
+    fl = {"pay": tot["Payment"] / tot["KM"], "fuel": tot["Fuel"] / tot["KM"], "exp": tot["Expenses"] / tot["KM"],
           "sal": tot["Salary"] / tot["KM"], "profit": tot["Profit"] / tot["KM"]}
     pnl["Kyu?"] = pnl.apply(lambda r: _why(r, fl), axis=1)
     pnl = pnl.sort_values("Profit/KM", ascending=False)
@@ -117,22 +172,22 @@ def render():
     st.subheader("Bus-wise Profit")
     st.bar_chart(pnl.set_index("Bus")[["Profit"]])
     st.dataframe(
-        pnl[["Bus", "KM", "Income", "Fuel", "Expenses", "Salary", "Profit",
+        pnl[["Bus", "KM", "Payment", "Fuel", "Expenses", "Salary", "Profit",
              "Profit/KM", "Margin %", "Kyu?"]].round(1),
         use_container_width=True, hide_index=True,
         column_config={
-            **{c: st.column_config.NumberColumn(c, format="₹%.0f") for c in ["Income", "Fuel", "Expenses", "Salary", "Profit"]},
+            **{c: st.column_config.NumberColumn(c, format="₹%.0f") for c in ["Payment", "Fuel", "Expenses", "Salary", "Profit"]},
             "KM": st.column_config.NumberColumn("KM", format="%.0f"),
             "Profit/KM": st.column_config.NumberColumn("Profit/KM", format="₹%.1f"),
             "Margin %": st.column_config.NumberColumn("Margin %", format="%.1f%%"),
         })
 
-    st.subheader("Income kahan gayi? (cost breakup)")
+    st.subheader("Payment kahan gayi? (cost breakup)")
     st.bar_chart(pnl.set_index("Bus")[["Fuel", "Expenses", "Salary", "Profit"]])
 
     st.subheader("Per-KM comparison (fleet average ke saath)")
-    cmp_df = pnl.set_index("Bus")[["Income/KM", "Fuel/KM", "Exp/KM", "Salary/KM", "Profit/KM"]].round(2)
-    cmp_df.loc["FLEET AVG"] = [fl["inc"], fl["fuel"], fl["exp"], fl["sal"], fl["profit"]]
+    cmp_df = pnl.set_index("Bus")[["Payment/KM", "Fuel/KM", "Exp/KM", "Salary/KM", "Profit/KM"]].round(2)
+    cmp_df.loc["FLEET AVG"] = [fl["pay"], fl["fuel"], fl["exp"], fl["sal"], fl["profit"]]
     st.dataframe(cmp_df.round(2), use_container_width=True)
 
     if not cats.empty:
@@ -142,7 +197,9 @@ def render():
                      use_container_width=True)
 
     zero_fuel = pnl[(pnl["Fuel"] == 0) & (pnl["KM"] > 0)]["Bus"].tolist()
-    st.caption("Salary = duties × driver ka rate (due), jo diya gaya wo nahi. Fuel = fuel_fills ka total. "
+    st.caption("Payment = har bus ke saved Payment Config (Standard / IPKM Slab) se, is period ke Income aur KM par, "
+               "tax aur final fixed deduction ke baad (Payment Summary jaisa). "
+               "Salary = duties × driver ka rate (due), jo diya gaya wo nahi. Fuel = fuel_fills ka total. "
                "Maintenance kharcha vehicle_expenses se aata hai (fuel/diesel/cng category yahan se skip, double count na ho).")
     if zero_fuel:
         st.warning(f"In buses ka fuel ₹0 hai (fuel_fills nahi bhare), isliye profit zyada dikh sakta hai: {', '.join(zero_fuel)}")
