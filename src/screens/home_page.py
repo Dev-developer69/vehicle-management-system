@@ -61,6 +61,11 @@ def home_page():
                 st.session_state['login_state'] = 'analytics'
                 st.rerun()
 
+        # ✅ NEW — AI Analyst (digest + agent). Sabko dikhta hai; view-only ko income data nahi milta.
+        if st.button("🧠 AI Analyst", type='primary', key='btn_ai_analyst', width='stretch'):
+            st.session_state['login_state'] = 'ai_analyst'
+            st.rerun()
+
     st.markdown("""
         <div style='position:fixed;bottom:20px;width:100%;text-align:center;color:white;font-size:0.9rem;'>
             <p>Created with ❤️ by Dev-developer69</p>
