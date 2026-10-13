@@ -1,5 +1,5 @@
 """
-Shared helpers: profit_per_bus.py, mileage_alert.py, staff_scorecard.py teeno isi se data lete hain.
+Shared helpers: profit_per_bus.py, mileage_alert.py, staff_scorecard.py, km_loss_analysis.py sab isi se data/helpers lete hain.
 Rakho: src/screens/analytics_common.py
 
 Saare queries batch mein hote hain (bus-wise loop nahi) aur 1000-row limit se bachne ke liye paginate hote hain.
@@ -201,3 +201,63 @@ def filters(default_days: int, key: str):
         st.info("Bus chuno aur sahi date range do.")
         return str(start), str(end), []
     return str(start), str(end), buses
+
+
+# ───────────── KM Loss page ke helpers ─────────────
+
+def good() -> str: return "#16a34a"
+def bad() -> str:  return "#dc2626"
+def warn() -> str: return "#f59e0b"
+
+
+def money(x, decimals: int = 0) -> str:
+    try:
+        return f"₹{float(x):,.{decimals}f}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def signed(x, decimals: int = 0) -> str:
+    try:
+        x = float(x)
+        return f"{'+' if x > 0 else ''}{x:,.{decimals}f}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def page_header(section: str, title: str, subtitle: str = "") -> None:
+    """Back button + banner (header() ko hi use karta hai)."""
+    header(title, subtitle)
+
+
+def period_filter(key: str):
+    """Returns (d1, d2, label) — dates 'YYYY-MM-DD' strings."""
+    today = date.today()
+    choice = st.radio("Period", ["This Month", "Last Month", "Last 7 Days", "Last 30 Days", "Custom"],
+                      horizontal=True, key=f"{key}_period")
+    if choice == "This Month":
+        d1, d2 = today.replace(day=1), today
+    elif choice == "Last Month":
+        d2 = today.replace(day=1) - timedelta(days=1)
+        d1 = d2.replace(day=1)
+    elif choice == "Last 7 Days":
+        d1, d2 = today - timedelta(days=6), today
+    elif choice == "Last 30 Days":
+        d1, d2 = today - timedelta(days=29), today
+    else:
+        c1, c2 = st.columns(2)
+        d1 = c1.date_input("From", today.replace(day=1), key=f"{key}_from")
+        d2 = c2.date_input("To", today, key=f"{key}_to")
+    return str(d1), str(d2), f"{choice}: {d1} → {d2}"
+
+
+def plot(fig, key: str, xtype: str | None = None) -> None:
+    fig.update_layout(margin=dict(l=10, r=10, t=30, b=10), height=380)
+    if xtype:
+        fig.update_xaxes(type=xtype)
+    st.plotly_chart(fig, width="stretch", key=key)
+
+
+def table(df: pd.DataFrame, formats: dict | None = None) -> None:
+    fm = {k: v for k, v in (formats or {}).items() if k in df.columns}
+    st.dataframe(df.style.format(fm, na_rep="-"), hide_index=True, width="stretch")
