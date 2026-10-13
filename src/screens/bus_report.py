@@ -20,6 +20,7 @@ from src.database.db import (
 )
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox
+from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
 
 
 
@@ -234,6 +235,46 @@ def _filter_by_range(df, start, end, date_col="Date"):
     return df[(d >= pd.Timestamp(start)) & (d <= pd.Timestamp(end))]
 
 
+def _expenses_for_range(bus_number: str, from_date: str, to_date: str) -> pd.DataFrame:
+    """Vehicle expenses ka is range ka hissa — recurring (installment/insurance) kharche
+    apne coverage ke periods me barabar baante hue (Profit per Bus jaisa).
+    Output columns purane exp jaise: Date, Category, Amount.
+    Har row ki Date us half (1-15 / 16-31) ki shuruaat hoti hai, taaki
+    01-31 ko halves me todna (_filter_by_range) sahi chale. Recurring rows ke
+    Category me ↻ laga hota hai."""
+    exp = get_vehicle_expenses(bus_number)
+    if exp.empty:
+        return exp
+    exp = exp.copy()
+    exp["Date"] = pd.to_datetime(exp["Date"])
+    exp["Amount"] = pd.to_numeric(exp["Amount"], errors="coerce").fillna(0)
+
+    e = pd.DataFrame({
+        "bus_number": bus_number,
+        "date": exp["Date"],
+        "category": exp["Category"].fillna("").astype(str),
+        "amount": exp["Amount"],
+    }).dropna(subset=["date"])
+
+    rules = _load_rules()
+    start, end = pd.Timestamp(from_date), pd.Timestamp(to_date)
+    parts, cur = [], start
+    while cur <= end:                                   # range ko 1-15 / 16-31 halves me todo
+        if cur.day <= 15:
+            h_end = min(cur.replace(day=15), end)
+        else:
+            h_end = min(cur + pd.offsets.MonthEnd(0), end)
+        contrib, _ = _split_expenses(e, rules, cur, h_end)
+        if not contrib.empty:
+            parts.append(pd.DataFrame({"Date": cur, "Category": contrib["Category"].values,
+                                       "Amount": contrib["amount"].values}))
+        cur = h_end + pd.Timedelta(days=1)
+
+    if not parts:
+        return exp.iloc[0:0]
+    return pd.concat(parts, ignore_index=True)
+
+
 def _p_suffix(p1_val, p2_val, fmt):
     """Dono halves (1-15 aur 16-31) ki values sirf number/unit ke saath
     dikhata hai — bina 'periodname:' label ke, jaise '12 days · 0 days'."""
@@ -302,10 +343,7 @@ def _period_frames(bus_number: str, year: int, month: int, period: str, from_dat
     vr = _get_vehicle_records_for_period(bus_number, year, month, period)
     fills = get_fuel_fills(bus_number, from_date, to_date)
 
-    exp = get_vehicle_expenses(bus_number)
-    if not exp.empty:
-        exp["Date"] = pd.to_datetime(exp["Date"])
-        exp = exp[(exp["Date"] >= pd.Timestamp(from_date)) & (exp["Date"] <= pd.Timestamp(to_date))]
+    exp = _expenses_for_range(bus_number, from_date, to_date)   # ✅ recurring kharche baante hue
 
     sal = get_driver_salary(bus_number=bus_number)
     if not sal.empty:
@@ -709,7 +747,8 @@ def _all_buses_view(accessible):
 
     start, end = _get_date_range(year, month, period)
     from_date, to_date = str(start.date()), str(end.date())
-    ckey = f"br_all_{from_date}_{to_date}_{'|'.join(accessible)}"
+    rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
+    ckey = f"br_all_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}"
 
     # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
     if load or ckey not in st.session_state:
@@ -777,7 +816,8 @@ def _all_buses_view(accessible):
     # ── ✏️ Editable kharche ──
     st.markdown("#### ✏️ Kharche edit karo")
     st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — summary, final table, "
-               "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao.")
+               "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao. "
+               "(Vehicle Expenses me installment/insurance jaise recurring kharche apne periods me baante hue hain.)")
     if saved:
         st.caption(
             f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}. Saved row ki values calculated values ko "
@@ -1124,16 +1164,14 @@ def bus_report_view():
     st.markdown("---")
 
     # ── Period ka data fetch (cached) ──
-    report_key = f"br_report_v2_{bus_number}_{from_date}_{to_date}"
+    rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
+    report_key = f"br_report_v3_{bus_number}_{from_date}_{to_date}_{rules_sig}"
     if load or report_key not in st.session_state:
         vr = _get_vehicle_records_for_period(bus_number, year, br_month, br_period)
 
         fills = get_fuel_fills(bus_number, from_date, to_date)
 
-        exp = get_vehicle_expenses(bus_number)
-        if not exp.empty:
-            exp["Date"] = pd.to_datetime(exp["Date"])
-            exp = exp[(exp["Date"] >= pd.Timestamp(from_date)) & (exp["Date"] <= pd.Timestamp(to_date))]
+        exp = _expenses_for_range(bus_number, from_date, to_date)   # ✅ recurring kharche baante hue
 
         sal = get_driver_salary(bus_number=bus_number)
         if not sal.empty:
@@ -1329,6 +1367,13 @@ def bus_report_view():
     with e3:
         _metric_card("Expected Driver Salary", f"₹{full['expected_salary']:,.0f}",
                      sublabel=_sub("duties × per-duty rate se", "expected_salary", fmt_rs))
+
+    # ↻ recurring kharche (installment/insurance) ka hissa kitna shamil hai
+    rec_part = (float(exp.loc[exp["Category"].astype(str).str.contains("↻", regex=False), "Amount"].sum())
+                if not exp.empty else 0.0)
+    if rec_part > 0:
+        st.caption(f"↻ Vehicle Expenses me ₹{rec_part:,.0f} recurring kharche (installment/insurance) ka is period ka hissa shamil hai. "
+                   f"Rules Expenses page me set hote hain.")
 
     st.markdown("<br>", unsafe_allow_html=True)
 
