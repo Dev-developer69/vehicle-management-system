@@ -9,9 +9,106 @@ from src.database.db import (
     get_maintenance_records,
 )
 from src.database.auth import get_accessible_vehicles
+from src.database.config import supabase_admin
 from src.ui.excel_format import _get_date_range, year_selectbox
+from src.screens.profit_per_bus import (
+    _load_rules, _rule_for, _split_expenses, _FREQ_UI, _UI_TO_FREQ,
+)
 
 ALL_BUSES = [("3131", "3131_E"), ("0303", "0303_E"), ("7389", "7389_E"), ("2350", "2350_E"), ("AT7389", "AT7389_E")]
+_FUEL_CATS = {"fuel", "diesel", "cng"}
+
+
+# ══════════════════════════════════════════════
+# RECURRING RULES EDITOR
+# ══════════════════════════════════════════════
+def _rules_editor(buses: list):
+    with st.expander("⚙️ Recurring expenses (installment / insurance jaise)"):
+        st.caption("Jo kharcha mahine ya saal mein ek baar kata ho (installment, insurance), use yahan batao — "
+                   "Profit per Bus (aur neeche 'Baanta hua' option) me wo ek hi period mein nahi girega, "
+                   "apne saare periods mein barabar baant diya jayega.")
+
+        cats = {}
+        for b in buses:
+            df = get_vehicle_expenses(b)
+            if df.empty or "Category" not in df:
+                continue
+            for name in df["Category"].dropna().astype(str).str.strip().unique():
+                if name and name.lower() not in _FUEL_CATS:
+                    cats.setdefault(name.lower(), name)
+
+        if not cats:
+            st.info("Abhi koi expense category nahi mili.")
+            return
+
+        rules = _load_rules()
+        keys = sorted(cats)
+        current = {k: _rule_for(k, rules) for k in keys}
+        ed_df = pd.DataFrame({
+            "Category": [cats[k] for k in keys],
+            "Kitni baar lagta hai": [_FREQ_UI[current[k]] for k in keys],
+        })
+        edited = st.data_editor(
+            ed_df, hide_index=True, width='stretch', key="exp_rules_editor", disabled=["Category"],
+            column_config={"Kitni baar lagta hai": st.column_config.SelectboxColumn(
+                "Kitni baar lagta hai", options=list(_UI_TO_FREQ), required=True)})
+
+        if st.button("💾 Save rules", key="exp_rules_save", type="primary"):
+            user = st.session_state.get("user")
+            email = user.email if user else "unknown"
+            new = {k: _UI_TO_FREQ[v] for k, v in zip(keys, edited["Kitni baar lagta hai"])}
+            changed = [{"category": k, "frequency": v, "updated_by": email}
+                       for k, v in new.items() if v != current[k]]
+            if not changed:
+                st.info("Koi badlav nahi.")
+            else:
+                try:
+                    supabase_admin.table("expense_recurrence").upsert(changed, on_conflict="category").execute()
+                    _load_rules.clear()
+                    # cached bus totals purane rules ke hisaab se the — hata do
+                    for k in [k for k in st.session_state if str(k).startswith("exp_cache_")]:
+                        st.session_state.pop(k, None)
+                    st.success(f"{len(changed)} rule save ho gaye.")
+                    st.rerun()
+                except Exception as ex:
+                    st.error(f"Save nahi hua: {ex}")
+                    st.caption("Shayad `expense_recurrence` table nahi bani. Pehle wala SQL Supabase me chalao.")
+
+
+# ══════════════════════════════════════════════
+# COST HELPERS
+# ══════════════════════════════════════════════
+def _vehicle_exp(bus: str, start, end, distribute: bool, rules: dict):
+    """Returns (total, category_df[Category, Amount], recurring_part).
+    distribute=False -> jis date ko kharcha hua, usi period me poora.
+    distribute=True  -> recurring kharche apne coverage ke periods me barabar baante hue (Profit page jaisa)."""
+    empty = pd.DataFrame(columns=["Category", "Amount"])
+    df = get_vehicle_expenses(bus)
+    if df.empty:
+        return 0.0, empty, 0.0
+    df = df.copy()
+    df["Date"] = pd.to_datetime(df["Date"])
+    df["Amount"] = pd.to_numeric(df["Amount"], errors="coerce").fillna(0)
+
+    if not distribute:
+        df = df[(df["Date"] >= start) & (df["Date"] <= end)]
+        if df.empty:
+            return 0.0, empty, 0.0
+        cat = df.groupby("Category")["Amount"].sum().reset_index()
+        return float(df["Amount"].sum()), cat, 0.0
+
+    e = pd.DataFrame({
+        "bus_number": bus,
+        "date": df["Date"],
+        "category": df["Category"].fillna("").astype(str),
+        "amount": df["Amount"],
+    }).dropna(subset=["date"])
+    contrib, _ = _split_expenses(e, rules, pd.Timestamp(start), pd.Timestamp(end))
+    if contrib.empty:
+        return 0.0, empty, 0.0
+    cat = contrib.groupby("Category")["amount"].sum().reset_index().rename(columns={"amount": "Amount"})
+    rec = float(contrib.loc[contrib["recurring"], "amount"].sum())
+    return float(contrib["amount"].sum()), cat, rec
 
 
 def _get_diesel_cost(bus: str, start, end, month: int, period: str) -> float:
@@ -41,13 +138,11 @@ def _get_maintenance_cost(bus: str, start, end) -> float:
     return float(maint_df["Cost"].sum()) if not maint_df.empty else 0.0
 
 
-def _show_bus_detail(bus: str, start, end, month: int, period: str):
-    exp_df = get_vehicle_expenses(bus)
-    if not exp_df.empty:
-        exp_df["Date"] = pd.to_datetime(exp_df["Date"])
-        exp_df = exp_df[(exp_df["Date"] >= start) & (exp_df["Date"] <= end)]
-
-    vehicle_exp_total = float(exp_df["Amount"].sum()) if not exp_df.empty else 0.0
+# ══════════════════════════════════════════════
+# BUS DETAIL
+# ══════════════════════════════════════════════
+def _show_bus_detail(bus: str, start, end, month: int, period: str, distribute: bool, rules: dict):
+    vehicle_exp_total, cat_df, rec_part = _vehicle_exp(bus, start, end, distribute, rules)
     diesel_cost  = _get_diesel_cost(bus, start, end, month, period)
     salary_cost  = _get_salary_cost(bus, start, end)
     maint_cost   = _get_maintenance_cost(bus, start, end)
@@ -72,12 +167,13 @@ def _show_bus_detail(bus: str, start, end, month: int, period: str):
     st.markdown("</div>", unsafe_allow_html=True)
     st.markdown("<br>", unsafe_allow_html=True)
 
-    if not exp_df.empty:
+    if not cat_df.empty:
         st.markdown("**🧾 Vehicle Expenses — Category wise:**")
-        cat_df = exp_df.groupby("Category")["Amount"].sum().reset_index()
         cat_df = cat_df.sort_values("Amount", ascending=False)
         cat_df["Amount"] = cat_df["Amount"].apply(lambda x: f"₹{x:,.0f}")
         st.dataframe(cat_df, width='stretch', hide_index=True)
+        if distribute and rec_part > 0:
+            st.caption(f"↻ wali rows recurring kharche ka is period ka hissa hain (₹{rec_part:,.0f}).")
 
     sal_df = get_driver_salary(bus_number=bus)
     if not sal_df.empty:
@@ -101,6 +197,9 @@ def _show_bus_detail(bus: str, start, end, month: int, period: str):
     st.markdown("<br>", unsafe_allow_html=True)
 
 
+# ══════════════════════════════════════════════
+# PAGE
+# ══════════════════════════════════════════════
 def expenses():
     if st.button('Home page', type='secondary', width='stretch',
                  icon=':material/home:', shortcut='control+backspace'):
@@ -166,26 +265,27 @@ def expenses():
     with fc3:
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("🔄 Refresh", key="exp_refresh", width='stretch'):
-            for bus, _ in visible_buses:
-                st.session_state.pop(f"exp_cache_{bus}", None)
+            for k in [k for k in st.session_state if str(k).startswith("exp_cache_")]:
+                st.session_state.pop(k, None)
             st.session_state["open_bus_detail"] = None
             st.rerun()
 
+    distribute = st.toggle(
+        "↻ Recurring kharche baante hue dikhao (installment / insurance — Profit page jaisa)",
+        value=True, key="exp_distribute",
+    )
+
     year       = summary_year
     start, end = _get_date_range(year, summary_month, summary_period)
+    rules      = _load_rules()
+    rules_sig  = hash(tuple(sorted(rules.items())))
 
     # ── Per bus totals (cached) ──
     bus_data = {}
     for bus, _ in visible_buses:
-        cache_key = f"exp_cache_{bus}_{year}_{summary_month}_{summary_period}"
+        cache_key = f"exp_cache_{bus}_{year}_{summary_month}_{summary_period}_{int(distribute)}_{rules_sig}"
         if cache_key not in st.session_state:
-            exp_df = get_vehicle_expenses(bus)
-            if not exp_df.empty:
-                exp_df["Date"] = pd.to_datetime(exp_df["Date"])
-                exp_df = exp_df[(exp_df["Date"] >= start) & (exp_df["Date"] <= end)]
-                vehicle_exp = float(exp_df["Amount"].sum()) if not exp_df.empty else 0.0
-            else:
-                vehicle_exp = 0.0
+            vehicle_exp, _cat, _rec = _vehicle_exp(bus, start, end, distribute, rules)
             diesel_cost = _get_diesel_cost(bus, start, end, summary_month, summary_period)
             salary_cost = _get_salary_cost(bus, start, end)
             maint_cost  = _get_maintenance_cost(bus, start, end)
@@ -227,7 +327,6 @@ def expenses():
             </div>
             """, unsafe_allow_html=True)
 
-            # Toggle button (invisible — sits over the card visually)
             if st.button(
                 "▼ Details" if not is_open else "▲ Close",
                 key=f"card_toggle_{bus}",
@@ -246,7 +345,7 @@ def expenses():
     if open_bus and open_bus in [b for b, _ in visible_buses]:
         st.markdown("<br>", unsafe_allow_html=True)
         st.markdown("---")
-        _show_bus_detail(open_bus, start, end, summary_month, summary_period)
+        _show_bus_detail(open_bus, start, end, summary_month, summary_period, distribute, rules)
         st.markdown("---")
 
     # ── Grand total ──
@@ -258,6 +357,10 @@ def expenses():
         <span style='color:#9B59B6;font-size:1.5rem;font-weight:bold;'>₹{grand_total:,.0f}</span>
     </div>
     """, unsafe_allow_html=True)
+
+    # ── Recurring rules ──
+    st.markdown("<br>", unsafe_allow_html=True)
+    _rules_editor([b for b, _ in visible_buses])
 
     st.markdown("""
     <div style='position:fixed;bottom:20px;width:100%;text-align:center;color:white;font-size:0.9rem;'>
