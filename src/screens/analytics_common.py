@@ -1,165 +1,203 @@
-"""Analytics pages ka shared UI — bento theme, dark/light toggle ke saath.
-Profit per Bus, Mileage Drop Alert, Staff Scorecard, KM Loss — sab yahin se header, period filter,
-KPI cards, charts aur tables lete hain.
-Rakho: src/ui/analytics_ui.py
 """
-import html as _html
-from datetime import date
+Shared helpers: profit_per_bus.py, mileage_alert.py, staff_scorecard.py teeno isi se data lete hain.
+Rakho: src/screens/analytics_common.py
+
+Saare queries batch mein hote hain (bus-wise loop nahi) aur 1000-row limit se bachne ke liye paginate hote hain.
+"""
+from datetime import date, timedelta
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
-from src.ui.bento_ui import bento_layout, title_tile, is_light
-from src.ui.excel_format import year_selectbox, _get_date_range, _render_html_table
+from src.database.config import supabase
 
-PALETTE = ["#38BDF8", "#A78BFA", "#F472B6", "#FFB347", "#7B8CFF", "#34D399"]
-
-
-# ───────────── colors / small helpers ─────────────
-def c(dark: str, light: str) -> str:
-    return light if is_light() else dark
+HOME_STATE = "analytics"  # Back button analytics hub pe jaata hai
+DEFAULT_SCHED = 466
+_JUNK = {"", "none", "no", "test", "nan"}
 
 
-def good() -> str:
-    return c("#34D399", "#16A34A")
+def clean_name(val) -> str:
+    s = str(val or "").strip()
+    return "" if s.lower() in _JUNK else s.title()
 
 
-def bad() -> str:
-    return c("#F87171", "#DC2626")
+# ───────────── Supabase helpers ─────────────
+
+def fetch_all(q, page: int = 1000) -> list:
+    """Supabase ke 1000-row limit ko paginate karke saari rows laata hai. q pe pehle se order lagao."""
+    out, i = [], 0
+    while True:
+        r = q.range(i, i + page - 1).execute().data or []
+        out += r
+        if len(r) < page:
+            return out
+        i += page
 
 
-def warn() -> str:
-    return c("#FFB347", "#d97706")
+def fetch_rows(table: str, cols: str, buses, d1: str | None = None, d2: str | None = None,
+               date_col: str = "date") -> list:
+    q = supabase.table(table).select(cols).in_("bus_number", list(buses))
+    if d1:
+        q = q.gte(date_col, d1)
+    if d2:
+        q = q.lte(date_col, d2)
+    return fetch_all(q.order(date_col).order("id"))
 
 
-def money(v: float) -> str:
-    return f"₹{v:,.0f}"
+@st.cache_data(ttl=600, show_spinner=False)
+def all_buses() -> list:
+    try:
+        rows = fetch_all(supabase.table("vehicle_scheduled_km").select("bus_number").order("bus_number"))
+        buses = sorted({r["bus_number"] for r in rows})
+        if buses:
+            return buses
+    except Exception:
+        pass
+    rows = fetch_all(supabase.table("vehicle_records").select("bus_number").order("id"))
+    return sorted({r["bus_number"] for r in rows})
 
 
-def signed(text: str, v: float) -> str:
-    color = good() if v >= 0 else bad()
-    return f"<span style='color:{color};font-weight:600;'>{text}</span>"
+# ───────────── Data loaders (cached, batch) ─────────────
+
+_COLS = ["Bus", "Date", "Status", "Driver", "Conductor", "Sched", "Actual",
+         "Diesel", "DieselKM", "Income", "Pending"]
+_REC_MAP = {"bus_number": "Bus", "date": "Date", "status": "Status", "driver_name": "Driver Name",
+            "conductor_name": "Conductor Name", "scheduled_km": "Scheduled KM", "actual_km": "Actual KM",
+            "diesel": "Diesel", "diesel_km": "Diesel KM", "income": "Income"}
 
 
-def _rgb(h: str) -> str:
-    h = h.lstrip("#")
-    return f"{int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)}"
+@st.cache_data(ttl=300, show_spinner="Data load ho raha hai...")
+def load_records(buses: tuple, d1: str, d2: str) -> pd.DataFrame:
+    rows = fetch_rows("vehicle_records", ",".join(_REC_MAP), buses, d1, d2)
+    if not rows:
+        return pd.DataFrame(columns=_COLS)
+    df = pd.DataFrame(rows).rename(columns=_REC_MAP)
+    df = df.reindex(columns=list(_REC_MAP.values()))
+    df["Date"] = pd.to_datetime(df["Date"]).dt.strftime("%Y-%m-%d")
+    df["Status"] = df["Status"].fillna("Present")
+    for c in ["Scheduled KM", "Actual KM", "Income", "Diesel", "Diesel KM"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    sk = fetch_all(supabase.table("vehicle_scheduled_km").select("bus_number,scheduled_km")
+                   .in_("bus_number", list(buses)).order("bus_number"))
+    default_sched = {r["bus_number"]: int(r["scheduled_km"] or DEFAULT_SCHED) for r in sk}
+
+    on_leave = df["Status"] == "On Leave"
+    df["Pending"] = (~on_leave) & df["Actual KM"].isna()      # entry baaki
+    df["Actual"] = df["Actual KM"].fillna(0)
+    sched = df["Scheduled KM"].fillna(0)
+    df["Sched"] = sched.where(sched > 0, df["Bus"].map(default_sched).fillna(DEFAULT_SCHED))
+    df["Driver"] = df["Driver Name"].map(clean_name)
+    df["Conductor"] = df["Conductor Name"].map(clean_name)
+    df["DieselKM"] = df["Diesel KM"]
+    return df[_COLS].reset_index(drop=True)
 
 
-# ───────────── KPI cards ─────────────
-def kpi(col, title: str, value, sub: str, dark_c: str, light_c: str):
-    acc = c(dark_c, light_c)
-    esc = lambda x: _html.escape(str(x))
-    col.markdown(
-        f"<div class='sp-card' style='--tint:{_rgb(acc)};--a1:.26;--a2:.05;text-align:left;"
-        f"border-color:{acc}73 !important;'>"
-        f"<div style='font-size:.72rem;letter-spacing:.08em;opacity:.7;'>{esc(title).upper()}</div>"
-        f"<div style='font-size:1.6rem;font-weight:600;color:{acc};margin:2px 0;'>{esc(value)}</div>"
-        f"<div style='font-size:.8rem;opacity:.8;'>{esc(sub)}</div></div>",
-        unsafe_allow_html=True,
-    )
+_SPLIT_MAP = {"date": "Date",
+              "driver_1": "Driver 1", "driver_1_km": "Driver 1 KM",
+              "driver_2": "Driver 2", "driver_2_km": "Driver 2 KM",
+              "conductor_1": "Conductor 1", "conductor_1_km": "Conductor 1 KM",
+              "conductor_2": "Conductor 2", "conductor_2_km": "Conductor 2 KM"}
 
 
-def kpi_row(items: list):
-    """items = [(title, value, sub, dark_color, light_color), ...]"""
-    for col, it in zip(st.columns(len(items)), items):
-        kpi(col, *it)
+@st.cache_data(ttl=300, show_spinner=False)
+def load_splits(buses: tuple, d1: str, d2: str) -> pd.DataFrame:
+    """Split-duty entries (get_duty_splits jaisa format) + 'Bus' column."""
+    cols = ["Bus"] + list(_SPLIT_MAP.values())
+    rows = fetch_rows("vehicle_duty_splits", "*", buses, d1, d2)
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(rows).rename(columns={**_SPLIT_MAP, "bus_number": "Bus"})
+    return df.reindex(columns=cols)
 
 
-# ───────────── charts ─────────────
-def plot(fig, key: str, height: int = 360, xtype: str = "category"):
-    grid = "rgba(30,40,80,0.10)" if is_light() else "rgba(255,255,255,0.08)"
-    fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=height,
-        font=dict(color=c("#EBEEF8", "#1B2030"), size=12),
-        margin=dict(t=24, b=10, l=10, r=10),
-        legend=dict(orientation="h", y=-0.18, x=0.5, xanchor="center", bgcolor="rgba(0,0,0,0)"),
-        xaxis=dict(type=xtype, gridcolor=grid),
-        yaxis=dict(gridcolor=grid, zerolinecolor=grid, tickformat=",.0f"),
-    )
-    st.plotly_chart(fig, width='stretch', key=key, config={"displayModeBar": False, "responsive": True})
+@st.cache_data(ttl=300, show_spinner=False)
+def load_rates() -> dict:
+    """{(bus, driver_lower): rate}. Bus 'ALL' = sab vehicles ka fallback rate."""
+    rows = fetch_all(supabase.table("driver_salary_rates").select("bus_number,driver_name,rate")
+                     .order("bus_number").order("driver_name"))
+    return {(r["bus_number"], (r["driver_name"] or "").strip().lower()): float(r["rate"] or 0) for r in rows}
 
 
-# ───────────── tables ─────────────
-def table(df: pd.DataFrame, formats: dict = None, total_row: dict = None):
-    """Theme-aware HTML table. formats = {col: '{:,.0f}' ya callable(v)->html}.
-    Jis column ka format nahi, uska text escape hota hai (naam wagairah me HTML na ghuse)."""
-    formats = formats or {}
-    d = df.copy()
-    for col in d.columns:
-        f = formats.get(col)
-        if f is not None:
-            fn = f if callable(f) else f.format
-            d[col] = d[col].map(lambda v, fn=fn: "" if (v is None or (not isinstance(v, str) and pd.isna(v))) else fn(v))
-        elif d[col].dtype == object:
-            d[col] = d[col].map(lambda v: "" if (v is None or (not isinstance(v, str) and pd.isna(v))) else _html.escape(str(v)))
-    _render_html_table(d, total_row=total_row)
+def rate_for(rates: dict, bus: str, name: str) -> float:
+    k = (name or "").strip().lower()
+    return rates.get((bus, k), rates.get(("ALL", k), 0.0))
 
 
-# ───────────── header + period filter ─────────────
-def page_header(label: str, title: str, subtitle: str = None, back_target: str = "analytics"):
-    bento_layout()
-    c_title, c_home, c_back = st.columns([6, 3, 3], vertical_alignment="center")
-    with c_title:
-        title_tile(label, title)
-    with c_home:
-        if st.button('Home', key='nav_home', type='secondary', width='stretch',
-                     icon=':material/home:', shortcut='control+backspace'):
-            st.session_state['login_state'] = None
-            st.rerun()
-    with c_back:
-        if st.button('Back', key='nav_back', type='primary', width='stretch',
-                     icon=':material/arrow_back:', shortcut='control+enter'):
-            st.session_state['login_state'] = back_target
-            st.rerun()
-    if subtitle:
-        st.caption(subtitle)
+@st.cache_data(ttl=300, show_spinner=False)
+def load_maintenance(buses: tuple) -> pd.DataFrame:
+    cols = ["Bus", "Date", "Service Type"]
+    rows = fetch_all(supabase.table("maintenance_records").select("bus_number,record_date,service_type")
+                     .in_("bus_number", list(buses)).order("record_date").order("id"))
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(rows).rename(columns={"bus_number": "Bus", "record_date": "Date",
+                                            "service_type": "Service Type"})
+    df["Date"] = df["Date"].astype(str).str[:10]
+    return df[cols]
 
 
-def _half_start(year: int, month: int, period: str, back: int) -> str:
-    """Period ki start date, `back` half-periods peeche (1-15 <-> 16-31)."""
-    y, m, h = year, month, (0 if period == "1-15" else 1)
-    for _ in range(back):
-        if h == 1:
-            h = 0
-        else:
-            h, m = 1, m - 1
-            if m == 0:
-                m, y = 12, y - 1
-    return str(date(y, m, 1 if h == 0 else 16))
+# ───────────── UI helpers ─────────────
+
+_CSS = """
+<style>
+.an-banner{background:linear-gradient(135deg,#4f46e5 0%,#7c3aed 55%,#c026d3 100%);padding:22px 28px;
+  border-radius:18px;margin:6px 0 18px;box-shadow:0 8px 24px rgba(79,70,229,.35)}
+.an-banner h1{color:#fff;margin:0;padding:0;font-size:1.9rem}
+.an-banner p{color:rgba(255,255,255,.88);margin:4px 0 0;font-size:.95rem}
+.an-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:6px 0 14px}
+.an-kpi{border-radius:16px;padding:16px 18px;background:rgba(124,58,237,.10);
+  border:1px solid rgba(124,58,237,.30);border-left:5px solid var(--c,#7c3aed)}
+.an-kpi .l{font-size:.78rem;opacity:.75;text-transform:uppercase;letter-spacing:.06em}
+.an-kpi .v{font-size:1.65rem;font-weight:700;line-height:1.3;color:var(--c,inherit)}
+.an-kpi .s{font-size:.8rem;opacity:.7}
+.an-card{border-radius:18px;padding:20px 22px 12px;margin-top:8px;background:rgba(124,58,237,.12);
+  border:1px solid rgba(124,58,237,.35);border-top:5px solid var(--c,#7c3aed);min-height:112px}
+.an-card .t{font-size:1.25rem;font-weight:700}
+.an-card .d{font-size:.88rem;opacity:.75;margin-top:4px}
+[data-testid="stMain"] h3{border-left:5px solid #7c3aed;padding-left:12px;margin-top:1.4rem}
+[data-testid="stDataFrame"]{border-radius:14px;overflow:hidden}
+</style>
+"""
 
 
-def period_filter(key: str, lookback: list = None, lookback_default: int = 0):
-    """Year · Month · Period (1-15 / 16-31) — baaki pages jaisa. Returns (d1, d2, label).
-    lookback=[0,1,2,4] do to ek extra dropdown aata hai: analysis window me itne pichle periods bhi judte hain
-    (jin pages ko baseline/history chahiye, jaise Mileage Alert)."""
-    widths = [1, 2, 2] + ([2] if lookback else []) + [1]
-    cols = st.columns(widths)
-    with cols[0]:
-        year = year_selectbox(key=f"{key}_year")
-    with cols[1]:
-        month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
-                             format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"{key}_month")
-    with cols[2]:
-        default_half = "1-15" if date.today().day <= 15 else "16-31"
-        period = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
-                          horizontal=True, key=f"{key}_period")
-    back = 0
-    if lookback:
-        with cols[3]:
-            back = st.selectbox("History", options=lookback, index=lookback.index(lookback_default),
-                                format_func=lambda n: "Sirf yahi period" if n == 0 else f"+{n} pichle period",
-                                key=f"{key}_lb")
-    with cols[-1]:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Load", key=f"{key}_refresh", width='stretch'):
-            st.cache_data.clear()
-            st.rerun()
-    start, end = _get_date_range(year, month, period)
-    d1 = _half_start(year, month, period, back) if back else str(start.date())
-    d2 = str(end.date())
-    label = f"{date(2000, month, 1).strftime('%B')} {year} ({period})"
-    if back:
-        label += f" · baseline ke liye {back} pichle period ({d1} se)"
-    return d1, d2, label
+def inject_css() -> None:
+    st.markdown(_CSS, unsafe_allow_html=True)
+
+
+def banner(title: str, subtitle: str = "") -> None:
+    st.markdown(f'<div class="an-banner"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
+
+
+def kpi_cards(items) -> None:
+    """items = [(label, value, sub, color_hex), ...]"""
+    html = "".join(
+        f'<div class="an-kpi" style="--c:{c}"><div class="l">{l}</div><div class="v">{v}</div>'
+        f'<div class="s">{sub}</div></div>' for l, v, sub, c in items)
+    st.markdown(f'<div class="an-kpis">{html}</div>', unsafe_allow_html=True)
+
+
+def header(title: str, subtitle: str = "") -> None:
+    inject_css()
+    if st.button("⬅ Back", key=f"back_{title}"):
+        st.session_state["login_state"] = HOME_STATE
+        st.rerun()
+    banner(title, subtitle)
+
+
+def filters(default_days: int, key: str):
+    """Returns (d1, d2, buses) — buses khaali ho to page ko return kar dena chahiye."""
+    buses_all = all_buses()
+    today = date.today()
+    c1, c2, c3, c4 = st.columns([2, 2, 3, 1])
+    start = c1.date_input("From", today - timedelta(days=default_days), key=f"{key}_from")
+    end = c2.date_input("To", today, key=f"{key}_to")
+    buses = c3.multiselect("Buses", buses_all, default=buses_all, key=f"{key}_buses")
+    c4.write("")
+    if c4.button("🔄", key=f"{key}_refresh", help="Fresh data load karo"):
+        st.cache_data.clear()
+        st.rerun()
+    if not buses or start > end:
+        st.info("Bus chuno aur sahi date range do.")
+        return str(start), str(end), []
+    return str(start), str(end), buses
