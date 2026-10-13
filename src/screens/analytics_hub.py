@@ -4,29 +4,32 @@ Rakho: src/screens/analytics_hub.py
 """
 import streamlit as st
 
-from src.screens.analytics_common import inject_css, banner
+from src.ui.analytics_ui import page_header, c, rgb
 
-# (icon+title, description, button key, login_state, color)
+# (icon+title, description, button key, login_state, dark color, light color)
 CARDS = [
-    ("📉 KM Loss Analysis", "KM kahan aur kyu gira — reasons ke saath", "hub_km_loss", "km_loss", "#ef4444"),
-    ("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi, aur kyu", "hub_profit_bus", "profit_bus", "#16a34a"),
-    ("⛽ Mileage Drop Alert", "Mileage girawat — driver ka asar ya maintenance?", "hub_mileage_alert", "mileage_alert", "#f59e0b"),
-    ("🧑‍✈️ Staff Scorecard", "Driver/Conductor ranking: income, KM, mileage, absence", "hub_staff_score", "staff_score", "#4f46e5"),
+    ("📉 KM Loss Analysis", "KM kahan aur kyu gira — reasons ke saath", "hub_km_loss", "km_loss", "#F87171", "#DC2626"),
+    ("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi, aur kyu", "hub_profit_bus", "profit_bus", "#34D399", "#16A34A"),
+    ("⛽ Mileage Drop Alert", "Mileage girawat — driver ka asar ya maintenance?", "hub_mileage_alert", "mileage_alert", "#FFB347", "#d97706"),
+    ("🧑‍✈️ Staff Scorecard", "Driver/Conductor ranking: income, KM, mileage, absence", "hub_staff_score", "staff_score", "#7B8CFF", "#4f46e5"),
 ]
 
 
 def render():
-    inject_css()
-    if st.button("⬅ Back", key="back_analytics_hub"):
-        st.session_state["login_state"] = None
-        st.rerun()
-    banner("📊 Analytics", "Kaunsa report dekhna hai? Card chuno")
+    # Hub ka Back pehle Home hi jaata tha, isliye yahan sirf Home button (back_target=None)
+    page_header("Analytics", "📊 Analytics", "Kaunsa report dekhna hai? Card chuno", back_target=None)
     for i in range(0, len(CARDS), 2):
         cols = st.columns(2, gap="medium")
-        for col, (title, desc, key, state, color) in zip(cols, CARDS[i:i + 2]):
+        for col, (title, desc, key, state, dark_c, light_c) in zip(cols, CARDS[i:i + 2]):
             with col:
-                st.markdown(f'<div class="an-card" style="--c:{color}"><div class="t">{title}</div>'
-                            f'<div class="d">{desc}</div></div>', unsafe_allow_html=True)
+                acc = c(dark_c, light_c)
+                st.markdown(
+                    f"<div class='sp-card' style='--tint:{rgb(acc)};--a1:.26;--a2:.05;text-align:left;"
+                    f"border-color:{acc}73 !important;min-height:112px;'>"
+                    f"<div style='font-size:1.2rem;font-weight:600;'>{title}</div>"
+                    f"<div style='font-size:.88rem;opacity:.75;margin-top:4px;'>{desc}</div></div>",
+                    unsafe_allow_html=True,
+                )
                 if st.button("Open →", type="primary", key=key, width="stretch"):
                     st.session_state["login_state"] = state
                     st.rerun()
