@@ -1,35 +1,20 @@
 """
 KM Loss Analysis page.
-Run: pages/ folder mein rakho (ya apne router se render() call karo).
-Pehle vehicle_loss_reasons.sql Supabase mein chala lo.
-NOTE: neeche import path apne project ke hisaab se badlo (db.py ka actual module).
 """
-from datetime import date, timedelta
-
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
+from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase, supabase_admin
 from src.database.db import get_vehicle_records, get_scheduled_km
+from src.ui.analytics_ui import page_header, period_filter, plot, table, money, signed, good, bad, warn
 
 REASONS = ["Conductor Absent", "Driver Absent", "Breakdown", "Other"]
 NO_REASON = "Reason not entered"
 
 
 # ───────────────────────── DB helpers ─────────────────────────
-@st.cache_data(ttl=600, show_spinner=False)
-def _all_buses() -> list:
-    try:
-        res = supabase.table("vehicle_scheduled_km").select("bus_number").execute()
-        buses = sorted({r["bus_number"] for r in (res.data or [])})
-        if buses:
-            return buses
-    except Exception:
-        pass
-    res = supabase.table("vehicle_records").select("bus_number").limit(5000).execute()
-    return sorted({r["bus_number"] for r in (res.data or [])})
-
-
 def get_loss_reasons(buses: list, d1: str, d2: str) -> pd.DataFrame:
     cols = ["Bus", "Date", "Reason", "Staff", "Note"]
     res = (supabase.table("vehicle_loss_reasons").select("*")
@@ -116,35 +101,21 @@ def _breakdown_episodes(loss_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ───────────────────────── Page ─────────────────────────
-HOME_STATE = None  # aapke router mein home = login_state None
-
-
 def render():
-    if st.button("⬅ Back", key="km_loss_back"):
-        st.session_state["login_state"] = HOME_STATE
-        st.rerun()
-    st.title("📉 KM Loss Analysis")
-
-    buses_all = _all_buses()
-    if not buses_all:
-        st.warning("Koi bus nahi mili.")
+    page_header("Analytics", "📉 KM Loss Analysis", "Kahan KM gaye, kis reason se — aur kitni income gayi")
+    d1, d2, label = period_filter("kl")
+    buses = sorted(get_accessible_vehicles() or [])   # ✅ Buses selector hata diya — saari accessible buses
+    if not buses:
+        st.warning("⚠️ Aapko kisi vehicle ka access nahi diya gaya.")
         return
+    st.caption(f"📅 {label}")
 
-    c1, c2, c3 = st.columns([2, 2, 3])
-    today = date.today()
-    start = c1.date_input("From", today - timedelta(days=30))
-    end = c2.date_input("To", today)
-    buses = c3.multiselect("Buses", buses_all, default=buses_all)
-    if not buses or start > end:
-        st.info("Bus chuno aur sahi date range do.")
-        return
-
-    df = _build(tuple(buses), str(start), str(end))
+    df = _build(tuple(buses), d1, d2)
     if df.empty:
         st.info("Is period mein data nahi hai.")
         return
 
-    reasons = get_loss_reasons(buses, str(start), str(end))
+    reasons = get_loss_reasons(buses, d1, d2)
     df = df.merge(reasons.rename(columns={"Reason": "Reason_", "Staff": "Staff_", "Note": "Note_"}),
                   on=["Bus", "Date"], how="left")
     loss = df[df["Lost"] > 0].copy()
@@ -172,9 +143,12 @@ def render():
              .sort_values("Lost_KM", ascending=False))
         p["Share %"] = (p["Lost_KM"] / p["Lost_KM"].sum() * 100).round(1)
         p["Cumulative %"] = p["Share %"].cumsum().round(1)
-        st.bar_chart(p["Lost_KM"])
-        st.dataframe(p.round(0).assign(**{"Share %": p["Share %"], "Cumulative %": p["Cumulative %"]}),
-                     use_container_width=True)
+        fig = go.Figure(go.Bar(x=list(p.index), y=p["Lost_KM"], marker_color=warn(),
+                               text=p["Lost_KM"], texttemplate="%{text:,.0f}", textposition="outside", cliponaxis=False))
+        fig.update_layout(showlegend=False, yaxis_title="Lost KM")
+        plot(fig, "kl_pareto")
+        table(p.reset_index(), formats={"Lost_KM": "{:,.0f}", "Days": "{:,.0f}", "Lost_Income": "₹{:,.0f}",
+                                        "Share %": "{:.1f}%", "Cumulative %": "{:.1f}%"})
         if NO_REASON in p.index:
             st.warning(f"{int(p.loc[NO_REASON, 'Days'])} loss din ka reason bhara nahi hai — 'Reason entry' tab mein bharo.")
 
@@ -185,40 +159,59 @@ def render():
         b["Loss %"] = (b["Lost"] / b["Scheduled"] * 100).round(1)
         b["EPKM"] = df.groupby("Bus")["EPKM"].first().round(1)
         b = b.sort_values("Loss %", ascending=False)
-        st.bar_chart(b["Loss %"])
-        st.dataframe(b.round(0).assign(**{"Loss %": b["Loss %"], "EPKM": b["EPKM"]}), use_container_width=True)
-        pv = loss.pivot_table(index="Bus", columns="Reason", values="Lost", aggfunc="sum", fill_value=0)
-        st.markdown("**Bus × Reason (Lost KM)**")
-        st.dataframe(pv, use_container_width=True)
+        fig = go.Figure(go.Bar(x=list(b.index), y=b["Loss %"], marker_color=bad(),
+                               text=b["Loss %"], texttemplate="%{text:.1f}%", textposition="outside", cliponaxis=False))
+        fig.update_layout(showlegend=False, yaxis_title="Loss %")
+        fig.update_yaxes(tickformat=".0f")
+        plot(fig, "kl_busloss")
+        table(b.reset_index(), formats={"Scheduled": "{:,.0f}", "Actual": "{:,.0f}", "Lost": "{:,.0f}",
+                                        "Lost_Income": "₹{:,.0f}", "Loss %": "{:.1f}%", "EPKM": "₹{:.1f}"})
+        pv = loss.pivot_table(index="Bus", columns="Reason", values="Lost", aggfunc="sum", fill_value=0).reset_index()
+        pv.columns.name = None
+        st.markdown("#### Bus × Reason (Lost KM)")
+        table(pv, formats={k: "{:,.0f}" for k in pv.columns if k != "Bus"})
 
     # 3. Fleet vs bus-specific
     with tab3:
-        thr = st.slider("Itni ya zyada buses ek din loss karein to 'Fleet-wide'", 2, max(2, len(buses)), min(3, max(2, len(buses))))
-        daily = loss.groupby("Date").agg(Buses=("Bus", "nunique"), Lost=("Lost", "sum"),
-                                         Bus_list=("Bus", lambda s: ", ".join(sorted(set(s)))))
-        daily["Type"] = daily["Buses"].apply(lambda n: "Fleet-wide" if n >= thr else "Bus-specific")
-        st.bar_chart(daily.pivot_table(index=daily.index, columns="Type", values="Lost", aggfunc="sum").fillna(0))
-        st.dataframe(daily.sort_values("Lost", ascending=False), use_container_width=True)
-        st.caption("Fleet-wide din ka common reason dhundho (strike/route/holiday). Bus-specific ka apna reason hota hai.")
+        if len(buses) < 2:
+            st.info("Fleet-wide vs Bus-specific ke liye kam se kam 2 buses chahiye.")
+        else:
+            thr = st.slider("Itni ya zyada buses ek din loss karein to 'Fleet-wide'", 2, max(2, len(buses)),
+                            min(3, max(2, len(buses))), key="kl_thr")
+            daily = loss.groupby("Date").agg(Buses=("Bus", "nunique"), Lost=("Lost", "sum"),
+                                             Bus_list=("Bus", lambda s: ", ".join(sorted(set(s)))))
+            daily["Type"] = daily["Buses"].apply(lambda n: "Fleet-wide" if n >= thr else "Bus-specific")
+            dd = daily.reset_index()
+            pvd = dd.pivot_table(index="Date", columns="Type", values="Lost", aggfunc="sum").fillna(0)
+            fig = go.Figure()
+            for t_name, color in [("Fleet-wide", bad()), ("Bus-specific", warn())]:
+                if t_name in pvd.columns:
+                    fig.add_trace(go.Bar(name=t_name, x=list(pvd.index), y=pvd[t_name], marker_color=color))
+            fig.update_layout(barmode="stack", yaxis_title="Lost KM")
+            plot(fig, "kl_daily", xtype="date")
+            table(dd.sort_values("Lost", ascending=False), formats={"Buses": "{:,.0f}", "Lost": "{:,.0f}"})
+            st.caption("Fleet-wide din ka common reason dhundho (strike/route/holiday). Bus-specific ka apna reason hota hai.")
 
     # 4. Staff & breakdown
     with tab4:
         sa = loss[loss["Reason"].isin(["Conductor Absent", "Driver Absent"])].copy()
         sa["Staff"] = sa["Staff_"].fillna("").replace("", "(naam nahi bhara)")
-        st.markdown("**Staff-wise absence**")
+        st.markdown("#### Staff-wise absence")
         if sa.empty:
             st.info("Abhi staff absence ka record nahi.")
         else:
-            st.dataframe(sa.groupby(["Reason", "Staff"]).agg(Days=("Lost", "size"), Lost_KM=("Lost", "sum"))
-                         .sort_values("Days", ascending=False), use_container_width=True)
-        st.markdown("**Breakdown downtime**")
+            sg = (sa.groupby(["Reason", "Staff"]).agg(Days=("Lost", "size"), Lost_KM=("Lost", "sum"))
+                  .sort_values("Days", ascending=False).reset_index())
+            table(sg, formats={"Days": "{:,.0f}", "Lost_KM": "{:,.0f}"})
+        st.markdown("#### Breakdown downtime")
         eps = _breakdown_episodes(loss)
         if eps.empty:
             st.info("Is period mein breakdown record nahi.")
         else:
-            st.dataframe(eps, use_container_width=True, hide_index=True)
+            eps["Start"], eps["End"] = eps["Start"].astype(str), eps["End"].astype(str)
+            table(eps, formats={"Downtime (days)": "{:,.0f}", "Days since last breakdown": "{:,.0f}"})
 
-    # 5. Reason entry
+    # 5. Reason entry (editable — st.data_editor hi rehta hai)
     with tab5:
         st.markdown("Loss wale dino ka reason chuno aur Save dabao. Saved reason badalna ho to dobara chuno.")
         ed = loss[["Bus", "Date", "Lost", "Reason_", "Staff_", "Note_"]].rename(
@@ -228,10 +221,10 @@ def render():
         ed["Staff"] = ed["Staff"].fillna("")
         ed["Note"] = ed["Note"].fillna("")
         edited = st.data_editor(
-            ed, hide_index=True, use_container_width=True, key="loss_editor",
+            ed, hide_index=True, width='stretch', key="loss_editor",
             disabled=["Bus", "Date", "Lost"],
             column_config={"Reason": st.column_config.SelectboxColumn("Reason", options=[""] + REASONS)})
-        if st.button("💾 Save reasons", type="primary"):
+        if st.button("💾 Save reasons", type="primary", key="kl_save"):
             user = st.session_state.get("user")
             email = user.email if user else "unknown"
             to_save = edited[edited["Reason"] != ""].to_dict("records")
