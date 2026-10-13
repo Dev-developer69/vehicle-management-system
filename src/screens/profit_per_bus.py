@@ -3,16 +3,32 @@ Profit per Bus — kis bus mein paisa banta hai aur kyu nahi.
 Profit = Payment − Fuel − Expenses − Driver Salary (due)
 Payment = bus ke saved Payment Config (Standard / IPKM Slab) se, is period ke Income + Actual KM par,
           tax aur final fixed deduction ke baad — bilkul vehicle page ke "Payment Summary" jaisa.
+
+Recurring expenses (installment / insurance jaise): jis period me payment hui, poora kharcha usi period me
+nahi girta — wo us ke coverage ke saare periods (1-15 / 16-31 halves) me barabar baant diya jaata hai:
+    Monthly    -> us calendar month ke 2 periods     (installment)
+    Quarterly  -> 6 periods, Half-yearly -> 12 periods
+    Yearly     -> 24 periods                         (insurance)
+Rules (kaunsi category kitni baar lagti hai) ab Expenses page (expense.py) me set hote hain.
+Default: category me installment/emi/loan/kist ho to Monthly, insurance/bima ho to Yearly.
+Table: expense_recurrence (category, frequency, updated_by, updated_at)
+
+Dusre pages (expense.py, bus report) bhi yahin ke helpers use kar sakte hain:
+    _load_rules(), _split_expenses(), _rule_for(), _FREQ_UI, _UI_TO_FREQ
+
 Rakho: src/screens/profit_per_bus.py
 """
+import re
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from src.database.auth import get_accessible_vehicles
+from src.database.config import supabase
 from src.database.db import compute_role_duty_credits, get_vehicle_payment_config
 from src.screens.analytics_common import (
-    load_records, load_splits, load_rates, rate_for, fetch_rows,
+    load_records, load_splits, load_rates, rate_for, fetch_rows, fetch_all,
 )
 from src.ui.analytics_ui import (
     page_header, period_filter, kpi_row, plot, table, money, signed, good, warn,
@@ -22,6 +38,82 @@ from src.ui.analytics_ui import (
 _FUEL_CATS = {"fuel", "diesel", "cng"}
 
 PERIOD_TAX = 11700  # ✅ har period (1-15 / 16-31) ke liye ek baar fixed — Payment Summary jaisa
+
+# ══════════════════════════════════════════════
+# RECURRING EXPENSES (installment / insurance jaise)
+# ══════════════════════════════════════════════
+_FREQ_PERIODS = {"monthly": 2, "quarterly": 6, "halfyearly": 12, "yearly": 24}   # kitne periods me baantna hai
+_FREQ_UI = {
+    "normal": "Normal (sirf us period ka)",
+    "monthly": "Monthly (mahine ki ek)",
+    "quarterly": "Quarterly (3 mahine)",
+    "halfyearly": "Half-yearly (6 mahine)",
+    "yearly": "Yearly (saal ki ek)",
+}
+_UI_TO_FREQ = {v: k for k, v in _FREQ_UI.items()}
+_RE_MONTHLY = re.compile(r"\b(installment|instalment|emi|loan|kist|kisht)\b")
+_RE_YEARLY = re.compile(r"\b(insurance|bima)\b")
+_ALLOC_COLS = ["Bus", "Category", "Frequency", "Paid on", "Amount", "Covers", "Share"]
+
+
+def _default_rule(cat_key: str) -> str:
+    if _RE_MONTHLY.search(cat_key):
+        return "monthly"
+    if _RE_YEARLY.search(cat_key):
+        return "yearly"
+    return "normal"
+
+
+def _rule_for(cat_key: str, rules: dict) -> str:
+    return rules.get(cat_key) or _default_rule(cat_key)
+
+
+def _period_idx(ts: pd.Timestamp) -> int:
+    """Har half-month (1-15 / 16-31) ka ek serial number."""
+    return ts.year * 24 + (ts.month - 1) * 2 + (0 if ts.day <= 15 else 1)
+
+
+def _idx_label(idx: int) -> str:
+    year, rem = divmod(idx, 24)
+    month, half = divmod(rem, 2)
+    return f"{pd.Timestamp(2000, month + 1, 1).strftime('%b')} {year} ({'1-15' if half == 0 else '16-31'})"
+
+
+def _split_expenses(e: pd.DataFrame, rules: dict, p_start: pd.Timestamp, p_end: pd.Timestamp):
+    """Is period (p_start..p_end) ka expense: normal wale us period ke andar ki date se,
+    recurring wale apne coverage ke barabar hisse se.
+    Input e columns: bus_number, date (Timestamp), category, amount.
+    Returns (contributions_df, allocation_details_df)."""
+    idx_p = _period_idx(p_start)
+    contrib, details = [], []
+    for r in e.itertuples(index=False):
+        name = str(r.category).strip()
+        freq = _rule_for(name.lower(), rules)
+        if freq == "normal":
+            if p_start <= r.date <= p_end:
+                contrib.append((r.bus_number, name, r.amount, False))
+            continue
+        n = _FREQ_PERIODS[freq]
+        # monthly: us calendar month ke pehle half se; baaki: payment wale half se
+        s_idx = (r.date.year * 24 + (r.date.month - 1) * 2) if freq == "monthly" else _period_idx(r.date)
+        if s_idx <= idx_p < s_idx + n:
+            share = float(r.amount) / n
+            contrib.append((r.bus_number, f"{name} ↻", share, True))
+            details.append({"Bus": r.bus_number, "Category": name, "Frequency": _FREQ_UI[freq].split(" (")[0],
+                            "Paid on": str(r.date.date()), "Amount": float(r.amount),
+                            "Covers": f"{_idx_label(s_idx)} → {_idx_label(s_idx + n - 1)}", "Share": share})
+    return (pd.DataFrame(contrib, columns=["bus_number", "Category", "amount", "recurring"]),
+            pd.DataFrame(details, columns=_ALLOC_COLS))
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_rules() -> dict:
+    """Saved rules (expense_recurrence table). Table na ho to {} — tab sirf default keywords chalte hain."""
+    try:
+        rows = fetch_all(supabase.table("expense_recurrence").select("category,frequency").order("category"))
+        return {r["category"]: r["frequency"] for r in rows if r.get("frequency") in _FREQ_UI}
+    except Exception:
+        return {}
 
 
 # ══════════════════════════════════════════════
@@ -45,10 +137,10 @@ def _final_payment(cfg: dict, income: float, km: float) -> float:
 
 
 @st.cache_data(ttl=300, show_spinner="Profit calculate ho raha hai...")
-def _pnl(buses: tuple, d1: str, d2: str):
+def _pnl(buses: tuple, d1: str, d2: str, rules_key: tuple = ()):
     df = load_records(buses, d1, d2)
     if df.empty:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(columns=_ALLOC_COLS)
     ok = df[(df["Status"] != "On Leave") & (~df["Pending"])].copy()
     ok["Income"] = ok["Income"].fillna(0)
     km = ok.groupby("Bus")["Actual"].sum()
@@ -68,19 +160,25 @@ def _pnl(buses: tuple, d1: str, d2: str):
         f["v"] = f["amount"].fillna(f["quantity"] * f["rate"]).fillna(0)
         fuel = f.groupby("bus_number")["v"].sum()
 
-    # ── Expenses ──
+    # ── Expenses (recurring wale apne periods me baante hue) ──
     exp = pd.Series(dtype=float)
+    rec = pd.Series(dtype=float)
     cats = pd.DataFrame(columns=["Bus", "Category", "Amount"])
-    er = fetch_rows("vehicle_expenses", "bus_number,date,category,amount", buses, d1, d2)
+    alloc = pd.DataFrame(columns=_ALLOC_COLS)
+    wide_d1 = str((pd.Timestamp(d1) - pd.Timedelta(days=366)).date())   # yearly policy pichle saal ki bhi ho sakti hai
+    er = fetch_rows("vehicle_expenses", "bus_number,date,category,amount", buses, wide_d1, d2)
     if er:
         e = pd.DataFrame(er)
-        e["date"] = e["date"].astype(str).str[:10]
-        e = e[(e["date"] >= d1) & (e["date"] <= d2)]
+        e["date"] = pd.to_datetime(e["date"].astype(str).str[:10], errors="coerce")
+        e = e.dropna(subset=["date"])
         e = e[~e["category"].astype(str).str.strip().str.lower().isin(_FUEL_CATS)].copy()
         e["amount"] = pd.to_numeric(e["amount"], errors="coerce").fillna(0)
-        exp = e.groupby("bus_number")["amount"].sum()
-        cats = (e.groupby(["bus_number", "category"])["amount"].sum().reset_index()
-                .rename(columns={"bus_number": "Bus", "category": "Category", "amount": "Amount"}))
+        contrib, alloc = _split_expenses(e, dict(rules_key), pd.Timestamp(d1), pd.Timestamp(d2))
+        if not contrib.empty:
+            exp = contrib.groupby("bus_number")["amount"].sum()
+            rec = contrib[contrib["recurring"]].groupby("bus_number")["amount"].sum()
+            cats = (contrib.groupby(["bus_number", "Category"])["amount"].sum().reset_index()
+                    .rename(columns={"bus_number": "Bus", "amount": "Amount"}))
 
     # ── Driver salary (due) ──
     splits, rates = load_splits(buses, d1, d2), load_rates()
@@ -97,9 +195,10 @@ def _pnl(buses: tuple, d1: str, d2: str):
     out["Payment"] = out["Bus"].map(payment).fillna(0.0)
     out["Fuel"] = out["Bus"].map(fuel).fillna(0.0)
     out["Expenses"] = out["Bus"].map(exp).fillna(0.0)
+    out["Recurring"] = out["Bus"].map(rec).fillna(0.0)     # Expenses ka wo hissa jo baanta hua (↻) hai
     out["Salary"] = out["Bus"].map(sal).fillna(0.0)
     out["Profit"] = out["Payment"] - out["Fuel"] - out["Expenses"] - out["Salary"]
-    return out, cats
+    return out, cats, alloc
 
 
 def _why(r, fl) -> str:
@@ -129,12 +228,14 @@ def render():
         return
     st.caption(f"📅 {label}")
 
-    pnl, cats = _pnl(tuple(buses), d1, d2)
+    rules = _load_rules()
+    st.caption("⚙️ Recurring rules (installment / insurance) ab **Expenses** page me set hote hain.")
+    pnl, cats, alloc = _pnl(tuple(buses), d1, d2, tuple(sorted(rules.items())))
     if pnl.empty or pnl["KM"].sum() <= 0:
         st.info("Is period mein data nahi hai.")
         return
 
-    tot = pnl[["KM", "Payment", "Fuel", "Expenses", "Salary", "Profit"]].sum()
+    tot = pnl[["KM", "Payment", "Fuel", "Expenses", "Recurring", "Salary", "Profit"]].sum()
     cost = tot["Fuel"] + tot["Expenses"] + tot["Salary"]
     margin = tot["Profit"] / tot["Payment"] * 100 if tot["Payment"] > 0 else 0
     profit_colors = ("#34D399", "#16A34A") if tot["Profit"] >= 0 else ("#F87171", "#DC2626")
@@ -145,6 +246,9 @@ def render():
         ("Profit", money(tot["Profit"]), f"Margin {margin:.1f}%", *profit_colors),
         ("Profit / KM", f"₹{tot['Profit'] / tot['KM']:.1f}", f"Payment/KM ₹{tot['Payment'] / tot['KM']:.1f}", "#38BDF8", "#0891b2"),
     ])
+
+    if tot["Recurring"] > 0:
+        st.caption(f"↻ Expenses me {money(tot['Recurring'])} recurring kharche (installment/insurance) ka is period ka hissa shamil hai.")
 
     for col_name, name in [("Payment", "Payment/KM"), ("Fuel", "Fuel/KM"), ("Expenses", "Exp/KM"),
                            ("Salary", "Salary/KM"), ("Profit", "Profit/KM")]:
@@ -196,6 +300,14 @@ def render():
         body_df.columns.name = None
         table(body_df, formats={k: "{:,.0f}" for k in piv.columns},
               total_row={"Category": "TOTAL", **{k: f"{piv.loc['Total', k]:,.0f}" for k in piv.columns}})
+
+    if not alloc.empty:
+        st.markdown("### ↻ Recurring expenses — is period ka hissa")
+        table(alloc.sort_values(["Bus", "Category"]),
+              formats={"Amount": "₹{:,.0f}", "Share": "₹{:,.0f}"},
+              total_row={"Bus": "TOTAL", "Share": money(alloc["Share"].sum())})
+        st.caption("Amount = jitna asal me diya gaya, Share = is period me lagne wala hissa (Amount ÷ coverage ke periods). "
+                   "Payment jis tareekh ki record me hai, coverage wahin se shuru hoti hai.")
 
     zero_fuel = pnl[(pnl["Fuel"] == 0) & (pnl["KM"] > 0)]["Bus"].tolist()
     st.caption("Payment = har bus ke saved Payment Config (Standard / IPKM Slab) se, is period ke Income aur KM par, "
