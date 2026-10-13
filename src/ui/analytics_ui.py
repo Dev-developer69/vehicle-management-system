@@ -1,5 +1,5 @@
 """Analytics pages ka shared UI — bento theme, dark/light toggle ke saath.
-Profit per Bus, Mileage Drop Alert, Staff Scorecard, KM Loss — sab yahin se header, period filter,
+Profit per Bus, Mileage Drop Alert, Staff Scorecard, KM Loss, Analytics hub — sab yahin se header, period filter,
 KPI cards, charts aur tables lete hain.
 Rakho: src/ui/analytics_ui.py
 """
@@ -43,11 +43,12 @@ def signed(text: str, v: float) -> str:
 
 
 def rgb(h: str) -> str:
+    """'#RRGGBB' -> 'R,G,B' (CSS rgba() ke liye)."""
     h = h.lstrip("#")
     return f"{int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)}"
 
 
-_rgb = rgb
+_rgb = rgb  # purane imports ke liye alias
 
 
 # ───────────── KPI cards ─────────────
@@ -102,18 +103,22 @@ def table(df: pd.DataFrame, formats: dict = None, total_row: dict = None):
 
 # ───────────── header + period filter ─────────────
 def page_header(label: str, title: str, subtitle: str = None, back_target: str = "analytics"):
-    """back_target=None do to sirf Home button aata hai (jaise Analytics hub par)."""
+    """back_target=None -> sirf Home button (Back nahi), jaise Analytics hub par."""
     bento_layout()
-    cols = st.columns([6, 3, 3] if back_target else [9, 3], vertical_alignment="center")
-    with cols[0]:
+    if back_target is None:
+        c_title, c_home = st.columns([9, 3], vertical_alignment="center")
+        c_back = None
+    else:
+        c_title, c_home, c_back = st.columns([6, 3, 3], vertical_alignment="center")
+    with c_title:
         title_tile(label, title)
-    with cols[1]:
+    with c_home:
         if st.button('Home', key='nav_home', type='secondary', width='stretch',
                      icon=':material/home:', shortcut='control+backspace'):
             st.session_state['login_state'] = None
             st.rerun()
-    if back_target:
-        with cols[2]:
+    if c_back is not None:
+        with c_back:
             if st.button('Back', key='nav_back', type='primary', width='stretch',
                          icon=':material/arrow_back:', shortcut='control+enter'):
                 st.session_state['login_state'] = back_target
