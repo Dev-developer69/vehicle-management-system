@@ -4,9 +4,12 @@ Mileage = Diesel KM ÷ Diesel (jin dino fuel bhara gaya)
 Rakho: src/screens/mileage_alert.py
 """
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
-from src.screens.analytics_common import header, filters, kpi_cards, load_records, load_maintenance
+from src.database.auth import get_accessible_vehicles
+from src.screens.analytics_common import load_records, load_maintenance
+from src.ui.analytics_ui import page_header, period_filter, kpi_row, plot, table, signed, PALETTE
 
 _RES_COLS = ["Bus", "Status", "Fuel entries", "Baseline", "Recent avg", "Change %", "Last service", "Kyu?"]
 
@@ -45,13 +48,18 @@ def _kyu(g: pd.DataFrame, recent_n: int, thr: float, last_service: str | None, d
 
 
 def render():
-    header("⛽ Mileage Drop Alert", "Mileage kyu gira — driver ka asar ya maintenance ka")
-    d1, d2, buses = filters(120, "ml")
+    page_header("Analytics", "⛽ Mileage Drop Alert", "Mileage kyu gira — driver ka asar ya maintenance ka")
+    # History: baseline ke liye pichle periods bhi judte hain (sirf 15 din me kam fuel entries hoti hain)
+    d1, d2, label = period_filter("ml", lookback=[0, 1, 2, 4, 8], lookback_default=4)
+    buses = sorted(get_accessible_vehicles() or [])   # ✅ Buses selector hata diya
     if not buses:
+        st.warning("⚠️ Aapko kisi vehicle ka access nahi diya gaya.")
         return
+    st.caption(f"📅 {label}")
+
     c1, c2 = st.columns(2)
-    recent_n = c1.slider("Recent fuel entries (kitni)", 2, 10, 3)
-    thr = c2.slider("Alert threshold (% girawat)", 5, 40, 10)
+    recent_n = c1.slider("Recent fuel entries (kitni)", 2, 10, 3, key="ml_recent")
+    thr = c2.slider("Alert threshold (% girawat)", 5, 40, 10, key="ml_thr")
 
     df = load_records(tuple(buses), d1, d2)
     if df.empty:
@@ -92,36 +100,45 @@ def render():
     res = res.sort_values(["_o", "Change %"]).drop(columns="_o")
 
     cnt = res["Status"].value_counts()
-    kpi_cards([
-        ("🔴 Alert", int(cnt.get("🔴 Alert", 0)), f"{thr}% se zyada girawat", "#dc2626"),
-        ("🟡 Watch", int(cnt.get("🟡 Watch", 0)), f"{thr / 2:.1f}% se zyada girawat", "#f59e0b"),
-        ("🟢 OK", int(cnt.get("🟢 OK", 0)), "Mileage theek", "#16a34a"),
-        ("⚪ Data kam", int(cnt.get("⚪ Data kam", 0)), f"{recent_n + 3}+ fuel entries chahiye", "#64748b"),
+    kpi_row([
+        ("🔴 Alert", int(cnt.get("🔴 Alert", 0)), f"{thr}% se zyada girawat", "#F87171", "#DC2626"),
+        ("🟡 Watch", int(cnt.get("🟡 Watch", 0)), f"{thr / 2:.1f}% se zyada girawat", "#FFB347", "#d97706"),
+        ("🟢 OK", int(cnt.get("🟢 OK", 0)), "Mileage theek", "#34D399", "#16A34A"),
+        ("⚪ Data kam", int(cnt.get("⚪ Data kam", 0)), f"{recent_n + 3}+ fuel entries chahiye", "#94A3B8", "#64748B"),
     ])
-    st.dataframe(res, use_container_width=True, hide_index=True, column_config={
-        "Change %": st.column_config.NumberColumn("Change %", format="%.1f%%"),
-        "Baseline": st.column_config.NumberColumn("Baseline", format="%.2f km/l"),
-        "Recent avg": st.column_config.NumberColumn("Recent avg", format="%.2f km/l"),
-    })
+    table(res, formats={"Fuel entries": "{:,.0f}", "Baseline": "{:.2f} km/l", "Recent avg": "{:.2f} km/l",
+                        "Change %": lambda v: signed(f"{v:+.1f}%", v)})
     st.caption("Baseline = purani entries ka (Diesel KM ÷ Diesel), Recent = aakhri entries ka same ratio. "
                "Diesel KM bharna zaroori hai, warna entry count nahi hogi.")
 
-    st.subheader("Mileage trend")
-    st.line_chart(d.pivot_table(index="Date", columns="Bus", values="Mileage", aggfunc="mean"))
+    st.markdown("### Mileage trend")
+    trend = d.pivot_table(index="Date", columns="Bus", values="Mileage", aggfunc="mean").sort_index()
+    fig = go.Figure()
+    for i, bus in enumerate(trend.columns):
+        s = trend[bus].dropna()
+        fig.add_trace(go.Scatter(x=list(s.index), y=list(s.values), mode="lines+markers", name=str(bus),
+                                 line=dict(color=PALETTE[i % len(PALETTE)], width=2), marker=dict(size=6),
+                                 connectgaps=True))
+    fig.update_layout(yaxis_title="km/L")
+    fig.update_yaxes(tickformat=".1f")
+    plot(fig, "ml_trend", xtype="date")
 
-    st.subheader("Driver-wise mileage (kis driver ke saath behtar)")
+    st.markdown("### Driver-wise mileage (kis driver ke saath behtar)")
     dm = (d[d["Driver"] != ""].groupby(["Bus", "Driver"])
           .agg(Entries=("Mileage", "size"), KM=("DieselKM", "sum"), Fuel=("Diesel", "sum")).reset_index())
-    bs = d.groupby("Bus")[["DieselKM", "Diesel"]].sum()
-    bus_avg = bs["DieselKM"] / bs["Diesel"]
-    dm["Avg mileage"] = dm["KM"] / dm["Fuel"]
-    dm["vs bus avg %"] = ((dm["Avg mileage"] / dm["Bus"].map(bus_avg) - 1) * 100).round(1)
-    dm["Avg mileage"] = dm["Avg mileage"].round(2)
-    st.dataframe(dm[["Bus", "Driver", "Entries", "Avg mileage", "vs bus avg %"]]
-                 .sort_values(["Bus", "Avg mileage"], ascending=[True, False]),
-                 use_container_width=True, hide_index=True)
+    if dm.empty:
+        st.info("Driver naam wali entries nahi mili.")
+    else:
+        bs = d.groupby("Bus")[["DieselKM", "Diesel"]].sum()
+        bus_avg = bs["DieselKM"] / bs["Diesel"]
+        dm["Avg mileage"] = dm["KM"] / dm["Fuel"]
+        dm["vs bus avg %"] = ((dm["Avg mileage"] / dm["Bus"].map(bus_avg) - 1) * 100).round(1)
+        table(dm[["Bus", "Driver", "Entries", "Avg mileage", "vs bus avg %"]]
+              .sort_values(["Bus", "Avg mileage"], ascending=[True, False]),
+              formats={"Entries": "{:,.0f}", "Avg mileage": "{:.2f}",
+                       "vs bus avg %": lambda v: signed(f"{v:+.1f}%", v)})
 
-    st.subheader("Service se mileage badla ya nahi?")
+    st.markdown("### Service se mileage badla ya nahi?")
     eff = []
     for b, g in d.groupby("Bus"):
         m = maint.get(b)
@@ -135,7 +152,8 @@ def render():
                         "Mileage pehle (3 entries)": round(before, 2),
                         "Mileage baad (3 entries)": round(after, 2), "Change %": round(chg, 1)})
     if eff:
-        st.dataframe(pd.DataFrame(eff).sort_values("Service date", ascending=False),
-                     use_container_width=True, hide_index=True)
+        table(pd.DataFrame(eff).sort_values("Service date", ascending=False),
+              formats={"Mileage pehle (3 entries)": "{:.2f}", "Mileage baad (3 entries)": "{:.2f}",
+                       "Change %": lambda v: signed(f"{v:+.1f}%", v)})
     else:
         st.info("Is period mein aisi service nahi mili jiske pehle aur baad dono mein fuel entries hon.")
