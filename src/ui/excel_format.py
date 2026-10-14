@@ -1618,12 +1618,30 @@ def editable_grid(bus_number: str):
                    help=(f"₹{diesel_cost:,.0f} ÷ {total_actual_km:,.0f} km" if fuel_per_km is not None
                          else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua"))
 
+        # ── ✅ Expense cards — is period ke saare vehicle expenses (Vehicle Expenses tab) ──
+        _exp = get_vehicle_expenses(bus_number)
+        if not _exp.empty:
+            _exp_dt = pd.to_datetime(_exp["Date"], errors="coerce")
+            _exp = _exp[(_exp_dt >= start) & (_exp_dt <= end)]
+        expense_total  = float(pd.to_numeric(_exp["Amount"], errors="coerce").fillna(0).sum()) if not _exp.empty else 0.0
+        expense_per_km = expense_total / total_actual_km if (total_actual_km > 0 and expense_total > 0) else None
+
+        ec1, ec2, _ec3 = st.columns(3)
+        ec1.metric("🧾 Total Expenses", f"₹{expense_total:,.0f}",
+                   help="Is period ke Vehicle Expenses tab ke saare entries ka total")
+        ec2.metric("🧾 Expense / KM",
+                   f"₹{expense_per_km:,.2f}" if expense_per_km is not None else "—",
+                   help=(f"₹{expense_total:,.0f} ÷ {total_actual_km:,.0f} km" if expense_per_km is not None
+                         else "Is period ka koi expense abhi add nahi hua"))
+
         pdf_cards += [
             (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
             ("Final Fixed Deduction", f"Rs {final_deduction:,.0f}"),
             ("Final Payment", f"Rs {final_payment:,.0f}"),
             ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
             (f"{fuel_label(bus_number)} Expense / KM", f"Rs {fuel_per_km:,.2f}" if fuel_per_km is not None else "-"),
+            ("Total Expenses", f"Rs {expense_total:,.0f}"),
+            ("Expense / KM", f"Rs {expense_per_km:,.2f}" if expense_per_km is not None else "-"),
         ]
 
         # ── ✅ Save — 2 options. Dono PDFs me combined dates merged dikhti hain
