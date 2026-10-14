@@ -107,6 +107,27 @@ _TBL_CSS = "".join(l.strip() for l in """<style>
 </style>""".splitlines())
 
 
+# ──────────────────────────────────────────────
+# ✅ Final Payment HERO card — poori width, bada number, glow + per-KM chips.
+# Colors bento_ui ke CSS variables (--fg, --line, --m2, --m3) se aate hain, isliye dark/light
+# dono me chalta hai; variables na hon to dark fallback.
+# ──────────────────────────────────────────────
+_HERO_CSS = "".join(l.strip() for l in """<style>
+@keyframes fpGlow{0%,100%{box-shadow:0 0 0 1px rgba(255,255,255,.06) inset,0 10px 34px rgba(var(--m3,244,114,182),.22),0 0 44px rgba(var(--m2,167,139,250),.18);}50%{box-shadow:0 0 0 1px rgba(255,255,255,.10) inset,0 14px 46px rgba(var(--m3,244,114,182),.38),0 0 70px rgba(var(--m2,167,139,250),.32);}}
+.fp-hero{position:relative;overflow:hidden;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:22px;margin:12px 0 8px;padding:28px 34px;border-radius:24px;color:var(--fg,#EBEEF8);background:linear-gradient(120deg,rgba(var(--m2,167,139,250),.40),rgba(var(--m3,244,114,182),.32) 58%,rgba(255,179,71,.28));border:1.5px solid rgba(var(--m3,244,114,182),.60);animation:fpGlow 4s ease-in-out infinite;}
+.fp-hero::before{content:"";position:absolute;inset:-50%;background:radial-gradient(circle at 18% 22%,rgba(255,255,255,.18),transparent 42%);pointer-events:none;}
+.fp-main{position:relative;}
+.fp-main .lbl{font-size:.9rem;font-weight:600;letter-spacing:.16em;text-transform:uppercase;opacity:.85;}
+.fp-main .val{font-size:3.6rem;font-weight:800;line-height:1.08;margin:4px 0 2px;text-shadow:0 2px 18px rgba(var(--m3,244,114,182),.45);}
+.fp-main .val.neg{color:#F87171;}
+.fp-main .sub{font-size:.82rem;opacity:.75;}
+.fp-chips{position:relative;display:flex;flex-wrap:wrap;gap:12px;}
+.fp-chip{min-width:150px;padding:13px 18px;border-radius:16px;background:rgba(128,128,170,.18);border:1px solid var(--line,rgba(255,255,255,.18));backdrop-filter:blur(6px);}
+.fp-chip .l{font-size:.76rem;opacity:.8;margin-bottom:2px;}
+.fp-chip .v{font-size:1.45rem;font-weight:700;}
+</style>""".splitlines())
+
+
 def _cell(v):
     """NaN ya 'nan' string ko khali dikhao."""
     if v is None:
@@ -1625,31 +1646,35 @@ def editable_grid(bus_number: str):
                 recurring_part = float(_contrib.loc[_contrib["recurring"], "amount"].sum())
         expense_per_km = expense_total / total_actual_km if (total_actual_km > 0 and expense_total > 0) else None
 
-        # ── Cards: har row me 4, saari rows barabar ──
-        # Row 2: tax / deduction / final payment / final payment per km
+        # ── Cards: Row 2 = kaat-chhaant (tax/deduction) + fuel + expenses (4 cards),
+        # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
         fp1, fp2, fp3, fp4 = st.columns(4)
         fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}")
         fp2.metric("Final Fixed Deduction", f"₹{final_deduction:,.0f}")
-        fp3.metric("💵 Final Payment", f"₹{final_payment:,.0f}")
-        fp4.metric("🛣️ Final Payment / KM", f"₹{pay_per_km:,.2f}",
-                   help=f"₹{final_payment:,.0f} ÷ {total_actual_km:,.0f} actual km")
-
-        # Row 3: fuel + expenses
-        ec1, ec2, ec3, ec4 = st.columns(4)
-        ec1.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
+        fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
                    help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
-        ec2.metric(f"⛽ {fuel_label(bus_number)} / KM",
-                   f"₹{fuel_per_km:,.2f}" if fuel_per_km is not None else "—",
-                   help=(f"₹{diesel_cost:,.0f} ÷ {total_actual_km:,.0f} km" if fuel_per_km is not None
-                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua"))
-        ec3.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
+        fp4.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
                    help=(f"Is me ₹{recurring_part:,.0f} recurring (installment/insurance) kharche ka is period ka hissa hai"
                          if recurring_part > 0 else "Is period ke Vehicle Expenses (recurring rules ke saath)"))
-        ec4.metric("🧾 Expense / KM",
-                   f"₹{expense_per_km:,.2f}" if expense_per_km is not None else "—",
-                   help=(f"₹{expense_total:,.0f} ÷ {total_actual_km:,.0f} km" if expense_per_km is not None
-                         else "Is month ka koi expense abhi add nahi hua"))
+
+        _money2 = lambda v: f"₹{v:,.2f}" if v is not None else "—"
+        _chip   = lambda l, v: f"<div class='fp-chip'><div class='l'>{l}</div><div class='v'>{v}</div></div>"
+        _chips  = (_chip("🛣️ Payment / KM", _money2(pay_per_km))
+                   + _chip(f"⛽ {fuel_label(bus_number)} / KM", _money2(fuel_per_km))
+                   + _chip("🧾 Expense / KM", _money2(expense_per_km)))
+        _neg    = " neg" if final_payment < 0 else ""
+        _sub    = f"Bus {bus_number} · {date(2000, month, 1).strftime('%B')} ({half}) · {total_actual_km:,.0f} KM"
+        st.markdown(
+            _HERO_CSS + "".join(l.strip() for l in (
+                f"<div class='fp-hero'>"
+                f"<div class='fp-main'><div class='lbl'>💵 Final Payment</div>"
+                f"<div class='val{_neg}'>₹{final_payment:,.0f}</div><div class='sub'>{_sub}</div></div>"
+                f"<div class='fp-chips'>{_chips}</div>"
+                f"</div>"
+            ).splitlines()),
+            unsafe_allow_html=True,
+        )
 
         pdf_cards += [
             (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
