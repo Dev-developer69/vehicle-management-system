@@ -369,33 +369,193 @@ def _safe_pdf_text(val) -> str:
     return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
-def _generate_pdf(df, total_row, bus_number, month, half):
+# ── ✅ PDF me combined (merged) cells — table ke jaisa hi: jis group ki dates
+# combine hui hain, unke Scheduled KM / Actual KM / Income / LF / Avg PDF me
+# bhi ek merged cell (sum / group value) me aate hain. Baaki columns per-row. ──
+_PDF_MERGE_COLS = ["Scheduled KM", "Actual KM", "Income", "LF", "Avg"]
+
+
+def _pdf_group_layout(df: pd.DataFrame, groups):
+    """HTML merged table jaisa hi row-reordering: group ke members ek contiguous
+    block me aate hain. Return: (rows, first_info, skip_dates, used_groups)
+      first_info[date] -> group ki PEHLI row ki date -> merge info (span + values)
+      skip_dates       -> group ki baaki rows ki dates (merged cols yaha skip)
+    Overlapping/duplicate groups skip hote hain."""
+    rows = df.to_dict("records")
+    first_info, skip_dates, used_groups, claimed = {}, set(), [], set()
+
+    for g in groups or []:
+        dates = g["dates"] if isinstance(g, dict) else g
+        if any(d in claimed for d in dates):
+            continue
+        idxs = sorted(i for i, r in enumerate(rows) if r["Date"] in dates)
+        if len(idxs) != len(dates) or len(idxs) < 2:
+            continue
+
+        insert_at = idxs[0]
+        extracted = [rows[i] for i in idxs]
+        for i in sorted(idxs, reverse=True):
+            rows.pop(i)
+        rows[insert_at:insert_at] = extracted
+        claimed.update(dates)
+
+        def _sum(col):
+            return sum(
+                v for v in (pd.to_numeric(r.get(col), errors="coerce") for r in extracted) if pd.notna(v)
+            )
+
+        sch, act, inc = _sum("Scheduled KM"), _sum("Actual KM"), _sum("Income")
+        dsl, dkm = _sum("Diesel"), _sum("Diesel KM")
+        first_info[extracted[0]["Date"]] = {
+            "span": len(extracted),
+            "Scheduled KM": sch, "Actual KM": act, "Income": inc,
+            "LF": _load_factor(inc, act),
+            "Avg": _avg_value(dsl, dkm, act),
+        }
+        skip_dates.update(r["Date"] for r in extracted[1:])
+        used_groups.append([r["Date"] for r in extracted])
+
+    return rows, first_info, skip_dates, used_groups
+
+
+def _pdf_fit(pdf, text, w):
+    """Cell me fit karao: pehle font chhota, phir bhi na aaye to truncate."""
+    text = _safe_pdf_text(text)
+    base = pdf.font_size_pt
+    if pdf.get_string_width(text) > w - 1:
+        pdf.set_font_size(max(base - 2, 5))
+    while text and pdf.get_string_width(text) > w - 1:
+        text = text[:-1]
+    return text, base
+
+
+def _generate_pdf(df, total_row, bus_number, month, half, cards=None, groups=None):
+    """Vehicle Records PDF.
+    • groups : combined groups (active_groups) — in dates ke KM/Income/LF/Avg PDF me bhi merged dikhte hain
+    • cards  : [(label, value), ...] — diye gaye to table ke neeche Payment Summary cards print hote hain
+    """
     pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=False)
     pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=10)
-    pdf.set_font("Helvetica", "B", 14)
     month_name = date(2000, month, 1).strftime("%B")
-    pdf.cell(0, 10, _safe_pdf_text(f"Vehicle Records - {bus_number}  |  {month_name} ({half})"), ln=True, align="C")
-    pdf.ln(3)
+
     cols   = list(df.columns)
     page_w = pdf.w - 2 * pdf.l_margin
-    col_w  = page_w / len(cols)
-    pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 8)
-    for col in cols:
-        pdf.cell(col_w, 8, _safe_pdf_text(col), border=1, align="C", fill=True)
-    pdf.ln()
-    pdf.set_text_color(0, 0, 0); pdf.set_font("Helvetica", "", 8)
-    for i, row in df.iterrows():
-        fill = i % 2 == 0
-        pdf.set_fill_color(245, 245, 245) if fill else pdf.set_fill_color(255, 255, 255)
-        for col in cols:
-            pdf.cell(col_w, 7, _safe_pdf_text(row[col]) if pd.notna(row[col]) else "", border=1, align="C", fill=fill)
-        pdf.ln()
+    weights = {"Date": 1.3, "Status": 1.0, "Driver Name": 2.2, "Conductor Name": 2.2,
+               "Remark": 1.6, "Next": 0.8, "Diesel": 1.1, "Diesel KM": 1.1,
+               "Scheduled KM": 1.5, "Actual KM": 1.2}
+    wsum   = sum(weights.get(c, 1.0) for c in cols)
+    widths = [page_w * weights.get(c, 1.0) / wsum for c in cols]
+    xs, _x = [], pdf.l_margin
+    for w in widths:
+        xs.append(_x)
+        _x += w
+
+    ROW_H  = 7
+    bottom = pdf.h - 10
+
+    def _title():
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.set_text_color(0, 0, 0)
+        pdf.cell(0, 10, _safe_pdf_text(f"Vehicle Records - {bus_number}  |  {month_name} ({half})"), ln=True, align="C")
+        pdf.ln(3)
+
+    def _header():
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 8)
+        y = pdf.get_y()
+        for c, x, w in zip(cols, xs, widths):
+            pdf.set_xy(x, y)
+            pdf.cell(w, 8, _safe_pdf_text(c), border=1, align="C", fill=True)
+        pdf.set_xy(pdf.l_margin, y + 8)
+        pdf.set_text_color(0, 0, 0)
+
+    _title()
+    _header()
+
+    rows, first_info, skip_dates, used_groups = _pdf_group_layout(df, groups)
+    merge_set = set(_PDF_MERGE_COLS)
+
+    for i, r in enumerate(rows):
+        info = first_info.get(r["Date"])
+        span = info["span"] if info else 1
+        if pdf.get_y() + span * ROW_H > bottom:
+            pdf.add_page()
+            _header()
+        y = pdf.get_y()
+        zebra = (i % 2 == 0)
+        pdf.set_font("Helvetica", "", 8)
+
+        for c, x, w in zip(cols, xs, widths):
+            if c in merge_set and info:
+                # ✅ merged (combined) cell — group ke total / group value ke saath, kai rows ke barabar height
+                v = info.get(c)
+                if v is None or (isinstance(v, float) and pd.isna(v)):
+                    txt = ""
+                elif c in ("Scheduled KM", "Actual KM", "Income"):
+                    txt = f"{v:,.0f}"
+                else:
+                    txt = f"{v:.2f}"
+                pdf.set_fill_color(255, 244, 214); pdf.set_draw_color(0, 0, 0)
+                pdf.rect(x, y, w, span * ROW_H, style="DF")
+                pdf.set_xy(x, y + (span * ROW_H) / 2 - ROW_H / 2)
+                pdf.set_font("Helvetica", "B", 8)
+                pdf.cell(w, ROW_H, _safe_pdf_text(txt), align="C")
+                pdf.set_font("Helvetica", "", 8)
+            elif c in merge_set and r["Date"] in skip_dates:
+                continue  # upar ke merged cell se cover ho gaya
+            else:
+                val = r.get(c, "")
+                txt = "" if (val is None or (not isinstance(val, str) and pd.isna(val))) else val
+                if pdf.get_string_width(_safe_pdf_text(txt)) > w - 1:
+                    text, base = _pdf_fit(pdf, txt, w)
+                else:
+                    text, base = _safe_pdf_text(txt), None
+                pdf.set_fill_color(245, 245, 245) if zebra else pdf.set_fill_color(255, 255, 255)
+                pdf.set_draw_color(0, 0, 0)
+                pdf.set_xy(x, y)
+                pdf.cell(w, ROW_H, text, border=1, align="C", fill=True)
+                if base:
+                    pdf.set_font_size(base)
+        pdf.set_xy(pdf.l_margin, y + ROW_H)
+
+    # ── TOTAL row ──
+    if pdf.get_y() + 8 > bottom:
+        pdf.add_page(); _header()
+    y = pdf.get_y()
     pdf.set_fill_color(230, 240, 255); pdf.set_font("Helvetica", "B", 8)
-    for col in cols:
-        pdf.cell(col_w, 8, _safe_pdf_text(total_row.iloc[0][col]), border=1, align="C", fill=True)
-    pdf.ln()
+    for c, x, w in zip(cols, xs, widths):
+        pdf.set_xy(x, y)
+        pdf.cell(w, 8, _safe_pdf_text(total_row.iloc[0][c]), border=1, align="C", fill=True)
+    pdf.set_xy(pdf.l_margin, y + 8)
+
+    if used_groups:
+        pdf.ln(2)
+        pdf.set_font("Helvetica", "I", 7); pdf.set_text_color(90, 90, 90)
+        pdf.cell(0, 5, _safe_pdf_text("Combined: " + ", ".join(" + ".join(g) for g in used_groups)), ln=True)
+        pdf.set_text_color(0, 0, 0)
+
+    # ── ✅ Payment Summary cards (sirf "Save with Cards" me) ──
+    if cards:
+        per_row, gap, h = 4, 4, 18
+        rows_n = (len(cards) + per_row - 1) // per_row
+        if pdf.get_y() + 14 + rows_n * (h + gap) > bottom:
+            pdf.add_page()
+        pdf.ln(4)
+        pdf.set_font("Helvetica", "B", 11); pdf.set_text_color(0, 0, 0)
+        pdf.cell(0, 8, "Payment Summary", ln=True)
+        w  = (page_w - gap * (per_row - 1)) / per_row
+        y0 = pdf.get_y() + 1
+        for i, (label, val) in enumerate(cards):
+            r_i, c_i = divmod(i, per_row)
+            x, y = pdf.l_margin + c_i * (w + gap), y0 + r_i * (h + gap)
+            pdf.set_fill_color(240, 243, 255); pdf.set_draw_color(120, 130, 200)
+            pdf.rect(x, y, w, h, style="DF")
+            pdf.set_xy(x, y + 2); pdf.set_font("Helvetica", "", 8); pdf.set_text_color(90, 90, 90)
+            pdf.cell(w, 5, _safe_pdf_text(label), align="C")
+            pdf.set_xy(x, y + 8); pdf.set_font("Helvetica", "B", 12); pdf.set_text_color(0, 0, 0)
+            pdf.cell(w, 8, _safe_pdf_text(val), align="C")
     return bytes(pdf.output())
 
 
@@ -1408,6 +1568,11 @@ def editable_grid(bus_number: str):
             mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
             mc3.metric("Tax (fixed)", f"₹{PERIOD_TAX:,.0f}")
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
+            # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
+            pdf_cards = [
+                ("Total Income", f"Rs {total_income:,.0f}"), ("KM Cost", f"Rs {km_cost:,.0f}"),
+                ("Tax (fixed)", f"Rs {PERIOD_TAX:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
+            ]
         else:
             ipkm = round((total_income - PERIOD_TAX) / total_actual_km, 2) if total_actual_km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
             if ipkm < threshold:
@@ -1422,6 +1587,10 @@ def editable_grid(bus_number: str):
             mc2.metric("IPKM", f"₹{ipkm:.2f}", help="(Total Income − Tax) / Total Actual KM")
             mc3.metric("Slab Used", slab_used)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
+            pdf_cards = [
+                ("Total Income", f"Rs {total_income:,.0f}"), ("IPKM", f"Rs {ipkm:.2f}"),
+                ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
+            ]
 
         # ── Final Payment = raw_payment − tax% − final_deduction.
         # Tax % method ke hisaab se alag: IPKM Slab = 2%, Standard = 1% ──
@@ -1433,10 +1602,50 @@ def editable_grid(bus_number: str):
         fp2.metric("Final Fixed Deduction", f"₹{final_deduction:,.0f}")
         fp3.metric("💵 Final Payment", f"₹{final_payment:,.0f}")
 
-        pdf_bytes = _generate_pdf(display_df, total_row, bus_number, month, half)
-        st.download_button("📥 Download PDF", data=pdf_bytes,
-                           file_name=f"vehicle_records_{bus_number}_{date(2000,month,1).strftime('%B')}_{half.replace('-','_')}.pdf",
-                           mime="application/pdf", key=f"pdf_{bus_number}")
+        # ── ✅ Naye cards: Final Payment / KM  aur  Diesel(CNG) Expense / KM.
+        # Fuel cost fuel_fills (Diesel View tab) se — is period ke saare fills ka Amount.
+        # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
+        _fills = get_fuel_fills(bus_number, str(start.date()), str(end.date()))
+        diesel_cost = float(pd.to_numeric(_fills["Amount"], errors="coerce").fillna(0).sum()) if not _fills.empty else 0.0
+        pay_per_km  = final_payment / total_actual_km if total_actual_km > 0 else 0
+        fuel_per_km = diesel_cost / total_actual_km if (total_actual_km > 0 and diesel_cost > 0) else None
+
+        kc1, kc2, _kc3 = st.columns(3)
+        kc1.metric("🛣️ Final Payment / KM", f"₹{pay_per_km:,.2f}",
+                   help=f"₹{final_payment:,.0f} ÷ {total_actual_km:,.0f} actual km")
+        kc2.metric(f"⛽ {fuel_label(bus_number)} Expense / KM",
+                   f"₹{fuel_per_km:,.2f}" if fuel_per_km is not None else "—",
+                   help=(f"₹{diesel_cost:,.0f} ÷ {total_actual_km:,.0f} km" if fuel_per_km is not None
+                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua"))
+
+        pdf_cards += [
+            (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
+            ("Final Fixed Deduction", f"Rs {final_deduction:,.0f}"),
+            ("Final Payment", f"Rs {final_payment:,.0f}"),
+            ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
+            (f"{fuel_label(bus_number)} Expense / KM", f"Rs {fuel_per_km:,.2f}" if fuel_per_km is not None else "-"),
+        ]
+
+        # ── ✅ Save — 2 options. Dono PDFs me combined dates merged dikhti hain
+        # (active_groups pass hota hai). With Cards me saare Payment Summary cards bhi print hote hain. ──
+        _fname = f"vehicle_records_{bus_number}_{date(2000,month,1).strftime('%B')}_{half.replace('-','_')}"
+        sv1, sv2, _sv3 = st.columns([1, 1, 2])
+        with sv1:
+            st.download_button(
+                "📥 Save with Cards (PDF)",
+                data=_generate_pdf(display_df, total_row, bus_number, month, half,
+                                   cards=pdf_cards, groups=active_groups),
+                file_name=f"{_fname}_with_cards.pdf", mime="application/pdf",
+                key=f"pdf_cards_{bus_number}", width='stretch',
+            )
+        with sv2:
+            st.download_button(
+                "📥 Save without Cards (PDF)",
+                data=_generate_pdf(display_df, total_row, bus_number, month, half,
+                                   groups=active_groups),
+                file_name=f"{_fname}.pdf", mime="application/pdf",
+                key=f"pdf_{bus_number}", width='stretch',
+            )
     else:
         st.info("No records found.")
 
@@ -1838,7 +2047,7 @@ def diesel_view(bus_number: str = ""):
         else:
             st.caption("Koi entry nahi hai delete karne ke liye.")
 
-    # ── ✅ Date-wise summary — same date ke multiple fills yahan add hoke dikhenge ──
+    # ── ✅ Date-wise summary — same date ke multiple fills yahan add hoke dikhte hain ──
     st.markdown(f"#### 📊 Date-wise {fuel} Summary")
     summary_df = df.groupby("Date").agg(
         Fills=("id", "count"), Total_Qty=("Quantity", "sum"), Total_Amount=("Amount", "sum")
