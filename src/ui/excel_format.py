@@ -1597,50 +1597,68 @@ def editable_grid(bus_number: str):
         tax_pct        = 0.02 if method == "ipkm_slab" else 0.01
         tax_amount     = raw_payment * tax_pct
         final_payment  = raw_payment - tax_amount - final_deduction
-        fp1, fp2, fp3 = st.columns(3)
-        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}")
-        fp2.metric("Final Fixed Deduction", f"₹{final_deduction:,.0f}")
-        fp3.metric("💵 Final Payment", f"₹{final_payment:,.0f}")
-
-        # ── ✅ Naye cards: Final Payment / KM  aur  Diesel(CNG) Expense / KM.
-        # Fuel cost fuel_fills (Diesel View tab) se — is period ke saare fills ka Amount.
+        # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
         _fills = get_fuel_fills(bus_number, str(start.date()), str(end.date()))
         diesel_cost = float(pd.to_numeric(_fills["Amount"], errors="coerce").fillna(0).sum()) if not _fills.empty else 0.0
         pay_per_km  = final_payment / total_actual_km if total_actual_km > 0 else 0
         fuel_per_km = diesel_cost / total_actual_km if (total_actual_km > 0 and diesel_cost > 0) else None
 
-        kc1, kc2, _kc3 = st.columns(3)
-        kc1.metric("🛣️ Final Payment / KM", f"₹{pay_per_km:,.2f}",
+        # ── ✅ Vehicle Expenses — Profit per Bus / Expenses page jaisa hi logic (_split_expenses):
+        # normal kharche us period ki date se, recurring (installment/insurance) kharche apne
+        # coverage ke periods me barabar baante hue (rules Expenses page me set hote hain).
+        # fuel/diesel/cng category skip — wo fuel_fills se already upar aa raha hai (double count na ho). ──
+        from src.screens.profit_per_bus import _load_rules, _split_expenses   # lazy import — circular import se bachne ke liye
+        expense_total, recurring_part = 0.0, 0.0
+        _exp = get_vehicle_expenses(bus_number)
+        if not _exp.empty:
+            _e = pd.DataFrame({
+                "bus_number": bus_number,
+                "date":       pd.to_datetime(_exp["Date"], errors="coerce"),
+                "category":   _exp["Category"].fillna("").astype(str),
+                "amount":     pd.to_numeric(_exp["Amount"], errors="coerce").fillna(0),
+            }).dropna(subset=["date"])
+            _e = _e[~_e["category"].str.strip().str.lower().isin({"fuel", "diesel", "cng"})]
+            _contrib, _ = _split_expenses(_e, _load_rules(), pd.Timestamp(start), pd.Timestamp(end))
+            if not _contrib.empty:
+                expense_total  = float(_contrib["amount"].sum())
+                recurring_part = float(_contrib.loc[_contrib["recurring"], "amount"].sum())
+        expense_per_km = expense_total / total_actual_km if (total_actual_km > 0 and expense_total > 0) else None
+
+        # ── Cards: har row me 4, saari rows barabar ──
+        # Row 2: tax / deduction / final payment / final payment per km
+        fp1, fp2, fp3, fp4 = st.columns(4)
+        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}")
+        fp2.metric("Final Fixed Deduction", f"₹{final_deduction:,.0f}")
+        fp3.metric("💵 Final Payment", f"₹{final_payment:,.0f}")
+        fp4.metric("🛣️ Final Payment / KM", f"₹{pay_per_km:,.2f}",
                    help=f"₹{final_payment:,.0f} ÷ {total_actual_km:,.0f} actual km")
-        kc2.metric(f"⛽ {fuel_label(bus_number)} Expense / KM",
+
+        # Row 3: fuel + expenses
+        ec1, ec2, ec3, ec4 = st.columns(4)
+        ec1.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
+                   help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
+                        else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
+        ec2.metric(f"⛽ {fuel_label(bus_number)} / KM",
                    f"₹{fuel_per_km:,.2f}" if fuel_per_km is not None else "—",
                    help=(f"₹{diesel_cost:,.0f} ÷ {total_actual_km:,.0f} km" if fuel_per_km is not None
                          else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua"))
-
-        # ── ✅ Expense cards — is period ke saare vehicle expenses (Vehicle Expenses tab) ──
-        _exp = get_vehicle_expenses(bus_number)
-        if not _exp.empty:
-            _exp_dt = pd.to_datetime(_exp["Date"], errors="coerce")
-            _exp = _exp[(_exp_dt >= start) & (_exp_dt <= end)]
-        expense_total  = float(pd.to_numeric(_exp["Amount"], errors="coerce").fillna(0).sum()) if not _exp.empty else 0.0
-        expense_per_km = expense_total / total_actual_km if (total_actual_km > 0 and expense_total > 0) else None
-
-        ec1, ec2, _ec3 = st.columns(3)
-        ec1.metric("🧾 Total Expenses", f"₹{expense_total:,.0f}",
-                   help="Is period ke Vehicle Expenses tab ke saare entries ka total")
-        ec2.metric("🧾 Expense / KM",
+        ec3.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
+                   help=(f"Is me ₹{recurring_part:,.0f} recurring (installment/insurance) kharche ka is period ka hissa hai"
+                         if recurring_part > 0 else "Is period ke Vehicle Expenses (recurring rules ke saath)"))
+        ec4.metric("🧾 Expense / KM",
                    f"₹{expense_per_km:,.2f}" if expense_per_km is not None else "—",
                    help=(f"₹{expense_total:,.0f} ÷ {total_actual_km:,.0f} km" if expense_per_km is not None
-                         else "Is period ka koi expense abhi add nahi hua"))
+                         else "Is month ka koi expense abhi add nahi hua"))
 
         pdf_cards += [
             (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
             ("Final Fixed Deduction", f"Rs {final_deduction:,.0f}"),
             ("Final Payment", f"Rs {final_payment:,.0f}"),
             ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
-            (f"{fuel_label(bus_number)} Expense / KM", f"Rs {fuel_per_km:,.2f}" if fuel_per_km is not None else "-"),
-            ("Total Expenses", f"Rs {expense_total:,.0f}"),
+            (f"{fuel_label(bus_number)} Total", f"Rs {diesel_cost:,.0f}" if diesel_cost > 0 else "-"),
+            (f"{fuel_label(bus_number)} / KM", f"Rs {fuel_per_km:,.2f}" if fuel_per_km is not None else "-"),
+            ("Expenses (this period)", f"Rs {expense_total:,.0f}"),
             ("Expense / KM", f"Rs {expense_per_km:,.2f}" if expense_per_km is not None else "-"),
         ]
 
