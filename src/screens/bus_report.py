@@ -467,7 +467,7 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
     _pdf_kv_section(pdf, f"{fuel}", diesel_pairs)
 
     _pdf_kv_section(pdf, "Payment", [
-        ("Payment (before tax/deduction)", f"Rs {full['raw_payment']:,.0f}"),
+        ("Income", f"Rs {full['income']:,.0f}"),
         ("Final Payment", f"Rs {full['final_payment']:,.0f} ({int(full['tax_pct']*100)}% tax + fixed deduction minus)"),
     ])
 
@@ -1372,8 +1372,8 @@ def bus_report_view():
     st.markdown("#### 💰 Payment")
     p1, p2 = st.columns(2)
     with p1:
-        _metric_card("Payment", f"₹{full['raw_payment']:,.0f}",
-                     sublabel=_sub("tax/deduction se pehle", "raw_payment", fmt_rs))
+        _metric_card("Income", f"₹{full['income']:,.0f}",
+                     sublabel=_sub("total income", "income", fmt_rs))
     with p2:
         _metric_card("Final Payment", f"₹{full['final_payment']:,.0f}",
                      sublabel=_sub(f"{int(full['tax_pct']*100)}% tax + fixed deduction minus", "final_payment", fmt_rs))
