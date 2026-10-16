@@ -104,6 +104,8 @@ _TBL_CSS = "".join(l.strip() for l in """<style>
 .sp-tbl td.mg{text-align:center;vertical-align:middle;}
 .sp-tbl td.mg-tip{cursor:help;}
 .sp-tbl tbody tr.sp-total td{font-weight:700;font-size:.95rem;background:linear-gradient(90deg,rgba(var(--m2,167,139,250),.22),rgba(var(--m3,244,114,182),.16));border-bottom:none;}
+.km-bad{color:#F87171;font-weight:800;}
+.km-ok{color:#34D399;font-weight:800;}
 </style>""".splitlines())
 
 
@@ -379,6 +381,96 @@ def shift_period_back(year, month, period):
         prev_year  = year if month > 1 else year - 1
         last_day   = calendar.monthrange(prev_year, prev_month)[1]
         return pd.Timestamp(prev_year, prev_month, 16), pd.Timestamp(prev_year, prev_month, last_day)
+
+
+# ──────────────────────────────────────────────
+# ✅ HELPER: Period mask (1-15 / 16-31 / 01-31) — "Next" flag aware.
+#   • Next=False rows  -> apni date ke period me
+#   • Next=True rows   -> AGLE period me (31-Sep Next hai to Oct 1-15 me aayegi)
+#   • 01-31            -> dono halves ka union, har half apne Next-logic ke saath
+#                         (isliye pichle month ki Next wali row is month ke 01-31 me aati hai,
+#                          aur is month ke 16-31 ki Next wali row agle month me chali jaati hai)
+# df me 'Date' (Timestamp) aur 'Next' (bool) columns hone chahiye.
+# ──────────────────────────────────────────────
+def _period_mask(df: pd.DataFrame, year: int, month: int, period: str):
+    if period == "01-31":
+        return _period_mask(df, year, month, "1-15") | _period_mask(df, year, month, "16-31")
+    start, end           = _get_date_range(year, month, period)
+    prev_start, prev_end = shift_period_back(year, month, period)
+    normal  = (df["Date"] >= start) & (df["Date"] <= end) & (df["Next"] == False)
+    shifted = (df["Date"] >= prev_start) & (df["Date"] <= prev_end) & (df["Next"] == True)
+    return normal | shifted
+
+
+def _eff_half(d, is_next: bool) -> str:
+    """Row asli me kaunse half (1-15 / 16-31) ki ginti me aati hai (Next flag ke baad)."""
+    if not is_next:
+        return "1-15" if d.day <= 15 else "16-31"
+    return "16-31" if d.day <= 15 else "1-15"
+
+
+# ──────────────────────────────────────────────
+# ✅ HELPER: KM health — Actual KM ÷ Scheduled KM (period ke total se).
+#   1-15 / 16-31 : 80% se kam -> RED
+#   01-31        : 85% se kam -> RED
+# ──────────────────────────────────────────────
+KM_THRESHOLD = {"1-15": 80, "16-31": 80, "01-31": 85}
+
+
+def _km_health(df: pd.DataFrame, period: str):
+    sched = pd.to_numeric(df["Scheduled KM"], errors="coerce").fillna(0).sum()
+    act   = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
+    if sched <= 0:
+        return None
+    pct, thr = act / sched * 100, KM_THRESHOLD.get(period, 80)
+    return {"pct": pct, "thr": thr, "bad": pct < thr, "act": act, "sched": sched}
+
+
+def _total_dict_with_km_flag(total_row: pd.DataFrame, health):
+    """TOTAL row ka dict; Actual KM cell health ke hisaab se red/green."""
+    d = total_row.iloc[0].to_dict()
+    if health and "Actual KM" in d:
+        d["Actual KM"] = f"<span class='{'km-bad' if health['bad'] else 'km-ok'}'>{d['Actual KM']}</span>"
+    return d
+
+
+def _show_km_health(health):
+    if not health:
+        return
+    cls  = "km-bad" if health["bad"] else "km-ok"
+    icon = "🔴" if health["bad"] else "🟢"
+    note = (f"{health['thr']}% se kam hai" if health["bad"] else f"{health['thr']}% ke upar hai — theek")
+    st.markdown(
+        f"<span class='{cls}'>{icon} Actual KM {health['act']:,.0f} / Scheduled {health['sched']:,.0f} "
+        f"= {health['pct']:.1f}% — {note}</span>",
+        unsafe_allow_html=True,
+    )
+
+
+# ──────────────────────────────────────────────
+# ✅ HELPER: Ek period ka Payment (Standard / IPKM Slab) — Payment Summary + Bus Report jaisa formula.
+# ──────────────────────────────────────────────
+PERIOD_TAX = 11700  # ✅ fixed, har period (1-15 / 16-31) ke liye ek hi baar
+
+
+def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction):
+    km_cost, ipkm, slab = 0.0, None, None
+    if method == "standard":
+        km_cost = km * rate
+        raw     = income - km_cost - PERIOD_TAX
+        tax_pct = 0.01
+    else:
+        ipkm = round((income - PERIOD_TAX) / km, 2) if km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
+        if ipkm < threshold:
+            raw, slab = (ipkm - deduction) * km, "Below threshold"
+        else:
+            # ✅ At/above threshold — High Rate hataya, ab (Threshold − Deduction) × KM
+            raw, slab = (threshold - deduction) * km, "At/Above threshold"
+        tax_pct = 0.02
+    tax_amount = raw * tax_pct
+    return {"raw": raw, "tax_pct": tax_pct, "tax_amount": tax_amount,
+            "final": raw - tax_amount - final_deduction,
+            "km_cost": km_cost, "ipkm": ipkm, "slab": slab}
 
 
 # ──────────────────────────────────────────────
@@ -696,7 +788,7 @@ def _view_only_records(bus_number: str):
                              format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"vo_month_{bus_number}")
     with col2:
         default_half = "1-15" if date.today().day <= 15 else "16-31"
-        half = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
+        half = st.radio("Period", ["1-15", "16-31", "01-31"], index=0 if default_half == "1-15" else 1,
                         horizontal=True, key=f"vo_half_{bus_number}")
     with col3:
         st.markdown("<br>", unsafe_allow_html=True)
@@ -715,11 +807,7 @@ def _view_only_records(bus_number: str):
     df["Date"] = pd.to_datetime(df["Date"])
     if "Next" not in df.columns:
         df["Next"] = False
-    start, end           = _get_date_range(year, month, half)
-    prev_start, prev_end = shift_period_back(year, month, half)
-    normal_mask  = (df["Date"] >= start) & (df["Date"] <= end) & (df["Next"] == False)
-    shifted_mask = (df["Date"] >= prev_start) & (df["Date"] <= prev_end) & (df["Next"] == True)
-    df = df[normal_mask | shifted_mask].copy()
+    df = df[_period_mask(df, year, month, half)].copy()
     df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
     if "Diesel KM" not in df.columns:
         df["Diesel KM"] = 0
@@ -732,7 +820,9 @@ def _view_only_records(bus_number: str):
 
     _render_html_table(df)
     total_row = build_total_row(df, ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg"], label_col="Driver Name")
-    _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=total_row.iloc[0].to_dict())
+    _health   = _km_health(df, half)
+    _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
+    _show_km_health(_health)
 
 
 # ──────────────────────────────────────────────
@@ -1328,7 +1418,7 @@ def editable_grid(bus_number: str):
                              format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"month_{bus_number}")
     with col2:
         default_half = "1-15" if date.today().day <= 15 else "16-31"
-        half = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
+        half = st.radio("Period", ["1-15", "16-31", "01-31"], index=0 if default_half == "1-15" else 1,
                         horizontal=True, key=f"half_{bus_number}")
     with col3:
         st.markdown("<br>", unsafe_allow_html=True)
@@ -1342,10 +1432,10 @@ def editable_grid(bus_number: str):
         if "Next" not in display_df.columns:
             display_df["Next"] = False
         start, end           = _get_date_range(year, month, half)
-        normal_mask          = (display_df["Date"] >= start) & (display_df["Date"] <= end) & (display_df["Next"] == False)
-        prev_start, prev_end = shift_period_back(year, month, half)
-        shifted_mask         = (display_df["Date"] >= prev_start) & (display_df["Date"] <= prev_end) & (display_df["Next"] == True)
-        display_df           = display_df[normal_mask | shifted_mask]
+        display_df           = display_df[_period_mask(display_df, year, month, half)].copy()
+        # ✅ har row ka asli (effective) half — 01-31 me payment har half ke hisaab se alag nikalta hai
+        row_half             = pd.Series([_eff_half(_d, bool(_n)) for _d, _n in zip(display_df["Date"], display_df["Next"])],
+                                         index=display_df.index, dtype=object)
         display_df["Date"]   = display_df["Date"].dt.strftime("%Y-%m-%d")
         if "Diesel KM" not in display_df.columns:
             display_df["Diesel KM"] = 0
@@ -1520,7 +1610,9 @@ def editable_grid(bus_number: str):
                             _render_html_table(pd.DataFrame(detail_rows))
 
         total_row = build_total_row(display_df, numeric_cols, label_col="Driver Name")
-        _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=total_row.iloc[0].to_dict())
+        _health   = _km_health(display_df, half)
+        _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
+        _show_km_health(_health)
 
         # ── 💰 Payment Summary — 2 methods, per-vehicle chosen + saved.
         # Dono methods ke result me se 1% tax + fixed deduction minus hoke
@@ -1579,33 +1671,53 @@ def editable_grid(bus_number: str):
 
         total_income    = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0).sum()
         total_actual_km = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0).sum()
-        PERIOD_TAX      = 11700  # ✅ fixed, har period (chahe 15 din ho ya kam/zyada) ke liye ek hi baar
+
+        # ── ✅ Payment periods: 1-15 / 16-31 me ek hi period. 01-31 me har half ka payment alag
+        # nikalta hai (apna tax + apna final deduction + apna slab) aur jod deta hai — sirf wahi halves
+        # jinme data hai (khali half ka tax nahi lagta). ──
+        _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
+        _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
+        if half == "01-31":
+            _groups = []
+            for _h in ("1-15", "16-31"):
+                _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
+                if _hi > 0 or _hk > 0:
+                    _groups.append((_hi, _hk))
+            if not _groups:
+                _groups = [(total_income, total_actual_km)]
+        else:
+            _groups = [(total_income, total_actual_km)]
+        _n_periods = len(_groups)
+        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction) for _i, _k in _groups]
+
+        tax_total             = PERIOD_TAX * _n_periods
+        final_deduction_total = final_deduction * _n_periods
+        raw_payment           = sum(r["raw"] for r in _res)
+        tax_amount            = sum(r["tax_amount"] for r in _res)
+        final_payment         = sum(r["final"] for r in _res)
+        tax_pct               = _res[0]["tax_pct"]
+        _per_note             = f" ({_n_periods} periods × ₹{PERIOD_TAX:,.0f})" if _n_periods > 1 else ""
 
         if method == "standard":
-            km_cost = total_actual_km * payment_rate
-            raw_payment = total_income - km_cost - PERIOD_TAX
+            km_cost = sum(r["km_cost"] for r in _res)
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
-            mc3.metric("Tax (fixed)", f"₹{PERIOD_TAX:,.0f}")
+            mc3.metric("Tax (fixed)", f"₹{tax_total:,.0f}", help=f"Har period ka fixed tax{_per_note}" if _n_periods > 1 else None)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
             pdf_cards = [
                 ("Total Income", f"Rs {total_income:,.0f}"), ("KM Cost", f"Rs {km_cost:,.0f}"),
-                ("Tax (fixed)", f"Rs {PERIOD_TAX:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
+                ("Tax (fixed)", f"Rs {tax_total:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
         else:
-            ipkm = round((total_income - PERIOD_TAX) / total_actual_km, 2) if total_actual_km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
-            if ipkm < threshold:
-                raw_payment = (ipkm - deduction) * total_actual_km
-                slab_used = "Below threshold"
-            else:
-                # ✅ At/above threshold — High Rate hataya, ab (Threshold − Deduction) × KM
-                raw_payment = (threshold - deduction) * total_actual_km
-                slab_used = "At/Above threshold"
+            ipkm = round((total_income - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
+            _slabs    = {r["slab"] for r in _res}
+            slab_used = next(iter(_slabs)) if len(_slabs) == 1 else "Mixed (halves alag)"
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
-            mc2.metric("IPKM", f"₹{ipkm:.2f}", help="(Total Income − Tax) / Total Actual KM")
+            mc2.metric("IPKM", f"₹{ipkm:.2f}",
+                       help="(Total Income − Tax) / Total Actual KM" + (" — 01-31 me har half ka slab alag lagta hai" if _n_periods > 1 else ""))
             mc3.metric("Slab Used", slab_used)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             pdf_cards = [
@@ -1613,11 +1725,6 @@ def editable_grid(bus_number: str):
                 ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
 
-        # ── Final Payment = raw_payment − tax% − final_deduction.
-        # Tax % method ke hisaab se alag: IPKM Slab = 2%, Standard = 1% ──
-        tax_pct        = 0.02 if method == "ipkm_slab" else 0.01
-        tax_amount     = raw_payment * tax_pct
-        final_payment  = raw_payment - tax_amount - final_deduction
         # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
         _fills = get_fuel_fills(bus_number, str(start.date()), str(end.date()))
@@ -1640,7 +1747,11 @@ def editable_grid(bus_number: str):
                 "amount":     pd.to_numeric(_exp["Amount"], errors="coerce").fillna(0),
             }).dropna(subset=["date"])
             _e = _e[~_e["category"].str.strip().str.lower().isin({"fuel", "diesel", "cng"})]
-            _contrib, _ = _split_expenses(_e, _load_rules(), pd.Timestamp(start), pd.Timestamp(end))
+            _rules  = _load_rules()
+            _ranges = [(start, end)] if half != "01-31" else [_get_date_range(year, month, "1-15"), _get_date_range(year, month, "16-31")]
+            _parts  = [_split_expenses(_e, _rules, pd.Timestamp(_a), pd.Timestamp(_b))[0] for _a, _b in _ranges]   # 01-31: dono halves ka hissa
+            _parts  = [_pp for _pp in _parts if not _pp.empty]
+            _contrib = pd.concat(_parts, ignore_index=True) if _parts else pd.DataFrame(columns=["bus_number", "Category", "amount", "recurring"])
             if not _contrib.empty:
                 expense_total  = float(_contrib["amount"].sum())
                 recurring_part = float(_contrib.loc[_contrib["recurring"], "amount"].sum())
@@ -1650,7 +1761,7 @@ def editable_grid(bus_number: str):
         # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
         fp1, fp2, fp3, fp4 = st.columns(4)
         fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}")
-        fp2.metric("Final Fixed Deduction", f"₹{final_deduction:,.0f}")
+        fp2.metric("Final Fixed Deduction", f"₹{final_deduction_total:,.0f}")
         fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
                    help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
@@ -1678,7 +1789,7 @@ def editable_grid(bus_number: str):
 
         pdf_cards += [
             (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
-            ("Final Fixed Deduction", f"Rs {final_deduction:,.0f}"),
+            ("Final Fixed Deduction", f"Rs {final_deduction_total:,.0f}"),
             ("Final Payment", f"Rs {final_payment:,.0f}"),
             ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
             (f"{fuel_label(bus_number)} Total", f"Rs {diesel_cost:,.0f}" if diesel_cost > 0 else "-"),
