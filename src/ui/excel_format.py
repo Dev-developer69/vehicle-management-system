@@ -435,23 +435,22 @@ def _total_dict_with_km_flag(total_row: pd.DataFrame, health):
 
 
 def _km_cards(health, df: pd.DataFrame, bus_number: str):
-    """3 cards: Actual KM / Efficiency (Actual ÷ Scheduled, target se red/green) / Diesel (ya CNG) total.
-    Efficiency card ka delta target (80% ya 01-31 me 85%) se compare hota hai — kam ho to red, theek ho to green."""
-    fuel = fuel_label(bus_number)
-    unit = "kg" if fuel == "CNG" else "L"
-    act  = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
-    qty  = pd.to_numeric(df["Diesel"], errors="coerce").fillna(0).sum()
-    avgs = pd.to_numeric(df["Avg"], errors="coerce").dropna()
+    """3 cards (Payment Summary ke 4-card wale cards jitne hi size ke — plain metric): Actual KM / Efficiency /
+    Diesel (ya CNG). Efficiency ke label me 🔴 (target se kam) ya 🟢 (theek) — target 80%, 01-31 me 85%."""
+    fuel  = fuel_label(bus_number)
+    unit  = "kg" if fuel == "CNG" else "L"
+    sched = pd.to_numeric(df["Scheduled KM"], errors="coerce").fillna(0).sum()
+    act   = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
+    qty   = pd.to_numeric(df["Diesel"], errors="coerce").fillna(0).sum()
+    avgs  = pd.to_numeric(df["Avg"], errors="coerce").dropna()
 
-    k1, k2, k3 = st.columns(3)
+    k1, k2, k3, _k4 = st.columns(4)   # 4 columns => cards ka size neeche ke 4-card rows jaisa hi; 4th khali
+    k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Is period ka total Actual KM (Scheduled KM: {sched:,.0f})")
     if health:
-        k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Scheduled KM: {health['sched']:,.0f}")
-        k2.metric("🎯 Efficiency", f"{health['pct']:.1f}%",
-                  delta=f"{health['pct'] - health['thr']:+.1f}% vs {health['thr']}% target", delta_color="normal",
-                  help=f"Actual {act:,.0f} ÷ Scheduled {health['sched']:,.0f}. "
-                       f"{health['thr']}% se kam ho to red, upar ho to green.")
+        icon = "🔴" if health["bad"] else "🟢"
+        k2.metric(f"{icon} Efficiency ({'<' if health['bad'] else '≥'}{health['thr']}%)", f"{health['pct']:.1f}%",
+                  help=f"Actual {act:,.0f} ÷ Scheduled {sched:,.0f}. {health['thr']}% se kam ho to 🔴, warna 🟢.")
     else:
-        k1.metric("🛣️ Actual KM", f"{act:,.0f}")
         k2.metric("🎯 Efficiency", "—", help="Is period me Scheduled KM nahi hai")
     k3.metric(f"⛽ {fuel}", f"{qty:,.1f} {unit}" if qty > 0 else "—",
               help=(f"Avg {avgs.mean():.2f} km/{unit}" if not avgs.empty else f"Is period ka {fuel} data nahi"))
@@ -1622,7 +1621,6 @@ def editable_grid(bus_number: str):
         total_row = build_total_row(display_df, numeric_cols, label_col="Driver Name")
         _health   = _km_health(display_df, half)
         _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
-        _km_cards(_health, display_df, bus_number)
 
         # ── 💰 Payment Summary — 2 methods, per-vehicle chosen + saved.
         # Dono methods ke result me se 1% tax + fixed deduction minus hoke
@@ -1707,6 +1705,8 @@ def editable_grid(bus_number: str):
         final_payment         = sum(r["final"] for r in _res)
         tax_pct               = _res[0]["tax_pct"]
         _per_note             = f" ({_n_periods} periods × ₹{PERIOD_TAX:,.0f})" if _n_periods > 1 else ""
+
+        _km_cards(_health, display_df, bus_number)   # ✅ KM cards: Payment Summary ke cards ke theek upar
 
         if method == "standard":
             km_cost = sum(r["km_cost"] for r in _res)
