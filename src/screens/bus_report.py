@@ -19,7 +19,10 @@ from src.database.db import (
     get_bus_report_adjustments, save_bus_report_adjustments, delete_bus_report_adjustments,
 )
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
-from src.ui.excel_format import _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox
+from src.ui.excel_format import (
+    _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox,
+    _period_mask, _eff_half,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
+)
 from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
 
 
@@ -146,7 +149,9 @@ def _page_style():
 def _compute_final_payment(bus_number: str, total_income: float, total_actual_km: float):
     """Vehicle Records ke 'Payment Summary' jaisa hi calculation — Standard
     ya IPKM Slab method, saved config ke hisaab se. Returns (raw_payment,
-    final_payment, tax_pct)."""
+    final_payment, tax_pct). Ye EK period (1-15 ya 16-31) ka payment hai —
+    poore month (01-31) ke liye _compute_period_metrics(by_half=True) isse
+    har half ke liye alag chalata hai aur jod deta hai."""
     cfg = _retry(get_vehicle_payment_config, bus_number)
     PERIOD_TAX = 11700
     if cfg["method"] == "standard":
@@ -164,10 +169,14 @@ def _compute_final_payment(bus_number: str, total_income: float, total_actual_km
 
 
 def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
-                            sched_per_day=None, rate_cache=None):
+                            sched_per_day=None, rate_cache=None, by_half=False):
     """Ek date-range (poora period ya half) ke liye saare summary metrics ek
     saath nikalta hai — full period aur 1-15/16-31 split, dono ke liye
-    reuse hota hai."""
+    reuse hota hai.
+    by_half=True (sirf 01-31 ke liye): payment har half (1-15 / 16-31) ke liye alag
+    nikalta hai — har half ka apna tax + final deduction + slab — aur jod deta hai
+    (sirf wahi halves jinme data hai). Isse 01-31 ka payment Vehicle Records page
+    ke 01-31 se match karta hai."""
     present_days    = len(vr_sub[vr_sub["Status"] == "Present"]) if not vr_sub.empty else 0
     leave_days      = len(vr_sub[vr_sub["Status"] == "On Leave"]) if not vr_sub.empty else 0
     total_actual_km = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0).sum() if not vr_sub.empty else 0.0
@@ -197,7 +206,25 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
     avg_via_diesel_km = round(total_diesel_km / diesel_for_km_calc, 2) if diesel_for_km_calc > 0 else 0.0
     avg_via_actual_km = round(total_actual_km / total_diesel, 2) if total_diesel > 0 else 0.0
 
-    raw_payment, final_payment, tax_pct = _compute_final_payment(bus_number, total_income, total_actual_km)
+    # ── Payment ──
+    if by_half and not vr_sub.empty and "Next" in vr_sub.columns:
+        _d    = pd.to_datetime(vr_sub["Date"])
+        _hf   = pd.Series([_eff_half(d, bool(n)) for d, n in zip(_d, vr_sub["Next"])], index=vr_sub.index, dtype=object)
+        _inc  = pd.to_numeric(vr_sub["Income"], errors="coerce").fillna(0)
+        _km   = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0)
+        raw_payment, final_payment, tax_pct, used = 0.0, 0.0, None, 0
+        for h in ("1-15", "16-31"):
+            hi, hk = float(_inc[_hf == h].sum()), float(_km[_hf == h].sum())
+            if hi > 0 or hk > 0:                       # khali half ka tax/deduction nahi lagta
+                r, f, tp = _compute_final_payment(bus_number, hi, hk)
+                raw_payment += r
+                final_payment += f
+                tax_pct = tp
+                used += 1
+        if used == 0:
+            raw_payment, final_payment, tax_pct = _compute_final_payment(bus_number, total_income, total_actual_km)
+    else:
+        raw_payment, final_payment, tax_pct = _compute_final_payment(bus_number, total_income, total_actual_km)
 
     total_expenses = pd.to_numeric(exp_sub["Amount"], errors="coerce").fillna(0).sum() if not exp_sub.empty else 0.0
     total_salary   = pd.to_numeric(sal_sub["Salary"], errors="coerce").fillna(0).sum() if not sal_sub.empty else 0.0
@@ -228,7 +255,9 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
 
 def _filter_by_range(df, start, end, date_col="Date"):
     """Ek dataframe ko given date-range ke andar filter karta hai — 01-31
-    period select hone par usko 1-15/16-31 halves me todne ke liye."""
+    period select hone par fills / expenses / salary ko 1-15/16-31 halves me
+    todne ke liye. (Vehicle records ke liye yeh nahi — unke liye _period_mask
+    use hota hai, kyunki 'Next' flag wali rows apni date ke bahar ke period me aati hain.)"""
     if df.empty:
         return df
     d = pd.to_datetime(df[date_col])
@@ -310,31 +339,21 @@ def _metric_card(label: str, value: str, sublabel: str = ""):
 
 
 def _get_vehicle_records_for_period(bus_number: str, year: int, month: int, period: str) -> pd.DataFrame:
-    """Vehicle Records tab jaisa hi 'Next Period' aware filtering karta hai:
-    agar kisi date ki entry 'Next' flag ke saath True hai, to woh apne asli
-    period ki jagah AGLE period mein dikhti hai — jaise 31-Aug ki Next=True
-    entry September ke '1-15' period mein chali jaati hai (kyunki
-    shift_period_back("1-15") pichle month ka 16-last range return karta
-    hai). '16-31' ke liye ulta — same month ke '1-15' range ka Next=True
-    data '16-31' mein aata hai.
-    '01-31' (poora month) ke liye yeh Next-flag wala shift nahi hota — Vehicle
-    Records tab bhi is case ko simple full-month range se hi handle karta
-    hai, isliye yahan bhi wahi (plain date range) use hota hai."""
+    """Vehicle Records tab jaisa hi 'Next Period' aware filtering (ab sab periods ke liye):
+      • Next=True entry apne asli period ki jagah AGLE period me dikhti hai —
+        jaise 31-Sep ki Next=True entry October ke '1-15' me aati hai.
+      • '16-31' ke liye ulta — same month ke '1-15' ki Next=True entry '16-31' me aati hai.
+      • '01-31' = dono halves ka union, har half apne Next-logic ke saath. Matlab pichle month
+        ki Next wali row is month ke 01-31 me aati hai, aur is month ke 16-31 ki Next wali row
+        agle month me chali jaati hai.
+    Same logic Vehicle Records page ke _period_mask me hai — dono jagah numbers match karte hain."""
     vr = get_vehicle_records(bus_number)
     if vr.empty:
         return vr
     vr["Date"] = pd.to_datetime(vr["Date"])
     if "Next" not in vr.columns:
         vr["Next"] = False
-
-    start, end = _get_date_range(year, month, period)
-    if period == "01-31":
-        return vr[(vr["Date"] >= start) & (vr["Date"] <= end)]
-
-    normal_mask = (vr["Date"] >= start) & (vr["Date"] <= end) & (vr["Next"] == False)
-    prev_start, prev_end = shift_period_back(year, month, period)
-    shifted_mask = (vr["Date"] >= prev_start) & (vr["Date"] <= prev_end) & (vr["Next"] == True)
-    return vr[normal_mask | shifted_mask]
+    return vr[_period_mask(vr, year, month, period)]
 
 
 def _period_frames(bus_number: str, year: int, month: int, period: str, from_date: str, to_date: str):
@@ -748,7 +767,7 @@ def _all_buses_view(accessible):
     start, end = _get_date_range(year, month, period)
     from_date, to_date = str(start.date()), str(end.date())
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    ckey = f"br_all_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}"
+    ckey = f"br_all2_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}"   # ✅ br_all2: Next-flag/period logic badla — purana cache na dikhe
 
     # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
     if load or ckey not in st.session_state:
@@ -762,7 +781,8 @@ def _all_buses_view(accessible):
                     # fixed tax/deduction minus karke galat loss dikha deta
                     skipped.append(bus)
                     continue
-                m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache)
+                m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache,
+                                            by_half=(period == "01-31"))   # ✅ 01-31: payment har half ka alag
                 rows.append({
                     "Bus": bus,
                     "Present Days": m["present_days"],
@@ -1165,7 +1185,7 @@ def bus_report_view():
 
     # ── Period ka data fetch (cached) ──
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    report_key = f"br_report_v3_{bus_number}_{from_date}_{to_date}_{rules_sig}"
+    report_key = f"br_report_v4_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v4: Next-flag/period logic badla — purana cache na dikhe
     if load or report_key not in st.session_state:
         vr = _get_vehicle_records_for_period(bus_number, year, br_month, br_period)
 
@@ -1204,7 +1224,8 @@ def bus_report_view():
     # ── Poore period (full/half, jo bhi selected hai) ke metrics ──
     sched_per_day = _retry(get_scheduled_km, bus_number)   # ek hi baar DB se
     rate_cache = {}                                        # driver rates ka per-run cache
-    full = _compute_period_metrics(vr, fills, exp, sal, bus_number, sched_per_day, rate_cache)
+    full = _compute_period_metrics(vr, fills, exp, sal, bus_number, sched_per_day, rate_cache,
+                                   by_half=(br_period == "01-31"))   # ✅ 01-31: payment har half ka alag
 
     # ── Agar poora month (01-31) selected hai, to 1-15 aur 16-31 ke
     # metrics alag se nikalo — har ledger line ke sub-text me dono
@@ -1215,8 +1236,10 @@ def bus_report_view():
         p1_start, p1_end = _get_date_range(year, br_month, "1-15")
         p2_start, p2_end = _get_date_range(year, br_month, "16-31")
 
-        vr_p1  = _filter_by_range(vr,  p1_start, p1_end)
-        vr_p2  = _filter_by_range(vr,  p2_start, p2_end)
+        # ✅ vehicle records: date se nahi, _period_mask se — taaki 'Next' flag wali rows
+        # (jaise pichle month ki 31-Sep) sahi half me aayein aur halves ka total = 01-31 ka total
+        vr_p1  = vr[_period_mask(vr, year, br_month, "1-15")]
+        vr_p2  = vr[_period_mask(vr, year, br_month, "16-31")]
         fills_p1 = _filter_by_range(fills, p1_start, p1_end)
         fills_p2 = _filter_by_range(fills, p2_start, p2_end)
         exp_p1 = _filter_by_range(exp, p1_start, p1_end)
