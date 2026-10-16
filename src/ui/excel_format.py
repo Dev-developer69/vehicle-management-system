@@ -435,7 +435,7 @@ def _total_dict_with_km_flag(total_row: pd.DataFrame, health):
 
 
 def _km_cards(health, df: pd.DataFrame, bus_number: str):
-    """3 cards (Payment Summary ke 4-card wale cards jitne hi size ke — plain metric): Actual KM / Efficiency /
+    """3 cards (plain metric, poori row me barabar): Actual KM / Efficiency /
     Diesel (ya CNG). Efficiency ke label me 🔴 (target se kam) ya 🟢 (theek) — target 80%, 01-31 me 85%."""
     fuel  = fuel_label(bus_number)
     unit  = "kg" if fuel == "CNG" else "L"
@@ -444,7 +444,7 @@ def _km_cards(health, df: pd.DataFrame, bus_number: str):
     qty   = pd.to_numeric(df["Diesel"], errors="coerce").fillna(0).sum()
     avgs  = pd.to_numeric(df["Avg"], errors="coerce").dropna()
 
-    k1, k2, k3, _k4 = st.columns(4)   # 4 columns => cards ka size neeche ke 4-card rows jaisa hi; 4th khali
+    k1, k2, k3 = st.columns(3)   # row me sirf 3 cards, poori width me
     k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Is period ka total Actual KM (Scheduled KM: {sched:,.0f})")
     if health:
         icon = "🔴" if health["bad"] else "🟢"
