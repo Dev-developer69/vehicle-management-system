@@ -434,17 +434,27 @@ def _total_dict_with_km_flag(total_row: pd.DataFrame, health):
     return d
 
 
-def _show_km_health(health):
-    if not health:
-        return
-    cls  = "km-bad" if health["bad"] else "km-ok"
-    icon = "🔴" if health["bad"] else "🟢"
-    note = (f"{health['thr']}% se kam hai" if health["bad"] else f"{health['thr']}% ke upar hai — theek")
-    st.markdown(
-        f"<span class='{cls}'>{icon} Actual KM {health['act']:,.0f} / Scheduled {health['sched']:,.0f} "
-        f"= {health['pct']:.1f}% — {note}</span>",
-        unsafe_allow_html=True,
-    )
+def _km_cards(health, df: pd.DataFrame, bus_number: str):
+    """3 cards: Actual KM / Efficiency (Actual ÷ Scheduled, target se red/green) / Diesel (ya CNG) total.
+    Efficiency card ka delta target (80% ya 01-31 me 85%) se compare hota hai — kam ho to red, theek ho to green."""
+    fuel = fuel_label(bus_number)
+    unit = "kg" if fuel == "CNG" else "L"
+    act  = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
+    qty  = pd.to_numeric(df["Diesel"], errors="coerce").fillna(0).sum()
+    avgs = pd.to_numeric(df["Avg"], errors="coerce").dropna()
+
+    k1, k2, k3 = st.columns(3)
+    if health:
+        k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Scheduled KM: {health['sched']:,.0f}")
+        k2.metric("🎯 Efficiency", f"{health['pct']:.1f}%",
+                  delta=f"{health['pct'] - health['thr']:+.1f}% vs {health['thr']}% target", delta_color="normal",
+                  help=f"Actual {act:,.0f} ÷ Scheduled {health['sched']:,.0f}. "
+                       f"{health['thr']}% se kam ho to red, upar ho to green.")
+    else:
+        k1.metric("🛣️ Actual KM", f"{act:,.0f}")
+        k2.metric("🎯 Efficiency", "—", help="Is period me Scheduled KM nahi hai")
+    k3.metric(f"⛽ {fuel}", f"{qty:,.1f} {unit}" if qty > 0 else "—",
+              help=(f"Avg {avgs.mean():.2f} km/{unit}" if not avgs.empty else f"Is period ka {fuel} data nahi"))
 
 
 # ──────────────────────────────────────────────
@@ -822,7 +832,7 @@ def _view_only_records(bus_number: str):
     total_row = build_total_row(df, ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg"], label_col="Driver Name")
     _health   = _km_health(df, half)
     _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
-    _show_km_health(_health)
+    _km_cards(_health, df, bus_number)
 
 
 # ──────────────────────────────────────────────
@@ -1612,7 +1622,7 @@ def editable_grid(bus_number: str):
         total_row = build_total_row(display_df, numeric_cols, label_col="Driver Name")
         _health   = _km_health(display_df, half)
         _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
-        _show_km_health(_health)
+        _km_cards(_health, display_df, bus_number)
 
         # ── 💰 Payment Summary — 2 methods, per-vehicle chosen + saved.
         # Dono methods ke result me se 1% tax + fixed deduction minus hoke
