@@ -29,6 +29,7 @@ from src.screens.km_loss_analysis import render as km_loss_page  # ✅ NEW — K
 from src.screens.profit_per_bus import render as profit_bus_page  # ✅ NEW — Profit per Bus
 from src.screens.mileage_alert import render as mileage_alert_page  # ✅ NEW — Mileage Drop Alert
 from src.screens.staff_scorecard import render as staff_scorecard_page  # ✅ NEW — Staff Scorecard
+from src.screens.fleet_dashboard import render as fleet_dash_page  # ✅ NEW — Fleet Dashboard
 from src.screens.analytics_hub import render as analytics_hub_page  # ✅ NEW — Analytics hub
 from src.database.auth import (
     login_page, is_logged_in, get_current_role,
@@ -121,12 +122,13 @@ ANALYTICS_PAGES = {
     'profit_bus': profit_bus_page,
     'mileage_alert': mileage_alert_page,
     'staff_score': staff_scorecard_page,
+    'fleet_dash': fleet_dash_page,  # ✅ NEW — Fleet Dashboard
 }
 
 # ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
 FINANCE_ONLY_PAGES = {
     'expenses', 'bus_report', 'access_manager', 'km_loss', 'analytics',
-    *ANALYTICS_PAGES,  # ✅ profit_bus, mileage_alert, staff_score
+    *ANALYTICS_PAGES,  # ✅ profit_bus, mileage_alert, staff_score, fleet_dash
     '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
 }
 
@@ -255,13 +257,13 @@ def main():
             else:
                 st.error("❌ Access denied..")
         case 'analytics':
-            # ✅ NEW — hub: KM Loss + Profit + Mileage + Staff Scorecard buttons (sirf admin/manager)
+            # ✅ NEW — hub: KM Loss + Profit + Mileage + Staff Scorecard + Fleet Dashboard (sirf admin/manager)
             if is_admin_or_manager():
                 analytics_hub_page()
             else:
                 st.error("❌ Access denied..")
         case page if page in ANALYTICS_PAGES:
-            # ✅ NEW — Profit per Bus / Mileage Drop Alert / Staff Scorecard (sirf admin/manager)
+            # ✅ NEW — Profit per Bus / Mileage Drop Alert / Staff Scorecard / Fleet Dashboard (sirf admin/manager)
             if is_admin_or_manager():
                 ANALYTICS_PAGES[page]()
             else:
