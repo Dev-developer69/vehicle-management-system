@@ -1,5 +1,5 @@
 """
-Fleet Dashboard — saari accessible buses ek saath .
+Fleet Dashboard — saari accessible buses ek saath (admin/manager only, guard app.py me hai).
 Rakho: src/screens/fleet_dashboard.py
 """
 from datetime import date
@@ -129,7 +129,14 @@ def _period_picker():
 # UI HELPER
 # ══════════════════════════════════════════════
 
-def _show(fig, key: str, h: int = 380):
+def _distinct_colors(n: int) -> list:
+    """n alag-alag, dark background pe bhi dikhne wale vivid colors (golden-angle hue spacing)."""
+    return [f"hsl({int(i * 137.508) % 360},75%,{58 if i % 2 == 0 else 68}%)" for i in range(max(n, 1))]
+
+
+def _show(fig, key: str, h: int = 380, cat_x: bool = False):
+    if cat_x:  # bus numbers (7389, 2350...) ko number na samjhe — sirf asli buses dikhein
+        fig.update_xaxes(type="category")
     fig.update_layout(
         height=h, margin=dict(t=40, b=10, l=10, r=10),
         legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="center", x=0.5),
@@ -228,7 +235,7 @@ def render():
     with tabs[2]:
         pb = d.groupby("Bus", as_index=False)[["Scheduled KM", "Actual KM"]].sum()
         _show(px.bar(pb, x="Bus", y=["Scheduled KM", "Actual KM"], barmode="group",
-                     color_discrete_sequence=["#7B8CFF", "#14A085"]), "fd_sva")
+                     color_discrete_sequence=["#7B8CFF", "#14A085"]), "fd_sva", cat_x=True)
         eff = daily[daily["Scheduled KM"] > 0].assign(
             Efficiency=lambda x: x["Actual KM"] / x["Scheduled KM"] * 100)
         if not eff.empty:
@@ -251,7 +258,7 @@ def render():
             fig = px.bar(mb, x="Bus", y="Mileage", color="Bus", color_discrete_map=cmap,
                          text=mb["Mileage"].round(2), title="Average mileage per bus")
             fig.update_layout(showlegend=False)
-            _show(fig, "fd_mil_bar", 320)
+            _show(fig, "fd_mil_bar", 320, cat_x=True)
             low = m[m["Mileage"] < m["Mileage"].mean() * 0.85]
             if not low.empty:
                 st.warning(f"⚠️ {len(low)} entries me mileage avg se 15% se zyada kam hai")
@@ -268,7 +275,7 @@ def render():
             fig = px.bar(ik, x="Bus", y="Income per KM", color="Bus", color_discrete_map=cmap,
                          text=ik["Income per KM"].round(2), title="Income per KM")
             fig.update_layout(showlegend=False)
-            _show(fig, "fd_ipk_bus", 340)
+            _show(fig, "fd_ipk_bus", 340, cat_x=True)
         cum = daily.sort_values("Date").copy()
         cum["Cumulative income"] = cum.groupby("Bus")["Income"].cumsum()
         _show(px.line(cum, x="Date", y="Cumulative income", color="Bus", color_discrete_map=cmap,
@@ -284,6 +291,7 @@ def render():
         fig = px.imshow(hm.values, x=[c.strftime("%d %b") for c in hm.columns], y=hm.index.tolist(),
                         aspect="auto", color_continuous_scale="Teal", labels=dict(color="KM"),
                         title="Bus x Date — Actual KM")
+        fig.update_yaxes(type="category")
         _show(fig, "fd_heat", 300)
 
         w = d.assign(Weekday=d["Date"].dt.day_name())
@@ -304,18 +312,42 @@ def render():
             st.info("Driver data nahi mila.")
         else:
             drv = pd.DataFrame([
-                {"Driver": n, "Duties": g["Date"].nunique(), "KM": g["Actual KM"].sum(),
+                {"Driver": n, "Duties": g["Date"].nunique(),
+                 "Scheduled KM": g["Scheduled KM"].sum(), "KM": g["Actual KM"].sum(),
+                 "Efficiency %": round(g["Actual KM"].sum() / g["Scheduled KM"].sum() * 100, 1)
+                                 if g["Scheduled KM"].sum() else None,
                  "Income": g["Income"].sum(), "Mileage": round(_mileage(g), 2)}
                 for n, g in dd.groupby("Driver")
             ]).sort_values("KM", ascending=False)
             st.dataframe(drv, width="stretch", hide_index=True)
-            a, b = st.columns(2)
-            with a:
-                _show(px.pie(drv, names="Driver", values="KM", hole=0.4, title="Driver-wise KM"),
-                      "fd_drv_pie", 340)
-            with b:
-                _show(px.bar(drv.head(10), x="Driver", y="KM", title="Top 10 drivers by KM",
-                             color_discrete_sequence=["#7B8CFF"]), "fd_drv_bar", 340)
+            dmap = dict(zip(drv["Driver"], _distinct_colors(len(drv))))   # har jagah same driver = same color
+
+            # ── Bus-wise driver pie ──
+            basis = st.radio("Pie basis", ["KM", "Duty days"], horizontal=True, key="fd_pie_basis")
+            val = "KM" if basis == "KM" else "Days"
+            bus_list = sorted(dd["Bus"].unique())
+            for i in range(0, len(bus_list), 3):
+                cols = st.columns(3)
+                for col, bus in zip(cols, bus_list[i:i + 3]):
+                    pdf = (dd[dd["Bus"] == bus].groupby("Driver")
+                           .agg(KM=("Actual KM", "sum"), Days=("Date", "nunique")).reset_index())
+                    pdf = pdf[pdf[val] > 0]
+                    with col:
+                        if pdf.empty:
+                            st.caption(f"🚌 {bus}: data nahi")
+                            continue
+                        fig = px.pie(pdf, names="Driver", values=val, hole=0.4, title=f"🚌 {bus}",
+                                     color="Driver", color_discrete_map=dmap)
+                        fig.update_traces(textposition="inside", textinfo="percent+label")
+                        fig.update_layout(showlegend=False, uniformtext_minsize=9, uniformtext_mode="hide")
+                        _show(fig, f"fd_drv_pie_{bus}", 320)
+
+            # ── Driver-wise Scheduled vs Actual ──
+            ds = drv.rename(columns={"KM": "Actual KM"}).sort_values("Actual KM", ascending=False)
+            fig = px.bar(ds, x="Driver", y=["Scheduled KM", "Actual KM"], barmode="group",
+                         color_discrete_sequence=["#7B8CFF", "#14A085"],
+                         title="Driver-wise Scheduled vs Actual KM", labels={"value": "KM", "variable": ""})
+            _show(fig, "fd_drv_sva", 420, cat_x=True)
             st.caption("Split-duty wale din poora KM main driver ke naam pe count hota hai.")
 
         cc = d[~d["Conductor Name"].str.lower().isin(JUNK_NAMES)].assign(
@@ -324,9 +356,11 @@ def render():
         con = con[con["Actual KM"] > 0].assign(**{"Income per KM": lambda x: x["Income"] / x["Actual KM"]})
         if not con.empty:
             con = con.sort_values("Income per KM", ascending=False)
-            _show(px.bar(con, x="Conductor", y="Income per KM", title="Conductor-wise income per KM",
-                         color_discrete_sequence=["#FF69B4"], text=con["Income per KM"].round(1)),
-                  "fd_con_ipk", 340)
+            fig = px.bar(con, x="Conductor", y="Income per KM", title="Conductor-wise income per KM",
+                         color="Conductor", text=con["Income per KM"].round(1),
+                         color_discrete_map=dict(zip(con["Conductor"], _distinct_colors(len(con)))))
+            fig.update_layout(showlegend=False)
+            _show(fig, "fd_con_ipk", 340, cat_x=True)
 
     # ── 8. Utilization ──
     with tabs[7]:
@@ -335,14 +369,14 @@ def render():
             st_cnt = p.groupby(["Bus", "Status"]).size().reset_index(name="Days")
             _show(px.bar(st_cnt, x="Bus", y="Days", color="Status", barmode="stack",
                          color_discrete_map={"Present": "#14A085", "On Leave": "#FF5252"},
-                         title="Duty vs leave days"), "fd_util_leave", 340)
+                         title="Duty vs leave days"), "fd_util_leave", 340, cat_x=True)
         with b:
             ach = d.assign(Achieved=d["Actual KM"] >= d["Scheduled KM"])
             cons = ach.groupby("Bus")["Achieved"].mean().mul(100).round(1).reset_index(name="Consistency %")
             fig = px.bar(cons, x="Bus", y="Consistency %", color="Bus", color_discrete_map=cmap,
                          text="Consistency %", title="Days target achieve hua (%)")
             fig.update_layout(showlegend=False)
-            _show(fig, "fd_util_cons", 340)
+            _show(fig, "fd_util_cons", 340, cat_x=True)
         sc = d[d["Actual KM"] > 0]
         _show(px.scatter(sc, x="Actual KM", y="Income", color="Bus", color_discrete_map=cmap,
                          hover_data=["Date", "Driver Name"], title="KM vs Income (har bus-day ek dot)"),
