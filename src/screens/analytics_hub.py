@@ -8,6 +8,7 @@ from src.ui.analytics_ui import page_header, c, rgb
 
 # (icon+title, description, button key, login_state, dark color, light color)
 CARDS = [
+    ("📊 Fleet Dashboard", "Sab buses ka KPI, KM, mileage, income — ek jagah", "hub_fleet_dash", "fleet_dash", "#60A5FA", "#2563EB"),
     ("📉 KM Loss Analysis", "KM kahan aur kyu gira — reasons ke saath", "hub_km_loss", "km_loss", "#F87171", "#DC2626"),
     ("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi, aur kyu", "hub_profit_bus", "profit_bus", "#34D399", "#16A34A"),
     ("⛽ Mileage Drop Alert", "Mileage girawat — driver ka asar ya maintenance?", "hub_mileage_alert", "mileage_alert", "#FFB347", "#d97706"),
