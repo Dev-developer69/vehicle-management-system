@@ -1,7 +1,7 @@
 import calendar
 import streamlit as st
 import pandas as pd
-from datetime import date
+from datetime import date, timedelta
 from fpdf import FPDF
 
 from src.screens.products_manager import _extract_data_from_image
@@ -22,7 +22,7 @@ from src.database.db import (
     migrate_diesel_to_fuel_fills, get_unmigrated_diesel_dates,
     get_vehicle_payment_config, save_vehicle_payment_config,
     get_duty_splits, save_duty_split, delete_duty_split,
-    get_drivers_for_buses, check_driver_clash,  # ✅ added: driver dropdown + clash check
+    get_drivers_for_buses, check_driver_clash,  
 )
 from src.database.auth import is_view_only  # ✅ view-only user ke liye
 
@@ -459,17 +459,38 @@ def _km_cards(health, df: pd.DataFrame, bus_number: str):
 # ──────────────────────────────────────────────
 # ✅ HELPER: Ek period ka Payment (Standard / IPKM Slab) — Payment Summary + Bus Report jaisa formula.
 # ──────────────────────────────────────────────
-PERIOD_TAX = 11700  # ✅ fixed, har period (1-15 / 16-31) ke liye ek hi baar
+PERIOD_TAX = 11700  # ✅ ek poore half-period (1-15 / 16-31) ka tax — ab daily split hota hai (period_tax() neeche); ye default hai
 
 
-def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction):
+def _half_days(d) -> int:
+    """d jis half-period (1-15 / 16-end) me hai, uske kul din (15, ya 16/14/13 month ke hisaab se)."""
+    last = calendar.monthrange(d.year, d.month)[1]
+    return 15 if d.day <= 15 else last - 15
+
+
+def period_tax(start, end, upto=None) -> float:
+    """[start, end] (inclusive) ka tax, upto (default: aaj) tak ke dino ke liye.
+    Har half-period ka tax PERIOD_TAX (11,700) hi hai, bas daily split: 11,700 / us half ke din.
+    Poora/purana period = 11,700; chal rahe period me sirf ab tak ke din ka tax katta hai."""
+    d, last = pd.Timestamp(start).date(), pd.Timestamp(end).date()
+    last = min(last, pd.Timestamp(upto).date() if upto else date.today())
+    total = 0.0
+    while d <= last:
+        total += PERIOD_TAX / _half_days(d)
+        d += timedelta(days=1)
+    return round(total, 2)
+
+
+def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX):
+    # ✅ tax param — caller period_tax(start, end) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
+    # Default PERIOD_TAX rakha hai taaki Bus Report/profit_per_bus jaisi jagah jo bina tax ke call karti hain toot na jayein.
     km_cost, ipkm, slab = 0.0, None, None
     if method == "standard":
         km_cost = km * rate
-        raw     = income - km_cost - PERIOD_TAX
+        raw     = income - km_cost - tax
         tax_pct = 0.01
     else:
-        ipkm = round((income - PERIOD_TAX) / km, 2) if km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
+        ipkm = round((income - tax) / km, 2) if km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
         if ipkm < threshold:
             raw, slab = (ipkm - deduction) * km, "Below threshold"
         else:
@@ -1682,7 +1703,9 @@ def editable_grid(bus_number: str):
 
         # ── ✅ Payment periods: 1-15 / 16-31 me ek hi period. 01-31 me har half ka payment alag
         # nikalta hai (apna tax + apna final deduction + apna slab) aur jod deta hai — sirf wahi halves
-        # jinme data hai (khali half ka tax nahi lagta). ──
+        # jinme data hai (khali half ka tax nahi lagta).
+        # ✅ Tax ab period_tax() se: har half ka 11,700 daily split hota hai — poora/purana period = 11,700,
+        # chal rahe period me sirf ab tak ke din ka tax (period_tax(), is file me upar). ──
         _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
         _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
         if half == "01-31":
@@ -1690,21 +1713,23 @@ def editable_grid(bus_number: str):
             for _h in ("1-15", "16-31"):
                 _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
                 if _hi > 0 or _hk > 0:
-                    _groups.append((_hi, _hk))
+                    _hs, _he = _get_date_range(year, month, _h)
+                    _groups.append((_hi, _hk, period_tax(_hs, _he)))
             if not _groups:
-                _groups = [(total_income, total_actual_km)]
+                _groups = [(total_income, total_actual_km, period_tax(start, end))]
         else:
-            _groups = [(total_income, total_actual_km)]
+            _groups = [(total_income, total_actual_km, period_tax(start, end))]
         _n_periods = len(_groups)
-        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction) for _i, _k in _groups]
+        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t)
+                      for _i, _k, _t in _groups]
 
-        tax_total             = PERIOD_TAX * _n_periods
+        tax_total             = sum(_t for _, _, _t in _groups)
         final_deduction_total = final_deduction * _n_periods
         raw_payment           = sum(r["raw"] for r in _res)
         tax_amount            = sum(r["tax_amount"] for r in _res)
         final_payment         = sum(r["final"] for r in _res)
         tax_pct               = _res[0]["tax_pct"]
-        _per_note             = f" ({_n_periods} periods × ₹{PERIOD_TAX:,.0f})" if _n_periods > 1 else ""
+        _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
 
         _km_cards(_health, display_df, bus_number)   # ✅ KM cards: Payment Summary ke cards ke theek upar
 
@@ -1713,12 +1738,13 @@ def editable_grid(bus_number: str):
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
-            mc3.metric("Tax (fixed)", f"₹{tax_total:,.0f}", help=f"Har period ka fixed tax{_per_note}" if _n_periods > 1 else None)
+            mc3.metric("Tax (daily split)", f"₹{tax_total:,.0f}",
+                       help="Har period ka ₹11,700, period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
             pdf_cards = [
                 ("Total Income", f"Rs {total_income:,.0f}"), ("KM Cost", f"Rs {km_cost:,.0f}"),
-                ("Tax (fixed)", f"Rs {tax_total:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
+                ("Tax (daily split)", f"Rs {tax_total:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
         else:
             ipkm = round((total_income - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
