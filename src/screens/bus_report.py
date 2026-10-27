@@ -509,6 +509,8 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
 # bachat ek jagah. Har bus ke liye wahi _compute_period_metrics aur wahi
 # Final Bachat formula use hota hai jo single-bus report me hai.
 #   Bachat = Final Payment − (Fuel + Vehicle Expenses + Other Expense + Driver Salary)
+# Fuel: "Expected" (Actual KM ÷ Avg × price) ya "Actual" (asli fills) — radio se chuno.
+# Driver Salary: "Expected" ya "Paid" — alag radio se chuno.
 # Kharche wale columns editable hain (what-if / adjustment) — edits sirf
 # is page ke table, charts aur PDF me lagte hain, DB me save nahi hote.
 # ══════════════════════════════════════════════
@@ -523,11 +525,33 @@ _EDIT_COLS = ["Fuel Cost", "Vehicle Expenses", "Other Expense",
 # Concise display names — Final Table, editor aur PDF me same (width kam karne ke liye)
 _PDF_SHORT = {
     "Present Days": "Days", "Actual KM": "KM", "Final Payment": "Final Pay",
-    "Fuel Cost": "Fuel", "Payment - Fuel": "Pay-Fuel",
+    "Fuel Cost": "Fuel", "Fuel Cost (Expected)": "Fuel (Exp)", "Payment - Fuel": "Pay-Fuel",
     "Vehicle Expenses": "Veh Exp", "Other Expense": "Other",
     "Driver Salary (Expected)": "Salary (Exp)", "Driver Salary (Paid)": "Salary (Paid)",
     "Total Expense": "Total Exp",
 }
+
+
+def _expected_fuel_for_bus(bus, m, from_date, to_date, use_dd=False):
+    """Single Bus page jaisa hi: (Actual KM ÷ Avg) × price. Price period ki fills se,
+    warna pichle 90 din ki last fill ka rate. use_dd=True par avg data-driven estimate se aata hai."""
+    fuel = fuel_label(bus)
+    is_cng = "CNG" in fuel
+    ftype = "cng" if is_cng else "diesel"
+    fr = _retry(get_vehicle_fuel_rate, bus)
+    avg = float(fr.get("cng_rate", 5.0) if is_cng else fr.get("diesel_rate", 5.5))
+
+    if m["diesel"] > 0:
+        price = m["diesel_cost"] / m["diesel"]
+    else:
+        recent = _retry(get_fuel_fills, bus, str((pd.Timestamp(from_date) - pd.Timedelta(days=90)).date()), to_date)
+        rates = pd.to_numeric(recent["Rate"], errors="coerce").dropna() if not recent.empty else []
+        price = float(rates.iloc[-1]) if len(rates) else 0.0
+
+    if use_dd:
+        est = estimate_bus_mileage(_retry(get_vehicle_records, bus), _retry(get_all_fuel_fills, bus), fuel_type=ftype)
+        avg = expected_diesel_cost(est, m["actual_km"], price, fuel_type=ftype)["avg_kmpl"]
+    return (m["actual_km"] / avg) * price if avg > 0 else 0.0
 
 
 def _with_total_row(df: pd.DataFrame) -> pd.DataFrame:
@@ -588,6 +612,77 @@ def _chart_insights(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.S
         s6 += f"Sabse high bus {bp.idxmax()} ({bp.max():.1f}%), sabse low bus {bp.idxmin()} ({bp.min():.1f}%)."
     out.append(s6)
     return out
+
+
+def _bus_condition_cards(df: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series,
+                         fuel_basis: str = "Actual"):
+    """Har bus ke liye per-KM / per-day metric cards + auto 'condition' line."""
+    st.markdown("#### 🚌 Bus-wise Per KM Analysis")
+    rs2 = lambda v: f"₹{v:,.2f}"
+    rs0 = lambda v: f"₹{v:,.0f}"
+
+    fleet_km = tot["Actual KM"]
+    fleet_bpk = tot["Bachat"] / fleet_km if fleet_km else 0
+    fleet_epk = tot["Total Expense"] / fleet_km if fleet_km else 0
+
+    d = df[df["Actual KM"] > 0].copy()
+    if d.empty:
+        st.caption("Kisi bus ka KM nahi hai, per-KM analysis nahi ban sakta.")
+        return
+    d["bpk"] = d["Bachat"] / d["Actual KM"]
+    d["rank"] = d["bpk"].rank(ascending=False, method="min").astype(int)
+
+    for _, r in d.iterrows():
+        km, days, fp, inc = r["Actual KM"], max(r["Present Days"], 1), r["Final Payment"], r["Income"]
+        sal = r[sal_col]
+        bachat, bpk = r["Bachat"], r["bpk"]
+        bpct = (bachat / fp * 100) if fp else 0
+
+        # ── status + condition notes ──
+        if bachat < 0:
+            status = "🔴 Loss"
+        elif bpk < fleet_bpk * 0.75:
+            status = "🟠 Average se neeche"
+        elif bpk > fleet_bpk * 1.25:
+            status = "🟢 Best"
+        else:
+            status = "🟡 Average"
+
+        notes = [f"Fleet avg bachat/km {rs2(fleet_bpk)} ke muqable is bus ka {rs2(bpk)} hai "
+                 f"(rank {r['rank']}/{len(d)})."]
+        if r["Total Expense"] / km > fleet_epk * 1.2:
+            notes.append(f"Expense/km ({rs2(r['Total Expense']/km)}) fleet avg ({rs2(fleet_epk)}) se zyada hai.")
+        top = max({"Fuel": r["Fuel Cost"], "Vehicle Exp": r["Vehicle Expenses"],
+                   "Salary": sal, "Other": r["Other Expense"]}.items(), key=lambda x: x[1])
+        if r["Total Expense"] > 0:
+            notes.append(f"Sabse bada kharcha {top[0]} ({top[1] / r['Total Expense'] * 100:.0f}%).")
+        if days < 10:
+            notes.append(f"⚠️ Sirf {int(days)} din chali — numbers reliable nahi.")
+        if r["Fuel Cost"] == 0:
+            notes.append("⚠️ Fuel cost 0 hai (fill data nahi?) — bachat zyada dikh rahi hogi.")
+        if r["Vehicle Expenses"] == 0:
+            notes.append("ℹ️ Vehicle expense 0 hai.")
+
+        with st.expander(f"🚌 Bus {r['Bus']} — {status}  ·  Bachat {rs0(bachat)}", expanded=True):
+            a, b, c, e = st.columns(4)
+            with a: _metric_card("💵 Income / KM", rs2(inc / km))
+            with b: _metric_card("💰 Final Pay / KM", rs2(fp / km))
+            with c: _metric_card("🧾 Expense / KM", rs2(r["Total Expense"] / km))
+            with e: _metric_card("✅ Bachat / KM", rs2(bpk), sublabel=f"Fleet avg {rs2(fleet_bpk)}")
+
+            f1, f2, f3, f4 = st.columns(4)
+            with f1: _metric_card(f"⛽ Fuel / KM ({fuel_basis})", rs2(r["Fuel Cost"] / km))
+            with f2: _metric_card("🔧 Veh Exp / KM", rs2(r["Vehicle Expenses"] / km))
+            with f3: _metric_card(f"👤 Salary / KM ({salary_basis})", rs2(sal / km))
+            with f4: _metric_card("📊 Bachat %", f"{bpct:.1f}%", sublabel="of Final Payment")
+
+            g1, g2, g3, g4 = st.columns(4)
+            with g1: _metric_card("🛣️ KM / Day", f"{km / days:,.0f}")
+            with g2: _metric_card("💵 Income / Day", rs0(inc / days))
+            with g3: _metric_card("✅ Bachat / Day", rs0(bachat / days))
+            with g4: _metric_card(f"⛽ Fuel / Day ({fuel_basis})", rs0(r["Fuel Cost"] / days))
+
+            st.caption(" ".join(notes))
 
 
 def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
@@ -660,7 +755,8 @@ def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: 
 
 
 def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
-                            tot: pd.Series, salary_basis: str, chart_imgs: list = None, insights: list = None) -> bytes:
+                            tot: pd.Series, salary_basis: str, chart_imgs: list = None, insights: list = None,
+                            fuel_basis: str = "Actual") -> bytes:
     """All Buses ka summary + final table + saare charts ek landscape PDF me."""
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.add_page()
@@ -713,7 +809,7 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
     pdf.ln(3)
     pdf.set_font("Helvetica", "", 8)
     pdf.cell(0, 6, _safe_pdf_text(
-        f"Bachat = Final Payment - Total Expense (Fuel + Vehicle Exp + Other Exp + Driver Salary [{salary_basis}])"
+        f"Bachat = Final Payment - Total Expense (Fuel [{fuel_basis}] + Vehicle Exp + Other Exp + Driver Salary [{salary_basis}])"
     ), ln=True)
 
     if chart_imgs:
@@ -759,6 +855,9 @@ def _all_buses_view(accessible):
         st.markdown("<br>", unsafe_allow_html=True)
         load = st.button("🔄 Load All", key="brall_load", type="primary", width='stretch')
 
+    # ✅ Expected fuel ke liye data-driven average (Single Bus page wale checkbox jaisa)
+    use_dd = st.checkbox("📊 Expected fuel ke liye data-driven average use karo", value=False, key="brall_dd")
+
     if load:
         # naya load -> purane edits reset
         st.session_state["brall_ver"] = st.session_state.get("brall_ver", 0) + 1
@@ -767,7 +866,7 @@ def _all_buses_view(accessible):
     start, end = _get_date_range(year, month, period)
     from_date, to_date = str(start.date()), str(end.date())
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    ckey = f"br_all2_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}"   # ✅ br_all2: Next-flag/period logic badla — purana cache na dikhe
+    ckey = f"br_all3_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}_{use_dd}"   # ✅ br_all3: expected fuel column + data-driven toggle
 
     # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
     if load or ckey not in st.session_state:
@@ -790,6 +889,7 @@ def _all_buses_view(accessible):
                     "Income": round(m["income"]),
                     "Final Payment": round(m["final_payment"]),
                     "Fuel Cost": round(m["diesel_cost"]),
+                    "Fuel Cost (Expected)": round(_expected_fuel_for_bus(bus, m, from_date, to_date, use_dd)),
                     "Vehicle Expenses": round(m["expenses"]),
                     "Other Expense": 0,
                     "Driver Salary (Expected)": round(m["expected_salary"]),
@@ -813,7 +913,7 @@ def _all_buses_view(accessible):
     saved = st.session_state[skey]
 
     base = computed.copy()
-    base[_EDIT_COLS] = base[_EDIT_COLS].astype(float)
+    base[_EDIT_COLS + ["Fuel Cost (Expected)"]] = base[_EDIT_COLS + ["Fuel Cost (Expected)"]].astype(float)
     for bus, vals in saved.items():
         mask = base["Bus"] == bus
         for dbc, col in _ADJ_MAP.items():
@@ -824,10 +924,14 @@ def _all_buses_view(accessible):
     if msg:
         st.success(msg)
 
-    salary_basis = st.radio(
-        "Bachat me driver salary kaunsi count ho?", ["Expected", "Paid"],
-        horizontal=True, key="brall_salbasis",
-    )
+    # ── Fuel aur Driver Salary ke liye alag-alag radio ──
+    r1, r2 = st.columns(2)
+    with r1:
+        fuel_basis = st.radio("Bachat me fuel kaunsa count ho?", ["Expected", "Actual"],
+                              horizontal=True, key="brall_fuelbasis")
+    with r2:
+        salary_basis = st.radio("Bachat me driver salary kaunsi count ho?", ["Expected", "Paid"],
+                                horizontal=True, key="brall_salbasis")
     sal_col = f"Driver Salary ({salary_basis})"
 
     st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
@@ -837,7 +941,9 @@ def _all_buses_view(accessible):
     st.markdown("#### ✏️ Kharche edit karo")
     st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — summary, final table, "
                "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao. "
-               "(Vehicle Expenses me installment/insurance jaise recurring kharche apne periods me baante hue hain.)")
+               "(Vehicle Expenses me installment/insurance jaise recurring kharche apne periods me baante hue hain.) "
+               "Fuel (Exp) sirf dekhne ke liye hai — fuel radio 'Expected' ho to bachat me wahi count hota hai, "
+               "'Actual' ho to editable Fuel cell count hota hai.")
     if saved:
         st.caption(
             f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}. Saved row ki values calculated values ko "
@@ -848,12 +954,13 @@ def _all_buses_view(accessible):
     btn_row = st.container()
 
     # 💾 = is bus ka saved edit laga hua hai; ↩️ Reset = tick karke us row ke edits hatao
+    # (base me "Fuel Cost (Expected)" pehle se "Fuel Cost" ke theek baad hai)
     editor_in = base.copy()
     editor_in.insert(1, "Saved", ["💾" if b in saved else "" for b in editor_in["Bus"]])
     editor_in["Reset"] = False
     _editor_cfg = {c: st.column_config.NumberColumn(_PDF_SHORT.get(c, c), min_value=0, step=100, format="%d", width="small")
                    for c in _EDIT_COLS}
-    for _c in ("Present Days", "Actual KM", "Income", "Final Payment"):   # disabled columns — sirf chhota label
+    for _c in ("Present Days", "Actual KM", "Income", "Final Payment", "Fuel Cost (Expected)"):   # disabled columns — sirf chhota label
         _editor_cfg[_c] = st.column_config.NumberColumn(_PDF_SHORT.get(_c, _c), format="%d", width="small")
     _editor_cfg["Saved"] = st.column_config.TextColumn("Saved", width="small")
     _editor_cfg["Reset"] = st.column_config.CheckboxColumn(
@@ -867,8 +974,12 @@ def _all_buses_view(accessible):
     reset_buses = [b for b, r in zip(edited["Bus"], edited["Reset"]) if r is True or r == True]
 
     df = edited.drop(columns=["Saved", "Reset"]).copy()
-    for c in _EDIT_COLS:
+    for c in _EDIT_COLS + ["Fuel Cost (Expected)"]:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    fuel_actual = df.set_index("Bus")["Fuel Cost"].copy()      # save ke liye asli (edited) fuel
+    if fuel_basis == "Expected":
+        df["Fuel Cost"] = df["Fuel Cost (Expected)"]
+    df = df.drop(columns=["Fuel Cost (Expected)"])
     df["Total Expense"] = df["Fuel Cost"] + df["Vehicle Expenses"] + df["Other Expense"] + df[sal_col]
     df["Bachat"] = df["Final Payment"] - df["Total Expense"]
     # ✅ Pay-Fuel = Final Payment − Fuel Cost (Fuel Cost ke theek baad wala column)
@@ -905,6 +1016,7 @@ def _all_buses_view(accessible):
         # sirf wahi buses save hongi jinke values calculated values se alag hain
         comp_i = computed.set_index("Bus")[_EDIT_COLS].astype(float)
         ed_i = df.set_index("Bus")[_EDIT_COLS].astype(float)
+        ed_i["Fuel Cost"] = fuel_actual          # Expected mode me expected value galti se save na ho
         changed = ((ed_i - comp_i).abs() > 0.5).any(axis=1).values
         changed_buses = list(ed_i.index[changed])
         rows = [{"bus_number": bus, **{dbc: float(ed_i.loc[bus, col]) for dbc, col in _ADJ_MAP.items()}}
@@ -948,7 +1060,7 @@ def _all_buses_view(accessible):
             _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
         with c:
             _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
-                         sublabel=f"Fuel ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses'] + tot['Other Expense']:,.0f}")
+                         sublabel=f"Fuel ({fuel_basis}) ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses'] + tot['Other Expense']:,.0f}")
         with d:
             _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
                          sublabel=f"Driver salary ({salary_basis}) ₹{tot[sal_col]:,.0f}")
@@ -957,6 +1069,9 @@ def _all_buses_view(accessible):
     st.markdown("#### 📋 Final Table")
     show = _with_total_row(df)
     _render_html_table(_fmt_num_table(show).rename(columns=_PDF_SHORT), compact=True)
+
+    # ── 🚌 Bus-wise per KM / per day cards (har bus ki condition) ──
+    _bus_condition_cards(df, sal_col, salary_basis, tot, fuel_basis)
 
     # ── 📈 Charts ──
     st.markdown("#### 📈 Charts")
@@ -1029,7 +1144,7 @@ def _all_buses_view(accessible):
     with dl1:
         st.download_button(
             "📥 Download PDF (summary + table + charts)",
-            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs, insights),
+            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs, insights, fuel_basis),
             file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
         )
     with dl2:
