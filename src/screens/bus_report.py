@@ -21,9 +21,9 @@ from src.database.db import (
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import (
     _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox,
-    _period_mask, _eff_half,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
+    _period_mask, _eff_half,   
 )
-from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
+from src.screens.profit_per_bus import _load_rules, _split_expenses   
 
 
 
@@ -664,6 +664,13 @@ def _bus_condition_cards(df: pd.DataFrame, sal_col: str, salary_basis: str, tot:
             notes.append("ℹ️ Vehicle expense 0 hai.")
 
         with st.expander(f"🚌 Bus {r['Bus']} — {status}  ·  Bachat {rs0(bachat)}", expanded=True):
+            t1, t2, t3, t4 = st.columns(4)
+            with t1: _metric_card("🛣️ Total KM", f"{km:,.0f}", sublabel=f"{int(r['Present Days'])} din chali")
+            with t2: _metric_card("💵 Income", rs0(inc))
+            with t3: _metric_card("💰 Final Payment", rs0(fp), sublabel=f"Income ka {fp / inc * 100:.0f}%" if inc else "")
+            with t4: _metric_card(f"⛽ Diesel / Fuel ({fuel_basis})", rs0(r["Fuel Cost"]),
+                                  sublabel=f"Final Pay − Fuel = {rs0(fp - r['Fuel Cost'])}")
+
             a, b, c, e = st.columns(4)
             with a: _metric_card("💵 Income / KM", rs2(inc / km))
             with b: _metric_card("💰 Final Pay / KM", rs2(fp / km))
