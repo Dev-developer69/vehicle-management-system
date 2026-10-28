@@ -21,9 +21,9 @@ from src.database.db import (
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import (
     _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox,
-    _period_mask, _eff_half,   
+    _period_mask, _eff_half,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
 )
-from src.screens.profit_per_bus import _load_rules, _split_expenses   
+from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
 
 
 
@@ -692,6 +692,365 @@ def _bus_condition_cards(df: pd.DataFrame, sal_col: str, salary_basis: str, tot:
             st.caption(" ".join(notes))
 
 
+def _extra_charts(df: pd.DataFrame, sal_col: str, salary_basis: str, fuel_basis: str):
+    """Ratio + per-KM + per-day charts (bus-wise), har chart ke neeche auto-insight.
+    Sab kuch edited/selected-basis wale df se banta hai."""
+    st.markdown("#### 📊 Ratio & Per-KM Charts")
+    ch = df.set_index("Bus")
+    km   = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    days = ch["Present Days"].where(ch["Present Days"] > 0)
+    inc  = ch["Income"].where(ch["Income"] > 0)
+    fp   = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    fuel = ch["Fuel Cost"].where(ch["Fuel Cost"] > 0)
+
+    rs0 = lambda v: f"₹{v:,.0f}"
+    rs2 = lambda v: f"₹{v:,.2f}"
+
+    def hi_lo(s, fmt):
+        s = s.dropna()
+        if s.empty:
+            return "Data nahi hai."
+        return f"Sabse zyada bus {s.idxmax()} ({fmt(s.max())}), sabse kam bus {s.idxmin()} ({fmt(s.min())})."
+
+    fuel_note = ""
+    zero_fuel = ch.index[ch["Fuel Cost"] <= 0].astype(str).tolist()
+    if zero_fuel:
+        fuel_note = f" ⚠️ Fuel 0 hai: {', '.join(zero_fuel)} — in buses ka fuel ratio reliable nahi."
+
+    # ── Row 1: KM aur KM/Day ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Total KM (bus-wise)**")
+        st.bar_chart(ch[["Actual KM"]])
+        st.caption(hi_lo(ch["Actual KM"], lambda v: f"{v:,.0f} km"))
+    with b:
+        st.markdown("**KM / Day (bus-wise)**")
+        kmd = (ch["Actual KM"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"KM / Day": kmd}))
+        st.caption(hi_lo(kmd.where(kmd > 0), lambda v: f"{v:,.0f} km/din"))
+
+    # ── Row 2: Income vs Final Payment, Final Pay % of Income ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Income vs Final Payment**")
+        st.bar_chart(ch[["Income", "Final Payment"]], stack=False)
+        gap = (ch["Income"] - ch["Final Payment"]).sum()
+        st.caption(f"Income se Final Payment tak total {rs0(gap)} kat jaata hai (tax + deduction + slab).")
+    with b:
+        st.markdown("**Final Payment % of Income**")
+        fpi = (fp / inc * 100).fillna(0).round(1)
+        st.bar_chart(pd.DataFrame({"Final Pay % of Income": fpi}))
+        st.caption(hi_lo(fpi.where(fpi > 0), lambda v: f"{v:.1f}%"))
+
+    # ── Row 3: Final Payment vs Fuel, Fuel % of Final Payment ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown(f"**Final Payment vs Fuel ({fuel_basis})**")
+        st.bar_chart(ch[["Final Payment", "Fuel Cost"]], stack=False)
+        st.caption(f"Total Final Payment {rs0(ch['Final Payment'].sum())} me fuel {rs0(ch['Fuel Cost'].sum())} gaya.{fuel_note}")
+    with b:
+        st.markdown(f"**Fuel % of Final Payment ({fuel_basis})**")
+        fpct = (fuel / fp * 100).fillna(0).round(1)
+        st.bar_chart(pd.DataFrame({"Fuel % of Final Pay": fpct}))
+        st.caption(hi_lo(fpct.where(fpct > 0), lambda v: f"{v:.1f}%") + " Jitna kam utna better.")
+
+    # ── Row 4: Payment ÷ Fuel ratio, Fuel / KM ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown(f"**Payment ÷ Fuel ratio (x) ({fuel_basis})**")
+        ratio = (fp / fuel).fillna(0).round(2)
+        st.bar_chart(pd.DataFrame({"Final Pay ÷ Fuel": ratio}))
+        st.caption("Har ₹1 fuel pe kitna Final Payment mila. " + hi_lo(ratio.where(ratio > 0), lambda v: f"{v:.2f}x") + " Jitna zyada utna better.")
+    with b:
+        st.markdown(f"**Fuel / KM (₹/km) ({fuel_basis})**")
+        fpk = (ch["Fuel Cost"] / km).fillna(0).round(2)
+        st.bar_chart(pd.DataFrame({"Fuel / KM": fpk}))
+        st.caption(hi_lo(fpk.where(fpk > 0), rs2) + " Jitna kam utna better.")
+
+    # ── Row 5: Final Pay/KM vs Expense/KM, cost structure per KM ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Final Pay / KM vs Expense / KM (₹/km)**")
+        pe = pd.DataFrame({
+            "Final Pay / KM": ch["Final Payment"] / km,
+            "Expense / KM": ch["Total Expense"] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(pe, stack=False)
+        st.caption("Final Pay / KM − Expense / KM = Bachat / KM. " + hi_lo(pe["Final Pay / KM"].where(pe["Final Pay / KM"] > 0), rs2).replace("Sabse zyada", "Best payment/km:").replace(", sabse kam", ", kam"))
+    with b:
+        st.markdown(f"**Kharcha per KM — kahan ja raha hai (₹/km)**")
+        cost = pd.DataFrame({
+            f"Fuel ({fuel_basis})": ch["Fuel Cost"] / km,
+            "Vehicle Exp": ch["Vehicle Expenses"] / km,
+            "Other": ch["Other Expense"] / km,
+            f"Salary ({salary_basis})": ch[sal_col] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(cost)
+        tot_pk = cost.sum(axis=1).where(cost.sum(axis=1) > 0)
+        st.caption("Stacked = total expense/km. " + hi_lo(tot_pk, rs2) + " (zyada = mehnga bus).")
+
+    # ── Row 6: Bachat/Day, Income/Day ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Bachat / Day (₹)**")
+        bpd = (ch["Bachat"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"Bachat / Day": bpd}))
+        st.caption(hi_lo(bpd.where(days.notna()), rs0))
+    with b:
+        st.markdown("**Income / Day (₹)**")
+        ipd = (ch["Income"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"Income / Day": ipd}))
+        st.caption(hi_lo(ipd.where(ipd > 0), rs0))
+
+
+def _combined_charts(df: pd.DataFrame, sal_col: str, salary_basis: str, fuel_basis: str, tot: pd.Series):
+    """Combined (multi-metric, dual-axis) + alag-alag type ke charts: combo, bubble, 100% stacked,
+    heatmap, waterfall, donut, line, pareto, area, diverging bar, quadrant scatter.
+    Altair se bante hain; har chart ke neeche auto-insight."""
+    st.markdown("#### 🧩 Combined & Advanced Charts")
+    H = 300
+    fuel_lbl, sal_lbl = f"Fuel ({fuel_basis})", f"Salary ({salary_basis})"
+    rs0 = lambda v: f"₹{v:,.0f}"
+    rs2 = lambda v: f"₹{v:,.2f}"
+    TXT = "#DDDDDD"
+
+    d = df.copy()
+    d["Bus"] = d["Bus"].astype(str)
+    km = d["Actual KM"].where(d["Actual KM"] > 0)
+    fp = d["Final Payment"].where(d["Final Payment"] > 0)
+    d["Bachat %"] = (d["Bachat"] / fp * 100).fillna(0).round(1)
+    d["Income/KM"] = (d["Income"] / km).fillna(0).round(2)
+    d["Final Pay/KM"] = (d["Final Payment"] / km).fillna(0).round(2)
+    d["Expense/KM"] = (d["Total Expense"] / km).fillna(0).round(2)
+    d["Bachat/KM"] = (d["Bachat"] / km).fillna(0).round(2)
+    d["Fuel/KM"] = (d["Fuel Cost"] / km).fillna(0).round(2)
+    d["VehExp/KM"] = (d["Vehicle Expenses"] / km).fillna(0).round(2)
+    d["Salary/KM"] = (d[sal_col] / km).fillna(0).round(2)
+    order = d["Bus"].tolist()
+    dk = d[d["Actual KM"] > 0]                      # scatter/quadrant ke liye sirf chalne wali buses
+    fleet_bpk = (tot["Bachat"] / tot["Actual KM"]) if tot["Actual KM"] else 0.0
+    fleet_fpk = (tot["Fuel Cost"] / tot["Actual KM"]) if tot["Actual KM"] else 0.0
+
+    def best_worst(col, fmt, higher_better=True):
+        s = d.set_index("Bus")[col]
+        s = s[d.set_index("Bus")["Actual KM"] > 0] if col.endswith("/KM") else s
+        if s.empty:
+            return "Data nahi hai."
+        hi, lo = s.idxmax(), s.idxmin()
+        b, w = (hi, lo) if higher_better else (lo, hi)
+        return f"Best bus {b} ({fmt(s[b])}), sabse weak bus {w} ({fmt(s[w])})."
+
+    # ── 1) COMBO: bars (Payment / Expense / Bachat) + line (Bachat %) dual-axis ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Combo: Payment / Expense / Bachat (bars) + Bachat % (line)**")
+        m = d.melt(id_vars="Bus", value_vars=["Final Payment", "Total Expense", "Bachat"],
+                   var_name="Metric", value_name="Amount")
+        bars = alt.Chart(m).mark_bar().encode(
+            x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)), xOffset="Metric:N",
+            y=alt.Y("Amount:Q", title="₹"),
+            color=alt.Color("Metric:N", scale=alt.Scale(domain=["Final Payment", "Total Expense", "Bachat"],
+                                                       range=["#2E86AB", "#C0392B", "#27AE60"])),
+            tooltip=["Bus", "Metric", alt.Tooltip("Amount:Q", format=",.0f")],
+        )
+        line = alt.Chart(d).mark_line(point=True, color="#F1C40F", strokeWidth=3).encode(
+            x=alt.X("Bus:N", sort=order),
+            y=alt.Y("Bachat %:Q", title="Bachat % (line)", axis=alt.Axis(orient="right")),
+            tooltip=["Bus", "Bachat %"],
+        )
+        st.altair_chart(alt.layer(bars, line).resolve_scale(y="independent").properties(height=H), width='stretch')
+        st.caption("Bars ₹ me (left axis), peeli line Bachat % (right axis). " + best_worst("Bachat %", lambda v: f"{v:.1f}%"))
+
+    # ── 2) BUBBLE: KM vs Bachat, size = Final Payment ──
+    with b:
+        st.markdown("**Bubble: KM vs Bachat (size = Final Payment)**")
+        if dk.empty:
+            st.caption("Kisi bus ka KM nahi hai.")
+        else:
+            pts = alt.Chart(dk).mark_circle(opacity=0.8).encode(
+                x=alt.X("Actual KM:Q", title="Actual KM"), y=alt.Y("Bachat:Q", title="Bachat ₹"),
+                size=alt.Size("Final Payment:Q", legend=None, scale=alt.Scale(range=[300, 3000])),
+                color=alt.Color("Bus:N"),
+                tooltip=["Bus", alt.Tooltip("Actual KM:Q", format=",.0f"),
+                         alt.Tooltip("Bachat:Q", format=",.0f"), alt.Tooltip("Final Payment:Q", format=",.0f")],
+            )
+            lbl = alt.Chart(dk).mark_text(dy=-4, color=TXT, fontWeight="bold").encode(
+                x="Actual KM:Q", y="Bachat:Q", text="Bus:N")
+            zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(strokeDash=[4, 4], color="#C0392B").encode(y="y:Q")
+            st.altair_chart((pts + lbl + zero).properties(height=H), width='stretch')
+            st.caption("Right + upar = zyada KM aur zyada bachat (best). Bada bubble = bada Final Payment. Laal line ke neeche = loss.")
+
+    # ── 3) 100% STACKED: expense mix per bus ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**100% Stacked: Expense mix (bus-wise)**")
+        mix = d.melt(id_vars="Bus", value_vars=["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col],
+                     var_name="Category", value_name="Amount")
+        mix["Category"] = mix["Category"].replace({"Fuel Cost": fuel_lbl})
+        st.altair_chart(
+            alt.Chart(mix).mark_bar().encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Amount:Q", stack="normalize", axis=alt.Axis(format="%"), title="Expense share"),
+                color="Category:N", tooltip=["Bus", "Category", alt.Tooltip("Amount:Q", format=",.0f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Har bus ka kharcha 100% maan ke dikhaya: kis bus me fuel ka hissa zyada, kis me salary/vehicle expense ka.")
+
+    # ── 4) HEATMAP: bus × per-KM metrics ──
+    with b:
+        st.markdown("**Heatmap: Bus × per-KM metrics (₹/km)**")
+        hcols = ["Income/KM", "Final Pay/KM", "Expense/KM", "Fuel/KM", "VehExp/KM", "Salary/KM", "Bachat/KM"]
+        hm = d.melt(id_vars="Bus", value_vars=hcols, var_name="Metric", value_name="Value")
+        hm["Norm"] = hm.groupby("Metric")["Value"].transform(
+            lambda s: (s - s.min()) / (s.max() - s.min()) if s.max() > s.min() else 0.5)
+        rect = alt.Chart(hm).mark_rect().encode(
+            x=alt.X("Metric:N", sort=hcols, axis=alt.Axis(labelAngle=-30), title=None),
+            y=alt.Y("Bus:N", sort=order, title=None),
+            color=alt.Color("Norm:Q", scale=alt.Scale(scheme="teals"), legend=None),
+            tooltip=["Bus", "Metric", alt.Tooltip("Value:Q", format=",.2f")],
+        )
+        txt = alt.Chart(hm).mark_text(fontSize=11).encode(
+            x=alt.X("Metric:N", sort=hcols), y=alt.Y("Bus:N", sort=order), text=alt.Text("Value:Q", format=".2f"),
+            color=alt.condition(alt.datum.Norm > 0.55, alt.value("white"), alt.value("black")),
+        )
+        st.altair_chart((rect + txt).properties(height=H), width='stretch')
+        st.caption("Har column me sabse gehra rang = us metric me sabse zyada value. Ek nazar me bus-vs-bus compare.")
+
+    # ── 5) WATERFALL: fleet Final Payment -> Bachat ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Waterfall: Final Payment → Bachat (fleet)**")
+        run = float(tot["Final Payment"])
+        steps = [("Final Payment", 0.0, run, "Total")]
+        for nm, v in [(fuel_lbl, tot["Fuel Cost"]), ("Vehicle Exp", tot["Vehicle Expenses"]),
+                      ("Other", tot["Other Expense"]), (sal_lbl, tot[sal_col])]:
+            steps.append((nm, run - float(v), run, "Kharcha"))
+            run -= float(v)
+        steps.append(("Bachat", 0.0, run, "Total" if run >= 0 else "Loss"))
+        wf = pd.DataFrame(steps, columns=["Step", "start", "end", "Type"])
+        wf["Label"] = [rs0(abs(e - s)) for s, e in zip(wf["start"], wf["end"])]
+        wf["top"] = wf[["start", "end"]].max(axis=1)
+        wbar = alt.Chart(wf).mark_bar().encode(
+            x=alt.X("Step:N", sort=wf["Step"].tolist(), axis=alt.Axis(labelAngle=-20), title=None),
+            y=alt.Y("start:Q", title="₹"), y2="end:Q",
+            color=alt.Color("Type:N", legend=None, scale=alt.Scale(domain=["Total", "Kharcha", "Loss"],
+                                                                  range=["#27AE60", "#C0392B", "#7a1d1d"])),
+            tooltip=["Step", "Label"],
+        )
+        wtxt = alt.Chart(wf).mark_text(dy=-8, color=TXT, fontSize=11).encode(
+            x=alt.X("Step:N", sort=wf["Step"].tolist()), y="top:Q", text="Label:N")
+        st.altair_chart((wbar + wtxt).properties(height=H), width='stretch')
+        st.caption("Poori fleet ka Final Payment kaise ek ek kharche me kat ke Bachat bana.")
+
+    # ── 6) DONUT: Final Payment ka batwara ──
+    with b:
+        st.markdown("**Donut: Final Payment ka batwara (fleet)**")
+        parts = {fuel_lbl: tot["Fuel Cost"], "Vehicle Exp": tot["Vehicle Expenses"],
+                 "Other": tot["Other Expense"], sal_lbl: tot[sal_col], "Bachat": max(tot["Bachat"], 0)}
+        dn = pd.DataFrame({"Category": list(parts.keys()), "Amount": [float(v) for v in parts.values()]})
+        dn = dn[dn["Amount"] > 0]
+        if dn.empty:
+            st.caption("Data nahi hai.")
+        else:
+            dn["Pct"] = (dn["Amount"] / dn["Amount"].sum() * 100).round(1)
+            st.altair_chart(
+                alt.Chart(dn).mark_arc(innerRadius=60).encode(
+                    theta="Amount:Q", color="Category:N",
+                    tooltip=["Category", alt.Tooltip("Amount:Q", format=",.0f"), "Pct"],
+                ).properties(height=H), width='stretch')
+            st.caption("Final Payment ka kitna % kahan gaya aur kitna bacha: " +
+                       ", ".join(f"{r.Category} {r.Pct:.0f}%" for r in dn.itertuples()) + ".")
+
+    # ── 7) LINE: ₹/km profile across buses ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Line: ₹/km profile (Income / Final Pay / Expense / Bachat)**")
+        lm = d.melt(id_vars="Bus", value_vars=["Income/KM", "Final Pay/KM", "Expense/KM", "Bachat/KM"],
+                    var_name="Metric", value_name="Rs_per_km")
+        st.altair_chart(
+            alt.Chart(lm).mark_line(point=True, strokeWidth=2.5).encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Rs_per_km:Q", title="₹ / km"), color="Metric:N",
+                tooltip=["Bus", "Metric", alt.Tooltip("Rs_per_km:Q", format=",.2f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Income/KM aur Expense/KM ke beech ka gap jitna bada, bachat/km utni achhi. " + best_worst("Bachat/KM", rs2))
+
+    # ── 8) PARETO: bachat sorted + cumulative % ──
+    with b:
+        st.markdown("**Pareto: Bachat (bars) + Cumulative % (line)**")
+        p = d[["Bus", "Bachat"]].sort_values("Bachat", ascending=False).reset_index(drop=True)
+        pos_total = float(p["Bachat"].clip(lower=0).sum())
+        if pos_total <= 0:
+            st.caption("Kisi bus ki positive bachat nahi hai, Pareto nahi ban sakta.")
+        else:
+            p["Cum %"] = (p["Bachat"].clip(lower=0).cumsum() / pos_total * 100).round(1)
+            porder = p["Bus"].tolist()
+            pbar = alt.Chart(p).mark_bar().encode(
+                x=alt.X("Bus:N", sort=porder, axis=alt.Axis(labelAngle=0)), y=alt.Y("Bachat:Q", title="Bachat ₹"),
+                color=alt.condition(alt.datum.Bachat >= 0, alt.value("#27AE60"), alt.value("#C0392B")),
+                tooltip=["Bus", alt.Tooltip("Bachat:Q", format=",.0f"), "Cum %"],
+            )
+            pline = alt.Chart(p).mark_line(point=True, color="#F1C40F", strokeWidth=3).encode(
+                x=alt.X("Bus:N", sort=porder),
+                y=alt.Y("Cum %:Q", title="Cumulative % (line)", scale=alt.Scale(domain=[0, 100]),
+                        axis=alt.Axis(orient="right")),
+            )
+            st.altair_chart(alt.layer(pbar, pline).resolve_scale(y="independent").properties(height=H), width='stretch')
+            top2 = p["Cum %"].iloc[min(1, len(p) - 1)]
+            st.caption(f"Top {min(2, len(p))} buses hi total positive bachat ka {top2:.0f}% de rahi hain.")
+
+    # ── 9) AREA: cumulative Final Payment vs Expense (KM ke order me) ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Area: Cumulative Final Payment vs Expense (zyada KM → kam KM)**")
+        s = d.sort_values("Actual KM", ascending=False).reset_index(drop=True)
+        s["Cum Final Payment"] = s["Final Payment"].cumsum()
+        s["Cum Expense"] = s["Total Expense"].cumsum()
+        sorder = s["Bus"].tolist()
+        am = s.melt(id_vars="Bus", value_vars=["Cum Final Payment", "Cum Expense"], var_name="Metric", value_name="Amount")
+        st.altair_chart(
+            alt.Chart(am).mark_area(opacity=0.55, line=True).encode(
+                x=alt.X("Bus:N", sort=sorder, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Amount:Q", stack=None, title="₹ (cumulative)"),
+                color=alt.Color("Metric:N", scale=alt.Scale(domain=["Cum Final Payment", "Cum Expense"],
+                                                           range=["#2E86AB", "#C0392B"])),
+                tooltip=["Bus", "Metric", alt.Tooltip("Amount:Q", format=",.0f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Dono areas ke beech ka gap = ab tak ki jodi hui bachat. Buses KM ke ghatte order me hain.")
+
+    # ── 10) DIVERGING: Bachat/KM vs fleet average ──
+    with b:
+        st.markdown("**Diverging: Bachat/KM − Fleet average**")
+        dv = d[["Bus", "Bachat/KM", "Actual KM"]].copy()
+        dv = dv[dv["Actual KM"] > 0]
+        dv["Diff"] = (dv["Bachat/KM"] - fleet_bpk).round(2)
+        if dv.empty:
+            st.caption("Data nahi hai.")
+        else:
+            dbar = alt.Chart(dv).mark_bar().encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)), y=alt.Y("Diff:Q", title="₹/km vs fleet avg"),
+                color=alt.condition(alt.datum.Diff >= 0, alt.value("#27AE60"), alt.value("#C0392B")),
+                tooltip=["Bus", "Bachat/KM", "Diff"],
+            )
+            zr = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color=TXT).encode(y="y:Q")
+            st.altair_chart((dbar + zr).properties(height=H), width='stretch')
+            st.caption(f"Fleet avg bachat/km {rs2(fleet_bpk)}. Hara = avg se upar, laal = avg se neeche.")
+
+    # ── 11) QUADRANT: Fuel/KM vs Bachat/KM ──
+    st.markdown(f"**Quadrant: {fuel_lbl}/KM vs Bachat/KM (lines = fleet average)**")
+    if dk.empty:
+        st.caption("Data nahi hai.")
+    else:
+        sc = alt.Chart(dk).mark_circle(size=260, opacity=0.85).encode(
+            x=alt.X("Fuel/KM:Q", title=f"{fuel_lbl} ₹/km"), y=alt.Y("Bachat/KM:Q", title="Bachat ₹/km"),
+            color="Bus:N", tooltip=["Bus", "Fuel/KM", "Bachat/KM", alt.Tooltip("Final Payment:Q", format=",.0f")],
+        )
+        lb = alt.Chart(dk).mark_text(dy=-16, color=TXT, fontWeight="bold").encode(x="Fuel/KM:Q", y="Bachat/KM:Q", text="Bus:N")
+        vr_ = alt.Chart(pd.DataFrame({"x": [fleet_fpk]})).mark_rule(strokeDash=[5, 5], color="#999").encode(x="x:Q")
+        hr_ = alt.Chart(pd.DataFrame({"y": [fleet_bpk]})).mark_rule(strokeDash=[5, 5], color="#999").encode(y="y:Q")
+        st.altair_chart((sc + lb + vr_ + hr_).properties(height=H + 40), width='stretch')
+        st.caption("Upar-left = kam fuel/km aur zyada bachat/km (best). Neeche-right = mehnga fuel aur kam bachat (dhyan do).")
+
+
 def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
     """All Buses ke 6 charts ko matplotlib se PNG bytes me banata hai
     (PDF me embed karne ke liye). matplotlib install na ho to [] return."""
@@ -1132,6 +1491,12 @@ def _all_buses_view(accessible):
         st.markdown("**Bachat % of Final Payment**")
         st.bar_chart(pd.DataFrame({"Bachat %": (ch["Bachat"] / fp * 100)}).fillna(0).round(1))
         st.caption(insights[5])
+
+    # ── 📊 Ratio & per-KM / per-day charts ──
+    _extra_charts(df, sal_col, salary_basis, fuel_basis)
+
+    # ── 🧩 Combined + advanced chart types (combo, bubble, heatmap, waterfall, donut...) ──
+    _combined_charts(df, sal_col, salary_basis, fuel_basis, tot)
 
     # ── Best / worst bus ──
     best, worst = df.loc[df["Bachat"].idxmax()], df.loc[df["Bachat"].idxmin()]
