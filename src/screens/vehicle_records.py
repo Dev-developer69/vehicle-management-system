@@ -320,42 +320,71 @@ def _collapse_km_combines(df: pd.DataFrame, bus_list: list) -> pd.DataFrame:
 
 
 def _split_km_combines_for_forecast(raw_rows: list, fields: list) -> list:
-    """raw_rows: list of dicts, each with 'bus_number', 'date', and numeric
-    fields named in `fields` (e.g. ['diesel'] or ['income', 'actual_km']).
+    """raw_rows: list of dicts with 'bus_number', 'date' + numeric `fields`
+    (e.g. ['diesel'] ya ['income', 'actual_km']).
 
     Day-by-day trend/forecast models (src/ml/diesel_forecast.py,
-    src/ml/income_forecast.py, src/ml/conductor_income_trend.py) assume ONE
-    row per calendar day with a realistic value each day. When dates are
-    'Kayi Din Ka KM Combine'-d, the raw underlying rows still have the old
-    pattern (one date with the full total, other dates 0) — this fakes a
-    spike + zeros in the trend instead of the smooth shared value that
-    actually happened. Unlike _collapse_km_combines() (which merges dates
-    into one row — fine for a total-based ratio like income/km), a
-    forecast needs one row PER DAY to keep its day-index spacing intact,
-    so here we instead SPLIT the group's total equally across each of its
-    dates, keeping the same number of rows.
+    src/ml/income_forecast.py, src/ml/conductor_income_trend.py) ko har
+    calendar din ki ek row chahiye. Jab dates 'Kayi Din Ka KM Combine' me hoti
+    hain, raw data me poora total ek date par aur baaki dates par 0 (ya row hi
+    nahi) hota hai — isse forecast ko fake spike + zeros dikhte hain, aur
+    "Avg Daily Income" lagbhag group-size guna inflate ho jaata hai.
 
-    Rows not part of any combine-group, or whose group isn't fully present
-    in raw_rows, are returned unchanged."""
+    ✅ FIX: pehle sirf tab split hota tha jab group ki SAARI dates raw rows me
+    milti thin. Lekin forecast ke raw rows me aksar wo dates hoti hi nahi jinka
+    income/diesel 0 hai (lump sirf ek date par save hota hai) — isliye group
+    skip ho jaata tha aur lump ek hi "din" maan liya jaata tha. Ab group ka total
+    group ki SAARI dates (n) me barabar baanta jaata hai (total / n), aur jo
+    dates raw rows me missing hain unki rows bana di jaati hain (sirf us bus ki
+    raw data ki min–max date range ke andar).
+
+    Jo rows kisi combine-group ka hissa nahi, as-is rehti hain."""
     rows_by_bus = {}
     for r in raw_rows:
         rows_by_bus.setdefault(str(r.get("bus_number")), []).append(r)
 
+    out = []
     for bus, bus_rows in rows_by_bus.items():
-        rows_by_date = {str(r.get("date")): r for r in bus_rows}
-        groups = get_km_combines(bus)
-        for g in groups:
-            dates = [d for d in g["dates"] if d in rows_by_date]
-            if len(dates) < 2 or len(dates) != len(g["dates"]):
-                continue  # group ki saari dates is row-set mein nahi — as-is rehne do
-            n = len(dates)
-            for field in fields:
-                total = sum(float(rows_by_date[d].get(field) or 0) for d in dates)
-                split_val = total / n
-                for d in dates:
-                    rows_by_date[d][field] = split_val
+        rows_by_date = {str(r.get("date"))[:10]: r for r in bus_rows}
+        all_dates = sorted(rows_by_date)
+        lo, hi = all_dates[0], all_dates[-1]
+        extra = []
 
-    return [r for bus_rows in rows_by_bus.values() for r in bus_rows]
+        for g in get_km_combines(bus):
+            g_dates = [str(d)[:10] for d in g["dates"]]
+            n = len(g_dates)
+            present = [d for d in g_dates if d in rows_by_date]
+            if n < 2 or not present:
+                continue  # group is raw data me hai hi nahi — as-is
+
+            split_vals = {
+                f: sum(float(rows_by_date[d].get(f) or 0) for d in present) / n
+                for f in fields
+            }
+            for d in present:
+                for f in fields:
+                    rows_by_date[d][f] = split_vals[f]
+
+            template = rows_by_date[present[0]]
+            for d in g_dates:
+                if d in rows_by_date or not (lo <= d <= hi):
+                    continue
+                new_r = dict(template)
+                tdate = template.get("date")
+                if isinstance(tdate, pd.Timestamp):
+                    new_r["date"] = pd.Timestamp(d)
+                elif isinstance(tdate, date):
+                    new_r["date"] = date.fromisoformat(d)
+                else:
+                    new_r["date"] = d
+                for f in fields:
+                    new_r[f] = split_vals[f]
+                rows_by_date[d] = new_r        # dobara na ban'ne ke liye
+                extra.append(new_r)
+
+        out.extend(bus_rows)
+        out.extend(extra)
+    return out
 
 
 def vehicle_records():
