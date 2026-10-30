@@ -1761,12 +1761,19 @@ def editable_grid(bus_number: str):
         )
         method = "standard" if "Standard" in method_label else "ipkm_slab"
 
+        # ── Rate / IPKM inputs — Final Fixed Deduction usi row me (Standard: rate ke saath, IPKM Slab: threshold + deduction ke saath) ──
+        _fd_help = "Payment banne ke baad minus hoga"
         if method == "standard":
             pc1, pc2 = st.columns([2, 1])
             with pc1:
                 payment_rate = st.number_input(
                     "Rate per Actual KM (₹)", min_value=0.0, step=0.5, format="%.2f",
                     value=float(cfg["rate"]), key=f"payment_rate_input_{bus_number}",
+                )
+            with pc2:
+                final_deduction = st.number_input(
+                    "Final Fixed Deduction (₹)", min_value=0.0, step=50.0, format="%.2f",
+                    value=float(cfg["final_deduction"]), key=f"final_deduction_{bus_number}", help=_fd_help,
                 )
             threshold, deduction = cfg["ipkm_threshold"], cfg["ipkm_deduction"]
         else:
@@ -1780,20 +1787,20 @@ def editable_grid(bus_number: str):
                 deduction = st.number_input(
                     "Deduction (amount2)", min_value=0.0, step=0.1, format="%.2f",
                     value=float(cfg["ipkm_deduction"]), key=f"ipkm_deduction_{bus_number}",
+                    help="Ye amount 80%/85% KM shortfall deduction me per-KM rate ki tarah bhi use hota hai.",
                 )
             with ic3:
-                # ✅ IPKM Slab me payment ke liye rate use nahi hota — ye rate sirf 80%/85% KM shortfall
-                # deduction (shortfall KM × rate) ke liye hai. 'Save Payment Config' se saved rehta hai.
-                payment_rate = st.number_input(
-                    "Rate per KM (₹) — shortfall deduction ke liye", min_value=0.0, step=0.5, format="%.2f",
-                    value=float(cfg["rate"]), key=f"slab_ded_rate_{bus_number}",
-                    help="80%/85% KM shortfall deduction isi rate se lagta hai (IPKM Slab payment me ye rate use nahi hota).",
+                final_deduction = st.number_input(
+                    "Final Fixed Deduction (₹)", min_value=0.0, step=50.0, format="%.2f",
+                    value=float(cfg["final_deduction"]), key=f"final_deduction_{bus_number}", help=_fd_help,
                 )
+            payment_rate = cfg["rate"]
 
         # ── ✅ KM shortfall rules — On/Off radio (alag-alag). Saved value vehicle_payment_rate table se aati hai
-        # aur neeche 💾 Save Payment Config dabane par wahin save hoti hai (bar bar On/Off nahi karna padega).
+        # aur neeche 💾 Save Payment Config dabane par wahin save hoti hai.
         #   80% : har period (1-15 aur 16-31) alag check, kam pade to usi period ke bill se katega.
-        #   85% : dono period combine (poora month) check, deduction sirf 2nd period (16-31) ke bill me. ──
+        #   85% : dono period combine (poora month) check, deduction sirf 2nd period (16-31) ke bill me.
+        #   Deduction rate: Standard = Rate per Actual KM, IPKM Slab = Deduction (amount2). ──
         _rules_key = f"km_rules_{bus_number}"
         if _rules_key not in st.session_state:
             st.session_state[_rules_key] = get_km_rules(bus_number)
@@ -1803,33 +1810,22 @@ def editable_grid(bus_number: str):
             rule80_on = st.radio(
                 "📉 80% rule — har period alag (1-15 / 16-31)", ["On", "Off"],
                 index=0 if _saved_rules["rule80_on"] else 1, horizontal=True, key=f"rule80_{bus_number}",
-                help="Period ka Actual KM, Scheduled KM ke 80% se kam ho to (80% × Scheduled − Actual) KM × Rate per KM us period ke bill se katega. 💾 Save Payment Config se save hota hai.",
+
             ) == "On"
         with rr2:
             rule85_on = st.radio(
                 "📉 85% rule — dono period combine, deduction 16-31 me", ["On", "Off"],
                 index=0 if _saved_rules["rule85_on"] else 1, horizontal=True, key=f"rule85_{bus_number}",
-                help="Poore month (1-15 + 16-31 combine) ka KM 85% se kam ho to shortfall KM × Rate per KM sirf 2nd period (16-31) ke bill se katega. 80% rule me jo KM pehle hi kat chuke, wo dobara nahi ginte. 💾 Save Payment Config se save hota hai.",
             ) == "On"
 
-        # ── Final step — dono methods ke liye common (1% + fixed amount) ──
-        fd1, fd2 = st.columns(2)
-        with fd1:
-            final_deduction = st.number_input(
-                "Final Fixed Deduction (₹) — payment banne ke baad minus hoga",
-                min_value=0.0, step=50.0, format="%.2f",
-                value=float(cfg["final_deduction"]), key=f"final_deduction_{bus_number}",
-            )
-        with fd2:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
-                save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
-                _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
-                st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
-                if _ok_rules:
-                    st.session_state[_rules_key] = {"rule80_on": rule80_on, "rule85_on": rule85_on}
-                    st.success("✅ Saved!")
-                    st.rerun()
+        if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
+            save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
+            _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
+            st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
+            if _ok_rules:
+                st.session_state[_rules_key] = {"rule80_on": rule80_on, "rule85_on": rule85_on}
+                st.success("✅ Saved!")
+                st.rerun()
 
         total_income    = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0).sum()
         total_actual_km = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0).sum()
@@ -1868,18 +1864,9 @@ def editable_grid(bus_number: str):
         _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
 
         # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me) — Final Payment me se minus ──
-        # Deduction rate: "Rate per KM" > 0 to wahi. IPKM Slab vehicle me rate 0 ho to us half ka payment/KM
-        # (payment ÷ Actual KM) use hota hai — warna deduction hamesha ₹0 aata.
-        _rate_map = {}
-        for _hh, (_ii, _kk, _tt), _rr in zip(_group_halves, _groups, _res):
-            if payment_rate > 0:
-                _rate_map[_hh] = payment_rate
-            elif method == "ipkm_slab" and _kk > 0:
-                _rate_map[_hh] = _rr["raw"] / _kk
-        _known_rates = list(_rate_map.values())
-        _rate_map["_default"] = payment_rate if payment_rate > 0 else (sum(_known_rates) / len(_known_rates) if _known_rates else 0.0)
-        _rate_from_fallback = payment_rate <= 0 and method == "ipkm_slab"
-        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _rate_map, rule80_on, rule85_on)
+        # Shortfall deduction rate (per KM): Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)".
+        _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
+        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _ded_rate, rule80_on, rule85_on)
         shortfall_total = _sf["ded80"] + _sf["ded85"]
         final_payment  -= shortfall_total
 
@@ -1991,13 +1978,10 @@ def editable_grid(bus_number: str):
                        "Off" if not rule85_on else ("—" if half == "1-15" else f"₹{_sf['ded85']:,.0f}"), help=_help85)
             sd3.metric("📉 Total KM Shortfall Deduction", f"₹{shortfall_total:,.0f}",
                        help="80% + 85% rule ka total — Final Payment me se minus ho chuka hai")
-            if _sf["km80"] or _sf["km85"] > 0:
-                if _rate_from_fallback:
-                    st.caption("ℹ️ IPKM Slab vehicle me 'Rate per KM' set nahi hai — deduction us period ke payment/KM "
-                               "(payment ÷ Actual KM) se lag raha hai. Alag rate lagana ho to upar 'Rate per KM — shortfall "
-                               "deduction ke liye' me daalo aur 💾 Save Payment Config dabao.")
-                elif payment_rate <= 0:
-                    st.warning("⚠️ Rate per KM 0 hai, isliye shortfall deduction ₹0 aa raha hai — Rate per KM daalo.")
+            if (_sf["km80"] or _sf["km85"] > 0) and _ded_rate <= 0:
+                st.warning("⚠️ Shortfall deduction rate 0 hai ("
+                           + ("Rate per Actual KM" if method == "standard" else "Deduction (amount2)")
+                           + "), isliye deduction ₹0 aa raha hai.")
 
         _money2 = lambda v: f"₹{v:,.2f}" if v is not None else "—"
         _chip   = lambda l, v: f"<div class='fp-chip'><div class='l'>{l}</div><div class='v'>{v}</div></div>"
