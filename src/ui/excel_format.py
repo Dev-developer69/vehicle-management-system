@@ -1,4 +1,5 @@
 import calendar
+import math
 import streamlit as st
 import pandas as pd
 from datetime import date, timedelta
@@ -463,6 +464,11 @@ def _month_half_stats(records_df: pd.DataFrame, year: int, month: int) -> dict:
     return out
 
 
+def _round_km(x: float) -> int:
+    """Shortfall KM ko round-off (half-up: 294.5 -> 295), phir rate se multiply hota hai."""
+    return int(math.floor(x + 0.5))
+
+
 def get_km_rules(bus_number: str) -> dict:
     """vehicle_payment_rate table se 80% / 85% rule ka On/Off. Row ya column na ho
     (ya network error) to dono On (default)."""
@@ -506,9 +512,10 @@ def _shortfall_deductions(stats: dict, half: str, rate, rule80: bool, rule85: bo
         if s_ > 0:
             res["pct"][h] = a / s_ * 100
             if rule80 and a / s_ * 100 < HALF_THRESHOLD_PCT:
-                short = HALF_THRESHOLD_PCT / 100 * s_ - a
-                res["km80"][h] = short
-                covered += short
+                short = _round_km(HALF_THRESHOLD_PCT / 100 * s_ - a)   # KM round-off, phir rate se multiply
+                if short > 0:
+                    res["km80"][h] = short
+                    covered += short
     view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
     res["rate80"] = {h: _r(h) for h in view_halves}
     res["ded80"] = sum(res["km80"].get(h, 0.0) * _r(h) for h in view_halves)
@@ -520,7 +527,7 @@ def _shortfall_deductions(stats: dict, half: str, rate, rule80: bool, rule85: bo
     if s_m > 0:
         res["month_pct"] = a_m / s_m * 100
         if rule85 and half in ("16-31", "01-31") and res["month_pct"] < MONTH_THRESHOLD_PCT:
-            short = max(0.0, MONTH_THRESHOLD_PCT / 100 * s_m - a_m - covered)
+            short = max(0, _round_km(MONTH_THRESHOLD_PCT / 100 * s_m - a_m) - covered)   # KM round-off, phir rate se multiply
             res["km85"] = short
             res["rate85"] = _r("16-31")
             res["ded85"] = short * res["rate85"]
@@ -582,7 +589,7 @@ def period_tax(start, end, upto=None) -> float:
     return round(total, 2)
 
 
-def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX):
+def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX, pre_tax_deduction=0.0):
     # ✅ tax param — caller period_tax(start, end) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
     # Default PERIOD_TAX rakha hai taaki Bus Report/profit_per_bus jaisi jagah jo bina tax ke call karti hain toot na jayein.
     km_cost, ipkm, slab = 0.0, None, None
@@ -598,9 +605,13 @@ def _calc_payment(method, income, km, rate, threshold, deduction, final_deductio
             # ✅ At/above threshold — High Rate hataya, ab (Threshold − Deduction) × KM
             raw, slab = (threshold - deduction) * km, "At/Above threshold"
         tax_pct = 0.02
-    tax_amount = raw * tax_pct
-    return {"raw": raw, "tax_pct": tax_pct, "tax_amount": tax_amount,
-            "final": raw - tax_amount - final_deduction,
+    # ✅ KM shortfall deduction (80%/85% rule) TAX SE PEHLE minus hota hai; tax us ke baad bache payment par lagta hai.
+    # pre_tax_deduction default 0 — Bus Report/profit_per_bus jaise purane callers pehle jaisa hi chalte hain.
+    net        = raw - pre_tax_deduction
+    tax_amount = net * tax_pct
+    return {"raw": raw, "pre_tax_ded": pre_tax_deduction, "net": net,
+            "tax_pct": tax_pct, "tax_amount": tax_amount,
+            "final": net - tax_amount - final_deduction,
             "km_cost": km_cost, "ipkm": ipkm, "slab": slab}
 
 
@@ -1810,12 +1821,13 @@ def editable_grid(bus_number: str):
             rule80_on = st.radio(
                 "📉 80% rule — har period alag (1-15 / 16-31)", ["On", "Off"],
                 index=0 if _saved_rules["rule80_on"] else 1, horizontal=True, key=f"rule80_{bus_number}",
-
+                help="Period ka Actual KM, Scheduled KM ke 80% se kam ho to (80% × Scheduled − Actual) KM × rate us period ke bill se katega. Rate: Standard me Rate per Actual KM, IPKM Slab me Deduction (amount2). 💾 Save Payment Config se save hota hai.",
             ) == "On"
         with rr2:
             rule85_on = st.radio(
                 "📉 85% rule — dono period combine, deduction 16-31 me", ["On", "Off"],
                 index=0 if _saved_rules["rule85_on"] else 1, horizontal=True, key=f"rule85_{bus_number}",
+                help="Poore month (1-15 + 16-31 combine) ka KM 85% se kam ho to shortfall KM × rate sirf 2nd period (16-31) ke bill se katega. 80% rule me jo KM pehle hi kat chuke, wo dobara nahi ginte. 💾 Save Payment Config se save hota hai.",
             ) == "On"
 
         if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
@@ -1852,23 +1864,31 @@ def editable_grid(bus_number: str):
             _groups = [(total_income, total_actual_km, period_tax(start, end))]
             _group_halves = [half]
         _n_periods = len(_groups)
-        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t)
-                      for _i, _k, _t in _groups]
+
+        # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me).
+        # Order: Payment − shortfall deduction (TAX SE PEHLE) → bache hue par tax% → Final Fixed Deduction → Final Payment.
+        # Shortfall KM round-off hota hai, phir rate se multiply: Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)". ──
+        _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
+        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _ded_rate, rule80_on, rule85_on)
+        shortfall_total = _sf["ded80"] + _sf["ded85"]
+        _view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
+        _half_pre = {h: _sf["km80"].get(h, 0) * _ded_rate for h in _view_halves}          # 80% — apne period ke payment se
+        _half_pre["16-31"] = _half_pre.get("16-31", 0.0) + _sf["ded85"]                   # 85% — 2nd period (16-31) ke payment se
+        _pre_by_group = [_half_pre.get(_gh, 0.0) for _gh in _group_halves]
+        _leftover = shortfall_total - sum(_pre_by_group)                                    # kisi half ka payment group nahi bana to last group se
+        if _pre_by_group and _leftover > 0.005:
+            _pre_by_group[-1] += _leftover
+
+        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t, _pd)
+                      for (_i, _k, _t), _pd in zip(_groups, _pre_by_group)]
 
         tax_total             = sum(_t for _, _, _t in _groups)
         final_deduction_total = final_deduction * _n_periods
         raw_payment           = sum(r["raw"] for r in _res)
-        tax_amount            = sum(r["tax_amount"] for r in _res)
-        final_payment         = sum(r["final"] for r in _res)
+        tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par
+        final_payment         = sum(r["final"] for r in _res)          # shortfall + tax + fixed deduction sab minus ho chuke
         tax_pct               = _res[0]["tax_pct"]
         _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
-
-        # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me) — Final Payment me se minus ──
-        # Shortfall deduction rate (per KM): Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)".
-        _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
-        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _ded_rate, rule80_on, rule85_on)
-        shortfall_total = _sf["ded80"] + _sf["ded85"]
-        final_payment  -= shortfall_total
 
         _km_cards(_health, display_df, bus_number)   # ✅ KM cards: Payment Summary ke cards ke theek upar
 
@@ -1935,7 +1955,9 @@ def editable_grid(bus_number: str):
         # ── Cards: Row 2 = kaat-chhaant (tax/deduction) + fuel + expenses (4 cards),
         # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
         fp1, fp2, fp3, fp4 = st.columns(4)
-        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}")
+        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}",
+                   help=("(Payment − KM shortfall deduction) par tax — deduction tax se pehle minus hota hai"
+                         if shortfall_total > 0 else None))
         fp2.metric("Final Fixed Deduction", f"₹{final_deduction_total:,.0f}")
         fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
                    help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
@@ -1977,7 +1999,7 @@ def editable_grid(bus_number: str):
             sd2.metric("📉 85% Shortfall Deduction",
                        "Off" if not rule85_on else ("—" if half == "1-15" else f"₹{_sf['ded85']:,.0f}"), help=_help85)
             sd3.metric("📉 Total KM Shortfall Deduction", f"₹{shortfall_total:,.0f}",
-                       help="80% + 85% rule ka total — Final Payment me se minus ho chuka hai")
+                       help="80% + 85% rule ka total (shortfall KM round-off × rate) — Payment me se TAX SE PEHLE minus hota hai, tax bache hue par lagta hai")
             if (_sf["km80"] or _sf["km85"] > 0) and _ded_rate <= 0:
                 st.warning("⚠️ Shortfall deduction rate 0 hai ("
                            + ("Rate per Actual KM" if method == "standard" else "Deduction (amount2)")
