@@ -5,6 +5,7 @@ from src.ui.bento_ui import bento_layout
 
 ROLES = ["admin", "manager", "subordinate"]
 
+
 # ══════════════════════════════════════════════
 # DB HELPERS
 # ══════════════════════════════════════════════
@@ -12,12 +13,15 @@ def _get_all_users():
     res = supabase.table("user_roles").select("*").execute()
     return res.data or []
 
+
 def _get_all_vehicles():
     return ["7389", "2350", "0303", "3131", "AT7389"]
+
 
 def _get_user_vehicles(user_id: str):
     res = supabase.table("vehicle_access").select("bus_number").eq("user_id", user_id).execute()
     return [r["bus_number"] for r in res.data] if res.data else []
+
 
 def _grant_access(user_id: str, bus_number: str, granted_by: str):
     supabase.table("vehicle_access").upsert({
@@ -26,11 +30,13 @@ def _grant_access(user_id: str, bus_number: str, granted_by: str):
         "granted_by": granted_by,
     }, on_conflict="user_id,bus_number").execute()
 
+
 def _revoke_access(user_id: str, bus_number: str):
     supabase.table("vehicle_access").delete()\
         .eq("user_id", user_id)\
         .eq("bus_number", bus_number)\
         .execute()
+
 
 def _add_user(email: str, password: str, role: str):
     res = supabase_admin.auth.admin.create_user({
@@ -52,16 +58,19 @@ def _add_user(email: str, password: str, role: str):
     }, on_conflict="user_id").execute()
     return user_id
 
+
 def _delete_user(user_id: str):
     supabase_admin.auth.admin.delete_user(user_id)
     supabase.table("user_roles").delete().eq("user_id", user_id).execute()
     supabase.table("vehicle_access").delete().eq("user_id", user_id).execute()
+
 
 def _update_role(user_id: str, new_role: str) -> bool:
     """Role update karta hai. True = row update hui; False = kuch update nahi hua
     (jaise RLS/permission ki wajah se) — caller error dikha sakta hai."""
     res = supabase.table("user_roles").update({"role": new_role}).eq("user_id", user_id).execute()
     return bool(res.data)
+
 
 def _get_product_access_flags(user_id: str) -> dict:
     res = supabase.table("user_roles") \
@@ -79,22 +88,28 @@ def _get_product_access_flags(user_id: str) -> dict:
         "suppliers_view": False,  "requirements_view": False,
     }
 
+
 def _set_product_access_flags(user_id: str, flags: dict):
     supabase.table("user_roles").update(flags).eq("user_id", user_id).execute()
+
 
 def _get_maintenance_access(user_id: str) -> bool:
     res = supabase.table("user_roles").select("maintenance_access").eq("user_id", user_id).execute()
     return bool(res.data[0].get("maintenance_access", False)) if res.data else False
 
+
 def _set_maintenance_access(user_id: str, value: bool):
     supabase.table("user_roles").update({"maintenance_access": value}).eq("user_id", user_id).execute()
+
 
 def _get_bus_report_access(user_id: str) -> bool:
     res = supabase.table("user_roles").select("bus_report_access").eq("user_id", user_id).execute()
     return bool(res.data[0].get("bus_report_access", False)) if res.data else False
 
+
 def _set_bus_report_access(user_id: str, value: bool):
     supabase.table("user_roles").update({"bus_report_access": value}).eq("user_id", user_id).execute()
+
 
 # ══════════════════════════════════════════════
 # ACCESS MANAGER PAGE
@@ -130,7 +145,7 @@ def access_manager_page():
             st.info("Koi user nahi mila. Pehle user add karo.")
         else:
             for u in users:
-                with st.expander(f"{u['email']}  —  {u['role'].upper()}"):
+                with st.expander(f"{u['email']}  —  `{u['role'].upper()}`"):
                     if role == "admin":
                         cur_role = u["role"] if u["role"] in ROLES else "subordinate"
                         sel_role = st.selectbox(
@@ -186,7 +201,7 @@ def access_manager_page():
             else:
                 try:
                     uid = _add_user(new_email, new_pass, new_role)
-                    st.success(f"✅ User {new_email} created as {new_role}!")
+                    st.success(f"✅ User `{new_email}` created as `{new_role}`!")
                     st.rerun()
                 except Exception as e:
                     st.error(f"❌ Error: {e}")
@@ -292,4 +307,4 @@ def access_manager_page():
                     _set_bus_report_access(u["user_id"], ba)
 
                     st.success("✅ Access updated!")
-                    st.rerun()|
+                    st.rerun()
