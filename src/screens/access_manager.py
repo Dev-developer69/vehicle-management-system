@@ -111,6 +111,18 @@ def _set_bus_report_access(user_id: str, value: bool):
     supabase.table("user_roles").update({"bus_report_access": value}).eq("user_id", user_id).execute()
 
 
+def _set_view_only(user_id: str, value: bool) -> bool:
+    """user_roles.view_only — TRUE = sirf dekh sakta hai (edit nahi, Income/Payment/Bus Report nahi dikhta);
+    FALSE = apni allowed buses me data add/edit kar sakta hai. auth.is_view_only() isi column ko padhta hai.
+    True = save ho gaya; False = fail (error screen par dikhaya jata hai)."""
+    try:
+        supabase.table("user_roles").update({"view_only": bool(value)}).eq("user_id", user_id).execute()
+        return True
+    except Exception as e:
+        st.error(f"❌ View-only setting save nahi hui (user_roles me 'view_only' column hai?): {e}")
+        return False
+
+
 # ══════════════════════════════════════════════
 # ACCESS MANAGER PAGE
 # ══════════════════════════════════════════════
@@ -219,7 +231,8 @@ def access_manager_page():
             return
 
         for u in subs:
-            with st.expander(f"🧑 {u['email']}"):
+            _is_vo = bool(u.get("view_only", False))
+            with st.expander(f"🧑 {u['email']}  —  {'👁️ View-only' if _is_vo else '✏️ Edit'}"):
 
                 # ── Vehicle Access ──
                 st.markdown("**🚌 Vehicle Access**")
@@ -232,6 +245,24 @@ def access_manager_page():
                         default=current_buses,
                         key=f"va_{u['user_id']}",
                     )
+                if not to_grant:
+                    st.caption("⚠️ Koi vehicle assign nahi hai — is user ko kuch nahi dikhega.")
+
+                st.markdown("---")
+
+                # ── Data Access Mode (View-only ya Edit) ──
+                st.markdown("**✏️ Data Access Mode**")
+                vo = st.checkbox(
+                    "👁️ View-only (sirf dekh sakta hai — edit nahi, Income/Payment/Bus Report nahi dikhega)",
+                    value=_is_vo,
+                    key=f"vo2_{u['user_id']}",
+                    help="Tick hata do to ye subordinate apni allowed vehicles me data add/edit kar sakta hai "
+                         "(Income/Payment bhi dikhega). Dikhengi sirf wahi vehicles jo upar assign ki hain.",
+                )
+                if vo:
+                    st.caption("👁️ Sirf assigned vehicles dikhengi, par sirf dekh sakta hai.")
+                else:
+                    st.caption("✅ Sirf assigned vehicles dikhengi, aur unme data add/edit kar sakta hai.")
 
                 st.markdown("---")
 
@@ -306,5 +337,7 @@ def access_manager_page():
                     # Bus report access save
                     _set_bus_report_access(u["user_id"], ba)
 
-                    st.success("✅ Access updated!")
-                    st.rerun()
+                    # View-only / Edit mode save
+                    if _set_view_only(u["user_id"], vo):
+                        st.success("✅ Access updated! (User ko naya mode page refresh / dobara login ke baad milega)")
+                        st.rerun()
