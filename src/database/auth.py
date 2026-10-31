@@ -19,10 +19,20 @@ from src.ui.home_base_layout import image_backgroung
 #   alter table user_sessions add column refresh_token text;
 #   alter table user_sessions enable row level security;   -- koi policy nahi
 # user_sessions ko sirf supabase_admin (service key) se access karte hain.
+#
+# ✅ FIX (logout ho jaata tha): Supabase refresh token har refresh pe BADAL jaata hai (rotate) aur
+# purana token dobara use karna allowed nahi. Live session me client ~1 ghante baad apne aap
+# token refresh karta hai, lekin DB me purana token reh jaata tha — to restart/page-refresh ke baad
+# cookie wala (stale) token fail hota, session delete hota aur user logout. Ab har run pe check hota
+# hai ki client ka refresh token badla ya nahi, aur badla ho to DB me update kar dete hain.
 # ──────────────────────────────────────────────
 SESSION_COOKIE_NAME = "vms_session_token"
 SESSION_VALID_DAYS = 7
 MAX_COOKIE_WAIT_RETRIES = 3
+
+# In error words ka matlab: refresh token hamesha ke liye bekaar (galat/already used/revoked) -> session hatao.
+# Network jaise temporary error par session delete NAHI karte (agle refresh pe dobara try hoga).
+_PERMANENT_AUTH_ERRORS = ("invalid", "already used", "not found", "expired", "revoked", "refresh_token")
 
 
 def get_cookie_manager():
@@ -54,9 +64,31 @@ def _delete_session_token(token: str) -> None:
         pass  # logout ko block nahi karna
 
 
+def _persist_rotated_refresh_token() -> None:
+    """Live Supabase client ne refresh token rotate kiya ho to naya token DB me save karo,
+    warna cookie wala session restart ke baad stale token se fail hota hai. Har run pe sasta
+    check (local get_session) — DB update sirf tab jab token sach me badla ho."""
+    token = st.session_state.get("_session_token")
+    if not token:
+        return
+    try:
+        sess = supabase.auth.get_session()
+        current = getattr(sess, "refresh_token", None)
+    except Exception:
+        return
+    if not current or current == st.session_state.get("_saved_refresh_token"):
+        return
+    try:
+        supabase_admin.table("user_sessions").update({"refresh_token": current}).eq("token", token).execute()
+        st.session_state["_saved_refresh_token"] = current
+    except Exception:
+        pass  # agli run me dobara try hoga (saved token abhi bhi purana hai)
+
+
 def restore_session_from_cookie() -> None:
     """main() ke bilkul shuru me call karo (login-check se pehle)."""
     if st.session_state.get("user"):
+        _persist_rotated_refresh_token()   # ✅ rotate hua token DB me bhi rakho
         return
 
     cookie_manager = get_cookie_manager()
@@ -105,20 +137,34 @@ def restore_session_from_cookie() -> None:
     # ✅ Asli Supabase session restore (isi se RLS queries kaam karti hain)
     try:
         r = supabase.auth.refresh_session(refresh_token)
-        supabase_admin.table("user_sessions").update(
-            {"refresh_token": r.session.refresh_token}   # refresh token rotate hota hai
-        ).eq("token", token).execute()
-        try:
-            supabase.postgrest.auth(r.session.access_token)
-        except Exception:
-            pass
-    except Exception:
-        _delete_session_token(token)
-        cookie_manager.delete(SESSION_COOKIE_NAME, key="invalid_session_cookie")
+    except Exception as e:
+        msg = str(e).lower()
+        if any(k in msg for k in _PERMANENT_AUTH_ERRORS):
+            # token hamesha ke liye bekaar -> session hatao, user ko dobara login karna padega
+            _delete_session_token(token)
+            cookie_manager.delete(SESSION_COOKIE_NAME, key="invalid_session_cookie")
+        # warna (network/temporary) -> session rehne do, agli refresh pe dobara try hoga
         return
+
+    new_refresh = r.session.refresh_token   # refresh token rotate hota hai
+    saved_ok = False
+    try:
+        supabase_admin.table("user_sessions").update({"refresh_token": new_refresh}).eq("token", token).execute()
+        saved_ok = True
+    except Exception:
+        pass   # _saved_refresh_token set nahi karte -> _persist_rotated_refresh_token agli run me dobara try karega
+    try:
+        supabase.postgrest.auth(r.session.access_token)
+    except Exception:
+        pass
 
     st.session_state["user"] = r.user
     st.session_state["access_token"] = r.session.access_token
+    st.session_state["_session_token"] = token
+    if saved_ok:
+        st.session_state["_saved_refresh_token"] = new_refresh
+    else:
+        st.session_state.pop("_saved_refresh_token", None)
     st.session_state.pop("role", None)
     st.session_state.pop("view_only", None)
     st.session_state.pop("_cookie_wait_retries", None)
@@ -126,14 +172,15 @@ def restore_session_from_cookie() -> None:
 
 def perform_logout() -> None:
     cookie_manager = get_cookie_manager()
-    token = cookie_manager.get(SESSION_COOKIE_NAME)
+    token = cookie_manager.get(SESSION_COOKIE_NAME) or st.session_state.get("_session_token")
     _delete_session_token(token)
     cookie_manager.delete(SESSION_COOKIE_NAME, key="delete_session_cookie")
     try:
         supabase.auth.sign_out()   # ab sirf is user ka client (per-user)
     except Exception:
         pass
-    for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client"]:
+    for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client",
+                "_session_token", "_saved_refresh_token"]:
         st.session_state.pop(key, None)
     st.rerun()
 
@@ -330,11 +377,15 @@ def login_page():
                     token = _create_session_token(
                         res.user.id, res.user.email, res.session.refresh_token
                     )
+                    st.session_state["_session_token"] = token
+                    st.session_state["_saved_refresh_token"] = res.session.refresh_token
                     get_cookie_manager().set(
                         SESSION_COOKIE_NAME, token,
                         expires_at=datetime.now(timezone.utc) + timedelta(days=SESSION_VALID_DAYS),
                         key="set_session_cookie",
                     )
+                    # ✅ cookie browser tak pahunchne ka time do — turant rerun karne se cookie set hi nahi hoti thi
+                    time.sleep(0.7)
                     st.rerun()
                 except Exception as e:
                     err = str(e).lower()
