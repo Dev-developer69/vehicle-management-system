@@ -63,6 +63,44 @@ def _delete_user(user_id: str):
     supabase_admin.auth.admin.delete_user(user_id)
     supabase.table("user_roles").delete().eq("user_id", user_id).execute()
     supabase.table("vehicle_access").delete().eq("user_id", user_id).execute()
+    supabase_admin.table("user_sessions").delete().eq("user_id", user_id).execute()   # login sessions bhi hatao
+
+
+def _force_logout(user_id: str) -> None:
+    """Is user ke saare login sessions (saare devices) hata do. Live session bhi ~1 min me logout ho jata hai (auth.py)."""
+    supabase_admin.table("user_sessions").delete().eq("user_id", user_id).execute()
+
+
+def _audit(action: str, target: str = "", details: dict = None) -> None:
+    """Security audit log — kisne, kya, kispe badla. 'audit_log' table na ho ya error aaye to chupchap skip (kaam nahi rukta)."""
+    try:
+        actor = getattr(st.session_state.get("user"), "email", None)
+        supabase_admin.table("audit_log").insert({
+            "actor_email": actor, "action": action, "target_email": target, "details": details or {},
+        }).execute()
+    except Exception:
+        pass
+
+
+def _get_audit_log(limit: int = 50):
+    """Latest audit entries. None = table nahi bani / padh nahi paye."""
+    try:
+        res = supabase_admin.table("audit_log").select("*").order("created_at", desc=True).limit(limit).execute()
+        return res.data or []
+    except Exception:
+        return None
+
+
+def _credential_problem(email: str, password: str):
+    """Naye user ke email/password ki basic checks. None = theek, warna problem ka message."""
+    e = (email or "").strip()
+    if "@" not in e or "." not in e.split("@")[-1]:
+        return "Email sahi format me daalo."
+    if len(password) < 8:
+        return "Password kam se kam 8 characters ka rakho."
+    if not any(c.isalpha() for c in password) or not any(c.isdigit() for c in password):
+        return "Password me letter aur number dono hone chahiye."
+    return None
 
 
 def _update_role(user_id: str, new_role: str) -> bool:
@@ -188,8 +226,22 @@ def access_manager_page():
                             elif not ok:
                                 st.error("❌ Role update nahi hua — permissions (RLS) check karo.")
                             else:
+                                _audit("role_change", u["email"], {"from": u["role"], "to": sel_role})
                                 st.toast(f"✅ {u['email']} ka role {sel_role} ho gaya")
                                 st.rerun()
+
+                        if st.button(
+                            "🚪 Force logout (saare devices)",
+                            key=f"force_{u['user_id']}",
+                            disabled=(u["user_id"] == my_id),
+                            help="Is user ke saare login sessions hata deta hai — live session bhi ~1 min me logout ho jata hai.",
+                        ):
+                            try:
+                                _force_logout(u["user_id"])
+                                _audit("force_logout", u["email"])
+                                st.toast(f"✅ {u['email']} ke saare sessions hata diye")
+                            except Exception as e:
+                                st.error(f"❌ Force logout fail: {e}")
                     else:
                         st.caption("Sirf admin role badal sakta hai.")
 
@@ -208,15 +260,35 @@ def access_manager_page():
                 st.markdown("<br>**Role:** Subordinate", unsafe_allow_html=True)
 
         if st.button("➕ Create User", type="primary"):
+            _problem = _credential_problem(new_email, new_pass) if (new_email and new_pass) else None
             if not new_email or not new_pass:
                 st.warning("⚠️ Email aur password bharo.")
+            elif _problem:
+                st.warning(f"⚠️ {_problem}")
             else:
                 try:
-                    uid = _add_user(new_email, new_pass, new_role)
+                    uid = _add_user(new_email.strip(), new_pass, new_role)
+                    _audit("create_user", new_email.strip(), {"role": new_role})
                     st.success(f"✅ User `{new_email}` created as `{new_role}`!")
                     st.rerun()
                 except Exception as e:
                     st.error(f"❌ Error: {e}")
+        if role == "admin":
+            st.divider()
+            with st.expander("📜 Recent changes (audit log)"):
+                _log = _get_audit_log()
+                if _log is None:
+                    st.caption("audit_log table abhi nahi bani — SQL chalao (niche reply me diya hai).")
+                elif not _log:
+                    st.caption("Abhi koi entry nahi.")
+                else:
+                    st.dataframe(
+                        [{"Time": str(r.get("created_at", ""))[:19].replace("T", " "), "By": r.get("actor_email"),
+                          "Action": r.get("action"), "User": r.get("target_email"), "Details": str(r.get("details") or "")}
+                         for r in _log],
+                        hide_index=True, width='stretch',
+                    )
+
     # ── TAB 2: Vehicle Access ──
 
     with tab2:
@@ -339,5 +411,8 @@ def access_manager_page():
 
                     # View-only / Edit mode save
                     if _set_view_only(u["user_id"], vo):
-                        st.success("✅ Access updated! (User ko naya mode page refresh / dobara login ke baad milega)")
+                        _audit("access_update", u["email"], {
+                            "vehicles": sorted(to_grant), "view_only": vo, "products": pa, "maintenance": ma, "bus_report": ba,
+                        })
+                        st.success("✅ Access updated! (User ko naya access ~1 min me ya refresh/dobara login par milega)")
                         st.rerun()
