@@ -1,4 +1,6 @@
 import calendar
+import hashlib
+import html as _html
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -158,11 +160,14 @@ def _supabase_save_insight(cache_key: str, insight: str, provider: str) -> None:
 
 def _show_insight(prompt: str, key: str = ""):
     """Button-based lazy load — result stored in Supabase + session cache."""
-    cache_key = f"insight_{abs(hash(prompt[:100]))}"
+    # ✅ Security: key ab POORE prompt (data samet) ka sha256 hai. Pehle sirf pehle 100 characters ka (randomized) hash tha —
+    # data uske baad aata hai, isliye admin ke saare-bus insight ka cache kam-access wale user ko bhi mil sakta tha.
+    cache_key = "insight_" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:32]
     provider  = st.session_state.get("ai_provider", "Groq")
 
     def _render(insight: str, regen_key: str):
-        st.markdown(f"<div class='sp-insight'>{insight}</div>", unsafe_allow_html=True)
+        # ✅ Security: AI output me DB ke naam/remark aa sakte hain — HTML escape karke dikhao
+        st.markdown(f"<div class='sp-insight'>{_html.escape(insight)}</div>", unsafe_allow_html=True)
         if st.button("🔄 Regenerate", key=regen_key, help="Fetch fresh insight from AI"):
             st.session_state.pop(cache_key, None)
             # Delete from Supabase so fresh insight is fetched
@@ -1499,7 +1504,7 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
             st.markdown(f"""
             <div class='sp-card' style='--tint:80,200,150;--a1:.22;--a2:.06;text-align:left;margin-top:12px;'>
                 <span style='opacity:.8;font-size:0.85rem;'>🏆 Best conductor (income/km)</span><br>
-                <span style='font-size:1.2rem;font-weight:600;'>{best_conductor_row["Conductor"].title()}</span>
+                <span style='font-size:1.2rem;font-weight:600;'>{_html.escape(best_conductor_row["Conductor"].title())}</span>
                 <span style='color:{_c("#FFD97A", "#B7791F")};font-size:1rem;'> — ₹{best_conductor_row["Income_per_KM"]}/km</span>
             </div>
             """, unsafe_allow_html=True)
