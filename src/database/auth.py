@@ -29,6 +29,10 @@ from src.ui.home_base_layout import image_backgroung
 SESSION_COOKIE_NAME = "vms_session_token"
 SESSION_VALID_DAYS = 7
 MAX_COOKIE_WAIT_RETRIES = 3
+# ✅ Security: role / view-only / session ka cache itni der baad DB se dobara check hota hai.
+# Isse admin ne kisi ka role/access badla ya "Force logout" kiya to live session par bhi ~1 min me asar padta hai.
+ROLE_CACHE_SECONDS = 60
+SESSION_CHECK_SECONDS = 60
 
 # In error words ka matlab: refresh token hamesha ke liye bekaar (galat/already used/revoked) -> session hatao.
 # Network jaise temporary error par session delete NAHI karte (agle refresh pe dobara try hoga).
@@ -85,10 +89,39 @@ def _persist_rotated_refresh_token() -> None:
         pass  # agli run me dobara try hoga (saved token abhi bhi purana hai)
 
 
+def _enforce_session_still_valid() -> None:
+    """Admin ne 'Force logout' kiya (ya session row hat gayi) to live session bhi logout ho jaye.
+    DB error par logout NAHI karte — sirf tab jab query chali aur row sach me nahi mili."""
+    token = st.session_state.get("_session_token")
+    if not token:
+        return
+    now = time.time()
+    if now - st.session_state.get("_session_checked_at", 0) < SESSION_CHECK_SECONDS:
+        return
+    st.session_state["_session_checked_at"] = now
+    try:
+        res = supabase_admin.table("user_sessions").select("token").eq("token", token).execute()
+    except Exception:
+        return
+    if res.data is not None and not res.data:
+        perform_logout()
+
+
+def _cleanup_expired_sessions() -> None:
+    """Login par purani (expire ho chuki) session rows hata do — table bada na ho."""
+    try:
+        supabase_admin.table("user_sessions").delete().lt(
+            "expires_at", datetime.now(timezone.utc).isoformat()
+        ).execute()
+    except Exception:
+        pass
+
+
 def restore_session_from_cookie() -> None:
     """main() ke bilkul shuru me call karo (login-check se pehle)."""
     if st.session_state.get("user"):
         _persist_rotated_refresh_token()   # ✅ rotate hua token DB me bhi rakho
+        _enforce_session_still_valid()     # ✅ Force logout / revoked session
         return
 
     cookie_manager = get_cookie_manager()
@@ -180,7 +213,8 @@ def perform_logout() -> None:
     except Exception:
         pass
     for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client",
-                "_session_token", "_saved_refresh_token"]:
+                "_session_token", "_saved_refresh_token", "_role_checked_at", "_view_only_checked_at",
+                "_session_checked_at"]:
         st.session_state.pop(key, None)
     st.rerun()
 
@@ -189,19 +223,25 @@ def perform_logout() -> None:
 # ROLE HELPERS
 # ──────────────────────────────────────────────
 def get_current_role() -> str:
-    """Returns: 'admin' | 'manager' | 'subordinate' | 'unknown'"""
+    """Returns: 'admin' | 'manager' | 'subordinate' | 'unknown'
+    Role ROLE_CACHE_SECONDS tak cache hota hai, uske baad DB se dobara — demote/role-change jaldi lagta hai."""
     user = st.session_state.get("user")
     if not user:
         return "unknown"
-    role_data = st.session_state.get("role")
-    if role_data:
-        return role_data
-    res = supabase.table("user_roles").select("role").eq("user_id", user.id).execute()
+    cached = st.session_state.get("role")
+    if cached and (time.time() - st.session_state.get("_role_checked_at", 0)) < ROLE_CACHE_SECONDS:
+        return cached
+    try:
+        res = supabase.table("user_roles").select("role").eq("user_id", user.id).execute()
+    except Exception:
+        return cached or "unknown"   # temporary DB error — purana role chalne do, naya privilege mat do
     if not res.data:
-        # row nahi mili (RLS/session issue ho sakta hai) -> galat role cache mat kar
+        # row nahi mili (user hata diya gaya ya RLS/session issue) -> koi role nahi
+        st.session_state.pop("role", None)
         return "unknown"
     role = res.data[0]["role"]
     st.session_state["role"] = role
+    st.session_state["_role_checked_at"] = time.time()
     return role
 
 
@@ -229,20 +269,23 @@ def is_admin_or_manager() -> bool:
 # VIEW-ONLY USER (user_roles.view_only = TRUE)
 # ──────────────────────────────────────────────
 def is_view_only() -> bool:
+    """Admin/manager kabhi view-only nahi. Baaki sab ke liye user_roles.view_only; flag na mile ya DB error
+    aaye to RESTRICTIVE (True) — pehle ye fail-open tha (column error/row na mile par edit allowed)."""
     user = st.session_state.get("user")
     if not user:
         return False
     if is_admin_or_manager():
         return False
     cached = st.session_state.get("view_only")
-    if cached is not None:
+    if cached is not None and (time.time() - st.session_state.get("_view_only_checked_at", 0)) < ROLE_CACHE_SECONDS:
         return cached
     try:
         res = supabase.table("user_roles").select("view_only").eq("user_id", user.id).execute()
-        flag = bool(res.data[0].get("view_only", False)) if res.data else False
-    except Exception as e:
-        return False if "view_only" in str(e) else True
+        flag = bool(res.data[0].get("view_only", False)) if res.data else True
+    except Exception:
+        return cached if cached is not None else True
     st.session_state["view_only"] = flag
+    st.session_state["_view_only_checked_at"] = time.time()
     return flag
 
 
@@ -374,6 +417,7 @@ def login_page():
                     st.session_state.pop("view_only", None)
 
                     # ✅ Persistent cookie session (refresh_token DB me, cookie me sirf random token)
+                    _cleanup_expired_sessions()
                     token = _create_session_token(
                         res.user.id, res.user.email, res.session.refresh_token
                     )
