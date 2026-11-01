@@ -1,4 +1,5 @@
 import calendar
+import html as _html
 import math
 import streamlit as st
 import pandas as pd
@@ -25,7 +26,7 @@ from src.database.db import (
     get_duty_splits, save_duty_split, delete_duty_split,
     get_drivers_for_buses, check_driver_clash,  
 )
-from src.database.auth import is_view_only  # ✅ view-only user ke liye
+from src.database.auth import is_view_only, can_see_finance, get_accessible_vehicles  # ✅ view-only + access checks
 from src.database.config import supabase  # ✅ 80%/85% rule On/Off ko vehicle_payment_rate table me save/load ke liye
 
 # ──────────────────────────────────────────────
@@ -33,6 +34,18 @@ from src.database.config import supabase  # ✅ 80%/85% rule On/Off ko vehicle_p
 # ──────────────────────────────────────────────
 def fuel_label(bus_number: str) -> str:
     return "CNG" if bus_number == "AT7389" else "Diesel"
+
+
+def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
+    """Defense in depth: UI me chhupa hone par bhi, bus is user ko allowed na ho (ya finance page par view-only user ho)
+    to page render hi nahi hota. Subordinate ke allowed buses vehicle_access se aate hain."""
+    if bus_number and bus_number not in get_accessible_vehicles():
+        st.error("❌ Is vehicle ka access aapko nahi diya gaya.")
+        return False
+    if finance and not can_see_finance():
+        st.error("❌ Is page ka access aapko nahi hai.")
+        return False
+    return True
 
 
 # ──────────────────────────────────────────────
@@ -141,7 +154,11 @@ def _cell(v):
             return ""
     except (TypeError, ValueError):
         pass
-    return "" if str(v).strip().lower() == "nan" else v
+    if str(v).strip().lower() == "nan":
+        return ""
+    # ✅ Security: DB ka text (driver/conductor naam, remark, category...) HTML table me unsafe_allow_html se render hota hai.
+    # Escape na ho to edit-access wala koi bhi user HTML inject kar sakta hai (admin ke screen par chalega).
+    return _html.escape(v) if isinstance(v, str) else v
 
 
 def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool = False):
@@ -971,6 +988,8 @@ def _view_only_records(bus_number: str):
 # 1. VEHICLE RECORDS
 # ──────────────────────────────────────────────
 def editable_grid(bus_number: str):
+    if not _guard_bus(bus_number):
+        return
     if is_view_only():
         _view_only_records(bus_number)
         return
@@ -2068,6 +2087,8 @@ def editable_grid(bus_number: str):
 # 2. DRIVER SALARY
 # ──────────────────────────────────────────────
 def driver_salary(bus_number: str = ""):
+    if not _guard_bus(bus_number, finance=True):
+        return
     key       = f"driver_salary_{bus_number}"
     ed_key    = f"editor_salary_{bus_number}"
     fetch_key = f"fetched_salary_{bus_number}"
@@ -2175,6 +2196,8 @@ def driver_salary(bus_number: str = ""):
 # 3. VEHICLE EXPENSES
 # ──────────────────────────────────────────────
 def expenses(bus_number: str = ""):
+    if not _guard_bus(bus_number, finance=True):
+        return
     key       = f"expenses_{bus_number}"
     ed_key    = f"editor_expenses_{bus_number}"
     fetch_key = f"fetched_expenses_{bus_number}"
@@ -2292,6 +2315,8 @@ def expenses(bus_number: str = ""):
 # 4. DIESEL / CNG VIEW — multiple fills per date allowed
 # ──────────────────────────────────────────────
 def diesel_view(bus_number: str = ""):
+    if not _guard_bus(bus_number):
+        return
     fuel = fuel_label(bus_number)
     st.markdown(f"### {fuel} View ⛽")
 
@@ -2550,6 +2575,8 @@ def diesel_view(bus_number: str = ""):
 # 5. SALARY CHECK
 # ──────────────────────────────────────────────
 def salary_check_view():
+    if not _guard_bus("", finance=True):
+        return
     st.markdown("### Salary Check 📊")
     col1, col2, col3 = st.columns([2, 2, 1])
     with col1:
