@@ -1,2598 +1,1994 @@
-import calendar
-import html as _html
-import math
+import io
+import time
 import streamlit as st
 import pandas as pd
-from datetime import date, timedelta
+from datetime import date
 from fpdf import FPDF
+from httpx import TransportError
+import altair as alt
 
-from src.screens.products_manager import _extract_data_from_image
+from src.database.auth import get_accessible_vehicles
 from src.database.db import (
-    save_vehicle_records, save_driver_salary, save_vehicle_expenses,
-    get_vehicle_records, get_driver_salary, get_vehicle_expenses,
-    get_salary_check, get_scheduled_km, get_diesel_summary,
-    get_km_combines, save_km_combine, delete_km_combine,
-    update_vehicle_expense, delete_vehicle_expense,
-    update_driver_salary, delete_driver_salary,delete_vehicle_record,
-    get_diesel_rate_payment, save_diesel_rate_payment,
-    get_diesel_row_rates, save_diesel_row_rate,
-    get_suppliers, save_supplier, delete_supplier, get_supplier_products,
-    get_products, save_product, delete_product,
-    get_requirements, save_requirement, fulfill_requirement, delete_requirement,
-    save_fuel_fill, get_fuel_fills, update_fuel_fill, delete_fuel_fill,
-    clear_fuel_fills_for_date, get_existing_fuel_fill_dates, replace_fuel_fill_for_date,
-    migrate_diesel_to_fuel_fills, get_unmigrated_diesel_dates,
-    get_vehicle_payment_config, save_vehicle_payment_config,
-    get_duty_splits, save_duty_split, delete_duty_split,
-    get_drivers_for_buses, check_driver_clash,  
+    get_vehicle_records, get_fuel_fills, get_vehicle_expenses, get_driver_salary,
+    get_maintenance_records, get_vehicle_payment_config, get_driver_rate,
+    get_vehicle_compliance, save_vehicle_compliance,
+    get_duty_splits, compute_role_duty_credits,
+    get_vehicle_fuel_rate, save_vehicle_fuel_rate,
+    get_scheduled_km,
+    get_all_fuel_fills,
+    get_bus_report_adjustments, save_bus_report_adjustments, delete_bus_report_adjustments,
 )
-from src.database.auth import is_view_only, can_see_finance, get_accessible_vehicles  # ✅ view-only + access checks
-from src.database.config import supabase  # ✅ 80%/85% rule On/Off ko vehicle_payment_rate table me save/load ke liye
-
-# ──────────────────────────────────────────────
-# HELPER: Diesel vs CNG label (AT7389 is CNG)
-# ──────────────────────────────────────────────
-def fuel_label(bus_number: str) -> str:
-    return "CNG" if bus_number == "AT7389" else "Diesel"
-
-
-def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
-    """Defense in depth: UI me chhupa hone par bhi, bus is user ko allowed na ho (ya finance page par view-only user ho)
-    to page render hi nahi hota. Subordinate ke allowed buses vehicle_access se aate hain."""
-    if bus_number and bus_number not in get_accessible_vehicles():
-        st.error("❌ Is vehicle ka access aapko nahi diya gaya.")
-        return False
-    if finance and not can_see_finance():
-        st.error("❌ Is page ka access aapko nahi hai.")
-        return False
-    return True
+from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
+from src.ui.excel_format import (
+    _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox,
+    _period_mask, _eff_half,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
+    _calc_payment, period_tax, _month_half_stats, _shortfall_deductions, get_km_rules,   # ✅ Vehicle Records ke Payment Summary ka SAME formula
+)
+from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
 
 
-# ──────────────────────────────────────────────
-# ✅ HELPER: Load Factor (LF) — sabhi buses ke liye same (capacity 53, driver
-# mila kar). Official payment statement se verify kiya hua formula:
-#     LF = (Income ÷ Actual KM) ÷ 0.676      (% me, 2 decimal)
-# Jis din KM ya Income 0/khali ho (On Leave, bus nahi chali), LF khali rehta hai.
-# TOTAL row ka LF = Total Income ÷ Total Actual KM ÷ 0.676 (KM-weighted).
-# ──────────────────────────────────────────────
-LF_DIVISOR = 0.676
+
+def _retry(fn, *args, tries=3, **kwargs):
+    """Supabase (httpx) kabhi-kabhi purani idle connection band kar deta hai
+    -> 'RemoteProtocolError: Server disconnected'. Yeh temporary hota hai,
+    isliye 2-3 baar retry karte hain (naya connection khul jaata hai)."""
+    for attempt in range(tries):
+        try:
+            return fn(*args, **kwargs)
+        except TransportError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
 
 
-def _load_factor(income, actual_km):
-    if income is None or actual_km is None or pd.isna(income) or pd.isna(actual_km):
-        return None
-    try:
-        income, actual_km = float(income), float(actual_km)
-    except (TypeError, ValueError):
-        return None
-    if actual_km <= 0 or income <= 0:
-        return None
-    return round(income / actual_km / LF_DIVISOR, 2)
+# ══════════════════════════════════════════════
+# 🎨 THEME — poore Bus Report page ke saare colors yahin se badlo.
+# Sirf in 5 values ko change karo, baaki sab (page bg, cards, Final Bachat
+# box, Salary strip) apne aap badal jayega. Ready-made options neeche hain.
+# ══════════════════════════════════════════════
+THEME = {
+    "page_bg":   "#0B1F26",   # page ka background
+    "card_from": "#1D6F7A",   # card gradient — upar-left
+    "card_to":   "#0B1F26",   # card gradient — neeche-right
+    "accent":    "#E0B04B",   # Final Bachat box ka doosra rang
+    "soft":      "#CFE8EA",   # chhota/label text
+}
+# Deep teal + gold (abhi):  #0B1F26 / #1D6F7A / #0B1F26 / #E0B04B / #CFE8EA
+# Midnight navy:            #0C1424 / #2B4C8C / #0C1424 / #F2C14E / #D6E0F5
+# Forest green:             #0E1F17 / #2F7A4F / #0E1F17 / #D9B44A / #D5EBDD
+# Royal purple:             #1A1026 / #6B3FA0 / #1A1026 / #F0B35A / #E6D9F5
+# Purana maroon:            #2B1518 / #8B3A3A / #2B1518 / #C9A227 / #f5d9cf
+
+_GLOSSY_CSS = """
+<style>
+.gl-card{
+    position:relative;overflow:hidden;text-align:center;min-height:88px;padding:14px;border-radius:14px;
+    background:linear-gradient(145deg,__FROM__,__TO__);
+    border:1px solid rgba(255,255,255,.2);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 8px 20px rgba(0,0,0,.35);
+}
+.gl-card::before,.gl-hero::before{
+    content:"";position:absolute;inset:0 0 55% 0;pointer-events:none;
+    background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,0));
+}
+.gl-card>*,.gl-hero>*{position:relative;}
+.gl-label{color:__SOFT__;font-size:clamp(.72rem,2.8vw,.85rem);}
+.gl-value{color:#fff;font-size:clamp(1.05rem,4.2vw,1.35rem);font-weight:700;margin-top:4px;}
+.gl-sub{color:__SOFT__;font-size:clamp(.68rem,2.6vw,.78rem);margin-top:3px;}
+.gl-strip{
+    position:relative;overflow:hidden;border-radius:12px;padding:12px 20px;margin-top:10px;
+    display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;
+    border:1px solid rgba(255,255,255,.18);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 6px 16px rgba(0,0,0,.3);
+    background:linear-gradient(135deg,#3D6B2E,#1f3a18);
+}
+.gl-strip.bad{background:linear-gradient(135deg,#7a1d1d,#3a0b0b);}
+.gl-strip span{color:#eee;font-size:clamp(.78rem,2.8vw,.9rem);}
+.gl-strip b{color:#9BE38A;font-size:clamp(1rem,3.6vw,1.2rem);font-weight:700;}
+.gl-strip.bad b{color:#FF7A7A;}
+.gl-hero{
+    position:relative;overflow:hidden;text-align:center;border-radius:16px;padding:22px 16px;margin-top:16px;
+    background:linear-gradient(110deg,__FROM__ 0%,__ACCENT__ 140%);
+    border:1px solid rgba(255,255,255,.28);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 12px 28px rgba(0,0,0,.4);
+}
+.gl-hero.neg{background:linear-gradient(110deg,#7a1d1d,#c0392b);}
+.gl-hero span{color:#fff;font-size:clamp(.8rem,2.8vw,.9rem);}
+.gl-hero b{display:block;margin-top:4px;color:#fff;font-size:clamp(1.5rem,6vw,2rem);font-weight:800;}
+</style>
+"""
 
 
-# ──────────────────────────────────────────────
-# ✅ HELPER: Avg (km per L/kg) — Vehicle Records table ke "Avg" column ka rule:
-#   • Diesel KM bhara ho (>0)  -> Diesel KM ÷ Diesel   (seedha)
-#   • Diesel KM nahi bhara     -> Actual KM ÷ Diesel
-#   • Diesel 0/khali ho        -> khali
-# Combined (km-cycle) group me: group ka total Diesel KM / Actual KM aur total Diesel
-# jod kar usi rule se ek Avg (group ki pehli row pe, HTML me merged cell).
-# ──────────────────────────────────────────────
-def _num(v):
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return None if pd.isna(f) else f
+def _page_style():
+    """Bus Report page ka background (THEME se) + glossy card CSS +
+    mobile-responsive fixes + Streamlit ka default header/toolbar hide."""
+    css = """
+        <style>
+            [data-testid="stAppViewContainer"] {
+                background:
+                    radial-gradient(900px 500px at 12% -10%, rgba(255,255,255,0.07), transparent 60%),
+                    __BG__ !important;
+            }
+            [data-testid="stHeader"],
+            [data-testid="stToolbar"],
+            [data-testid="stDecoration"],
+            #MainMenu {
+                display: none !important;
+                height: 0 !important;
+                visibility: hidden !important;
+            }
+            .block-container {
+                padding-top: 1.5rem !important;
+                padding-left: 1rem !important;
+                padding-right: 1rem !important;
+                max-width: 100% !important;
+            }
+
+            /* ── Mobile fixes: chhoti screens pe text readable rahe ── */
+            @media (max-width: 640px) {
+                .block-container {
+                    padding-left: 0.6rem !important;
+                    padding-right: 0.6rem !important;
+                }
+                [data-testid="column"] {
+                    min-width: 100% !important;
+                    flex: 1 1 100% !important;
+                }
+                h3, h4 {
+                    font-size: 1.05rem !important;
+                }
+            }
+        </style>
+    """.replace("__BG__", THEME["page_bg"])
+    st.markdown(css, unsafe_allow_html=True)
+    st.markdown(
+        _GLOSSY_CSS.replace("__FROM__", THEME["card_from"]).replace("__TO__", THEME["card_to"])
+                   .replace("__SOFT__", THEME["soft"]).replace("__ACCENT__", THEME["accent"]),
+        unsafe_allow_html=True,
+    )
 
 
-def _avg_value(diesel, diesel_km, actual_km):
-    d = _num(diesel)
-    if d is None or d <= 0:
-        return None
-    dk, ak = _num(diesel_km), _num(actual_km)
-    if dk is not None and dk > 0:
-        return round(dk / d, 2)
-    if ak is not None and ak > 0:
-        return round(ak / d, 2)
-    return None
+# ══════════════════════════════════════════════
+# 💰 PAYMENT — Vehicle Records ke 'Payment Summary' ka EXACT same formula.
+# Alag se apna formula nahi rakha (pehle yahan hardcoded 11,700 tax tha aur
+# KM shortfall deduction nahi tha, isliye numbers match nahi karte the).
+# Ab teeno cheezein Vehicle Records jaisi hain:
+#   1) Tax = period_tax(start, end)  — har half ka 11,700 DAILY SPLIT, aaj tak ke dino ka
+#      (poora/purana period = 11,700, chal rahe period me sirf ab tak ke din)
+#   2) 80% / 85% KM shortfall deduction (rules On/Off DB se) — TAX SE PEHLE minus
+#   3) tax% bache hue par, phir Final Fixed Deduction
+# ══════════════════════════════════════════════
+def _compute_final_payment(bus_number: str, total_income: float, total_actual_km: float,
+                           tax=None, pre_tax_deduction: float = 0.0, cfg=None):
+    """Ek period ka payment (Standard ya IPKM Slab) — excel_format._calc_payment se.
+    tax None ho to poora 11,700 (purana behaviour). Returns (raw_payment, final_payment, tax_pct)."""
+    cfg = cfg or _retry(get_vehicle_payment_config, bus_number)
+    kw = {} if tax is None else {"tax": tax}
+    res = _calc_payment(cfg["method"], total_income, total_actual_km, cfg["rate"],
+                        cfg["ipkm_threshold"], cfg["ipkm_deduction"], cfg["final_deduction"],
+                        pre_tax_deduction=pre_tax_deduction, **kw)
+    return res["raw"], res["final"], res["tax_pct"]
 
 
-# ──────────────────────────────────────────────
-# HELPER: Theme-aware HTML table — soft glass wrapper, violet-tint header,
-# zebra rows, violet→pink TOTAL row. Colors bento_ui.py ke CSS variables
-# (--fg, --line, --opaque, --shadow, --m1/--m2/--m3) se aate hain, isliye
-# dark/light toggle ke saath badalte hain. Variables na milein (bento_layout()
-# na chalaya ho) to dark fallback use hota hai — table tab bhi sahi dikhti hai.
-# st.dataframe ke bajaye yahi use karo.
-# ──────────────────────────────────────────────
-_TBL_CSS = "".join(l.strip() for l in """<style>
-.sp-tbl-wrap{overflow-x:auto;border-radius:18px;border:1px solid var(--line,rgba(255,255,255,.14));background:var(--opaque,rgba(14,18,32,.68));box-shadow:var(--shadow,0 10px 30px rgba(0,0,0,.25));}
-.sp-tbl{width:100%;border-collapse:collapse;font-size:.88rem;color:var(--fg,#EBEEF8);}
-.sp-tbl.compact{font-size:.8rem;}
-.sp-tbl th{padding:12px 10px;text-align:left;white-space:nowrap;font-weight:600;letter-spacing:.2px;background:rgba(var(--m2,167,139,250),.20);color:var(--fg,#EBEEF8);border-bottom:1px solid var(--line,rgba(255,255,255,.14));}
-.sp-tbl td{padding:10px;white-space:nowrap;border-bottom:1px solid var(--line,rgba(255,255,255,.14));color:var(--fg,#EBEEF8);}
-.sp-tbl.compact th{padding:8px 6px;}
-.sp-tbl.compact td{padding:6px;}
-.sp-tbl tbody tr:nth-child(even) td{background:rgba(128,128,170,.07);}
-.sp-tbl tbody tr:hover td{background:rgba(var(--m1,56,189,248),.10);}
-.sp-tbl td.mg{text-align:center;vertical-align:middle;}
-.sp-tbl td.mg-tip{cursor:help;}
-.sp-tbl tbody tr.sp-total td{font-weight:700;font-size:.95rem;background:linear-gradient(90deg,rgba(var(--m2,167,139,250),.22),rgba(var(--m3,244,114,182),.16));border-bottom:none;}
-.km-bad{color:#F87171;font-weight:800;}
-.km-ok{color:#34D399;font-weight:800;}
-</style>""".splitlines())
+def _payment_for_view(bus_number, vr_sub, total_income, total_actual_km, year, month, period, all_vr=None):
+    """Vehicle Records page jaisa payment, kisi bhi view (1-15 / 16-31 / 01-31) ke liye.
+    01-31 me har half (1-15 / 16-31) ka payment alag nikalta hai (apna tax + apna final deduction
+    + apna slab) aur jod deta hai — sirf wahi halves jinme data hai.
+    all_vr = bus ke POORE vehicle records (80%/85% shortfall poore month se nikalta hai)."""
+    cfg = _retry(get_vehicle_payment_config, bus_number)
+    method = cfg["method"]
+    default_tax_pct = 0.01 if method == "standard" else 0.02
+    if vr_sub is None or vr_sub.empty:
+        return 0.0, 0.0, default_tax_pct          # khali half/period — koi tax/deduction nahi
+
+    # ── KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me) ──
+    ded_rate = float(cfg["rate"]) if method == "standard" else float(cfg["ipkm_deduction"])
+    rules = get_km_rules(bus_number)
+    if all_vr is None:
+        all_vr = _retry(get_vehicle_records, bus_number)
+    sf = _shortfall_deductions(_month_half_stats(all_vr, year, month), period, ded_rate,
+                               rules["rule80_on"], rules["rule85_on"])
+    shortfall_total = sf["ded80"] + sf["ded85"]
+    view_halves = ["1-15", "16-31"] if period == "01-31" else [period]
+    half_pre = {h: sf["km80"].get(h, 0) * ded_rate for h in view_halves}   # 80% — apne period ke payment se
+    half_pre["16-31"] = half_pre.get("16-31", 0.0) + sf["ded85"]            # 85% — 2nd period (16-31) ke payment se
+
+    # ── Payment groups: 01-31 me har half alag, baaki me ek hi ──
+    start, end = _get_date_range(year, month, period)
+    groups, group_halves = [], []
+    if period == "01-31" and "Next" in vr_sub.columns:
+        _d   = pd.to_datetime(vr_sub["Date"])
+        _hf  = pd.Series([_eff_half(d, bool(n)) for d, n in zip(_d, vr_sub["Next"])], index=vr_sub.index, dtype=object)
+        _inc = pd.to_numeric(vr_sub["Income"], errors="coerce").fillna(0)
+        _km  = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0)
+        for h in ("1-15", "16-31"):
+            hi, hk = float(_inc[_hf == h].sum()), float(_km[_hf == h].sum())
+            if hi > 0 or hk > 0:                       # khali half ka tax/deduction nahi lagta
+                hs, he = _get_date_range(year, month, h)
+                groups.append((hi, hk, period_tax(hs, he)))
+                group_halves.append(h)
+    if not groups:
+        groups = [(total_income, total_actual_km, period_tax(start, end))]
+        group_halves = ["16-31"] if period == "01-31" else [period]
+
+    pre_by_group = [half_pre.get(h, 0.0) for h in group_halves]
+    leftover = shortfall_total - sum(pre_by_group)      # kisi half ka group nahi bana to last group se
+    if pre_by_group and leftover > 0.005:
+        pre_by_group[-1] += leftover
+
+    res = [_calc_payment(method, i, k, cfg["rate"], cfg["ipkm_threshold"], cfg["ipkm_deduction"],
+                         cfg["final_deduction"], t, pd_)
+           for (i, k, t), pd_ in zip(groups, pre_by_group)]
+    return sum(r["raw"] for r in res), sum(r["final"] for r in res), res[0]["tax_pct"]
 
 
-# ──────────────────────────────────────────────
-# ✅ Final Payment HERO card — poori width, bada number, glow + per-KM chips.
-# Colors bento_ui ke CSS variables (--fg, --line, --m2, --m3) se aate hain, isliye dark/light
-# dono me chalta hai; variables na hon to dark fallback.
-# ──────────────────────────────────────────────
-_HERO_CSS = "".join(l.strip() for l in """<style>
-@keyframes fpGlow{0%,100%{box-shadow:0 0 0 1px rgba(255,255,255,.06) inset,0 10px 34px rgba(var(--m3,244,114,182),.22),0 0 44px rgba(var(--m2,167,139,250),.18);}50%{box-shadow:0 0 0 1px rgba(255,255,255,.10) inset,0 14px 46px rgba(var(--m3,244,114,182),.38),0 0 70px rgba(var(--m2,167,139,250),.32);}}
-.fp-hero{position:relative;overflow:hidden;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:22px;margin:12px 0 8px;padding:28px 34px;border-radius:24px;color:var(--fg,#EBEEF8);background:linear-gradient(120deg,rgba(var(--m2,167,139,250),.40),rgba(var(--m3,244,114,182),.32) 58%,rgba(255,179,71,.28));border:1.5px solid rgba(var(--m3,244,114,182),.60);animation:fpGlow 4s ease-in-out infinite;}
-.fp-hero::before{content:"";position:absolute;inset:-50%;background:radial-gradient(circle at 18% 22%,rgba(255,255,255,.18),transparent 42%);pointer-events:none;}
-.fp-main{position:relative;}
-.fp-main .lbl{font-size:.9rem;font-weight:600;letter-spacing:.16em;text-transform:uppercase;opacity:.85;}
-.fp-main .val{font-size:3.6rem;font-weight:800;line-height:1.08;margin:4px 0 2px;text-shadow:0 2px 18px rgba(var(--m3,244,114,182),.45);}
-.fp-main .val.neg{color:#F87171;}
-.fp-main .sub{font-size:.82rem;opacity:.75;}
-.fp-chips{position:relative;display:flex;flex-wrap:wrap;gap:12px;}
-.fp-chip{min-width:150px;padding:13px 18px;border-radius:16px;background:rgba(128,128,170,.18);border:1px solid var(--line,rgba(255,255,255,.18));backdrop-filter:blur(6px);}
-.fp-chip .l{font-size:.76rem;opacity:.8;margin-bottom:2px;}
-.fp-chip .v{font-size:1.45rem;font-weight:700;}
-</style>""".splitlines())
+def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
+                            sched_per_day=None, rate_cache=None,
+                            year=None, month=None, period=None, all_vr=None):
+    """Ek date-range (poora period ya half) ke liye saare summary metrics ek
+    saath nikalta hai — full period aur 1-15/16-31 split, dono ke liye
+    reuse hota hai.
+    year/month/period diye hon to payment Vehicle Records jaisa (daily-split tax + 80%/85% shortfall)
+    nikalta hai; period="01-31" par har half ka payment alag nikal ke jod deta hai.
+    all_vr = bus ke poore vehicle records (shortfall ke liye)."""
+    present_days    = len(vr_sub[vr_sub["Status"] == "Present"]) if not vr_sub.empty else 0
+    leave_days      = len(vr_sub[vr_sub["Status"] == "On Leave"]) if not vr_sub.empty else 0
+    total_actual_km = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0).sum() if not vr_sub.empty else 0.0
+
+    # ✅ Total Schedule KM = Present Days × bus ka daily schedule KM
+    # (On Leave din count nahi hote). Efficiency = Actual ÷ Total Schedule.
+    if sched_per_day is None:
+        sched_per_day = _retry(get_scheduled_km, bus_number)
+    if rate_cache is None:
+        rate_cache = {}
+    total_sched_km  = present_days * sched_per_day
+    efficiency      = round(total_actual_km / total_sched_km * 100, 1) if total_sched_km > 0 else 0.0
+
+    total_income    = pd.to_numeric(vr_sub["Income"], errors="coerce").fillna(0).sum() if not vr_sub.empty else 0.0
+
+    total_diesel      = float(fills_sub["Quantity"].sum()) if not fills_sub.empty else 0.0
+    total_diesel_cost = float(fills_sub["Amount"].sum())   if not fills_sub.empty else 0.0
+    diesel_days       = int(fills_sub["Date"].nunique())   if not fills_sub.empty else 0
+    total_diesel_km   = pd.to_numeric(vr_sub["Diesel KM"], errors="coerce").fillna(0).sum() if not vr_sub.empty else 0.0
+
+    diesel_km_rows  = vr_sub[pd.to_numeric(vr_sub["Diesel KM"], errors="coerce").fillna(0) > 0] if not vr_sub.empty else vr_sub
+    diesel_km_dates = set(pd.to_datetime(diesel_km_rows["Date"]).dt.strftime("%Y-%m-%d")) if not diesel_km_rows.empty else set()
+    diesel_for_km_calc = (
+        float(fills_sub[pd.to_datetime(fills_sub["Date"]).dt.strftime("%Y-%m-%d").isin(diesel_km_dates)]["Quantity"].sum())
+        if not fills_sub.empty and diesel_km_dates else 0.0
+    )
+    avg_via_diesel_km = round(total_diesel_km / diesel_for_km_calc, 2) if diesel_for_km_calc > 0 else 0.0
+    avg_via_actual_km = round(total_actual_km / total_diesel, 2) if total_diesel > 0 else 0.0
+
+    # ── Payment (Vehicle Records jaisa) ──
+    if year is not None and month is not None and period is not None:
+        raw_payment, final_payment, tax_pct = _payment_for_view(
+            bus_number, vr_sub, total_income, total_actual_km, year, month, period, all_vr)
+    else:
+        raw_payment, final_payment, tax_pct = _compute_final_payment(bus_number, total_income, total_actual_km)
+
+    total_expenses = pd.to_numeric(exp_sub["Amount"], errors="coerce").fillna(0).sum() if not exp_sub.empty else 0.0
+    total_salary   = pd.to_numeric(sal_sub["Salary"], errors="coerce").fillna(0).sum() if not sal_sub.empty else 0.0
+
+    expected_salary = 0.0
+    if not vr_sub.empty:
+        dates_involved = pd.to_datetime(vr_sub["Date"]).dt.strftime("%Y-%m-%d").tolist()
+        splits = _retry(get_duty_splits, bus_number, dates_involved)
+        credits = compute_role_duty_credits(vr_sub, splits, "driver")
+        for driver_name, duties in credits.items():
+            # rate_cache: full/1-15/16-31 teeno calls me ek driver ka rate ek hi baar DB se aaye
+            ckey = driver_name.strip().lower()
+            if ckey not in rate_cache:
+                rate_cache[ckey] = _retry(get_driver_rate, bus_number, driver_name)
+            rate = rate_cache[ckey]
+            expected_salary += duties * rate
+
+    return {
+        "present_days": present_days, "leave_days": leave_days,
+        "actual_km": total_actual_km, "sched_km": total_sched_km, "efficiency": efficiency,
+        "income": total_income,
+        "diesel": total_diesel, "diesel_cost": total_diesel_cost, "diesel_days": diesel_days,
+        "avg_diesel_km": avg_via_diesel_km, "avg_actual_km": avg_via_actual_km,
+        "raw_payment": raw_payment, "final_payment": final_payment, "tax_pct": tax_pct,
+        "expenses": total_expenses, "salary_paid": total_salary, "expected_salary": expected_salary,
+    }
 
 
-def _cell(v):
-    """NaN ya 'nan' string ko khali dikhao."""
-    if v is None:
-        return ""
-    try:
-        if pd.isna(v):
-            return ""
-    except (TypeError, ValueError):
-        pass
-    if str(v).strip().lower() == "nan":
-        return ""
-    # ✅ Security: DB ka text (driver/conductor naam, remark, category...) HTML table me unsafe_allow_html se render hota hai.
-    # Escape na ho to edit-access wala koi bhi user HTML inject kar sakta hai (admin ke screen par chalega).
-    return _html.escape(v) if isinstance(v, str) else v
+def _filter_by_range(df, start, end, date_col="Date"):
+    """Ek dataframe ko given date-range ke andar filter karta hai — 01-31
+    period select hone par fills / expenses / salary ko 1-15/16-31 halves me
+    todne ke liye. (Vehicle records ke liye yeh nahi — unke liye _period_mask
+    use hota hai, kyunki 'Next' flag wali rows apni date ke bahar ke period me aati hain.)"""
+    if df.empty:
+        return df
+    d = pd.to_datetime(df[date_col])
+    return df[(d >= pd.Timestamp(start)) & (d <= pd.Timestamp(end))]
 
 
-def _render_html_table(df: pd.DataFrame, total_row: dict = None, compact: bool = False):
-    # compact=True -> chhota padding/font (jyada columns wali tables ke liye, jaise Bus Report)
-    cols = list(df.columns)
-    html = [_TBL_CSS, f"<div class='sp-tbl-wrap'><table class='sp-tbl{' compact' if compact else ''}'><thead><tr>"]
-    html += [f"<th>{c}</th>" for c in cols]
-    html.append("</tr></thead><tbody>")
+def _expenses_for_range(bus_number: str, from_date: str, to_date: str) -> pd.DataFrame:
+    """Vehicle expenses ka is range ka hissa — recurring (installment/insurance) kharche
+    apne coverage ke periods me barabar baante hue (Profit per Bus jaisa).
+    Output columns purane exp jaise: Date, Category, Amount.
+    Har row ki Date us half (1-15 / 16-31) ki shuruaat hoti hai, taaki
+    01-31 ko halves me todna (_filter_by_range) sahi chale. Recurring rows ke
+    Category me ↻ laga hota hai.
+    ✅ fuel/diesel/cng category Vehicle Records ki tarah skip hoti hai — fuel fills se already
+    alag aata hai (warna Final Bachat me fuel do baar minus ho jaata)."""
+    exp = get_vehicle_expenses(bus_number)
+    if exp.empty:
+        return exp
+    exp = exp.copy()
+    exp["Date"] = pd.to_datetime(exp["Date"])
+    exp["Amount"] = pd.to_numeric(exp["Amount"], errors="coerce").fillna(0)
 
-    for r in df.to_dict("records"):
-        html.append("<tr>")
-        for c in cols:
-            html.append(f"<td>{_cell(r.get(c, ''))}</td>")
-        html.append("</tr>")
+    e = pd.DataFrame({
+        "bus_number": bus_number,
+        "date": exp["Date"],
+        "category": exp["Category"].fillna("").astype(str),
+        "amount": exp["Amount"],
+    }).dropna(subset=["date"])
+    e = e[~e["category"].str.strip().str.lower().isin({"fuel", "diesel", "cng"})]   # ✅ double-count se bachao
+    if e.empty:
+        return exp.iloc[0:0]
 
-    if total_row:
-        html.append("<tr class='sp-total'>")
-        for c in cols:
-            html.append(f"<td>{total_row.get(c, '')}</td>")
-        html.append("</tr>")
-
-    html.append("</tbody></table></div>")
-    st.markdown("".join(html).replace("\n", " "), unsafe_allow_html=True)
-
-
-def _render_km_merged_table(display_df: pd.DataFrame, groups: list):
-    """Renders display_df as an HTML table where Scheduled KM / Actual KM /
-    Income cells for each group of 2+ dates are visually
-    merged (rowspan) into a single SUMMED value, Excel-style — every other
-    column stays per-row/unchanged. Multiple non-overlapping groups (of any
-    size) supported at once.
-    ✅ LF column (agar display_df me ho) bhi merge hota hai — group ke TOTAL
-    Income / TOTAL Actual KM se nikla hua ek hi LF.
-    Original row order (jaisa display_df me hai, e.g. descending date) ko
-    zyada se zyada preserve karta hai — group ke members already adjacent
-    hote hain to kuch nahi hilta, warna sirf unhi rows ko ek saath la kar
-    minimum movement karta hai.
-    Agar kisi purani/duplicate group ki wajah se dates OVERLAP karte hain
-    (ek hi date do groups me ho), to baad wali overlapping group ko skip
-    kar deta hai — taaki table half-broken na dikhe."""
-    MERGE_COLS = ["Scheduled KM", "Actual KM", "Income"]
-    rows = display_df.to_dict("records")
-
-    rowspan_at = {}   # idx -> merge info, is row se rowspan shuru hoga
-    skip_at    = set()  # baaki group-member rows ke indices (merge cells yaha skip honge)
-    claimed_dates = set()  # ab tak jitni dates kisi group me use ho chuki hain
-    group_breakdowns = []  # ✅ mobile-friendly breakdown (hover tooltip ki jagah tap se bhi dikhega)
-
-    for group in groups:
-        dates = group["dates"] if isinstance(group, dict) else group
-        if any(d in claimed_dates for d in dates):
-            continue  # overlapping/duplicate group — skip karo, warna table broken dikhegi
-        idxs = [i for i, r in enumerate(rows) if r["Date"] in dates]
-        if len(idxs) != len(dates) or len(idxs) < 2:
-            continue
-        idxs.sort()
-        insert_at = idxs[0]
-
-        # Group ke saare members ko ek contiguous block me la do (unka aapas
-        # ka relative order preserve karte hue), taaki rowspan lag sake.
-        extracted = [rows[i] for i in idxs]
-        for i in sorted(idxs, reverse=True):
-            rows.pop(i)
-        rows[insert_at:insert_at] = extracted
-        claimed_dates.update(dates)
-
-        date_vals = [r["Date"] for r in extracted]
-        col_vals  = {c: [pd.to_numeric(r.get(c), errors="coerce") for r in extracted] for c in MERGE_COLS}
-        col_sums  = {c: sum(v for v in col_vals[c] if pd.notna(v)) for c in MERGE_COLS}
-        group_lf  = _load_factor(col_sums["Income"], col_sums["Actual KM"])  # ✅ LF — group ke totals se
-        # ✅ Avg — group ka total Diesel / Diesel KM / Actual KM se (rule: _avg_value)
-        dsl_vals  = [_num(r.get("Diesel")) or 0.0 for r in extracted]
-        dkm_vals  = [_num(r.get("Diesel KM")) or 0.0 for r in extracted]
-        group_avg = _avg_value(sum(dsl_vals), sum(dkm_vals), col_sums["Actual KM"])
-
-        _z = lambda v: 0.0 if pd.isna(v) else float(v)  # NaN -> 0 (tooltip me 'nan' na dikhe)
-        lines = [
-            f"{d} — Sch {_z(sch):.0f} / Actual {_z(act):.0f} / Income {_z(inc):,.0f}"
-            for d, sch, act, inc in zip(
-                date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"]
-            )
-        ]
-        lines.append(
-            f"Total — Sch {col_sums['Scheduled KM']:.0f} / Actual {col_sums['Actual KM']:.0f} "
-            f"/ Income {col_sums['Income']:,.0f}"
-            + (f" / LF {group_lf:.2f}" if group_lf is not None else "")
-            + (f" / Avg {group_avg:.2f}" if group_avg is not None else "")
-        )
-        tooltip = "&#10;".join(lines)  # ✅ real "\n" nahi — markdown HTML block toot jata hai
-
-        rowspan_at[insert_at] = {"sums": col_sums, "span": len(extracted), "tooltip": tooltip, "lf": group_lf, "avg": group_avg}
-        group_breakdowns.append({
-            "label": " + ".join(date_vals),
-            "rows": [
-                {"Date": d, "Scheduled KM": sch, "Actual KM": act, "Income": inc, "Diesel": dsl, "Diesel KM": dkm}
-                for d, sch, act, inc, dsl, dkm in zip(
-                    date_vals, col_vals["Scheduled KM"], col_vals["Actual KM"], col_vals["Income"], dsl_vals, dkm_vals
-                )
-            ],
-            "total": {"Date": "TOTAL", **col_sums, "Diesel": sum(dsl_vals), "Diesel KM": sum(dkm_vals),
-                      "LF": group_lf, "Avg": group_avg},
-        })
-        for i in range(insert_at + 1, insert_at + len(extracted)):
-            skip_at.add(i)
-
-    cols = list(display_df.columns)
-    html = [_TBL_CSS, "<div class='sp-tbl-wrap'><table class='sp-tbl'><thead><tr>"]
-    html += [f"<th>{c}</th>" for c in cols]
-    html.append("</tr></thead><tbody>")
-
-    for i, r in enumerate(rows):
-        html.append("<tr>")
-        for c in cols:
-            if c in MERGE_COLS and i in rowspan_at:
-                info = rowspan_at[i]
-                html.append(f"<td class='mg mg-tip' rowspan='{info['span']}' title=\"{info['tooltip']}\">{info['sums'][c]:,.0f}</td>")
-            elif c in MERGE_COLS and i in skip_at:
-                continue  # rowspan se cover ho gaya
-            elif c == "LF" and i in rowspan_at:
-                # ✅ LF — group ke total Income/KM se, merged cell
-                info = rowspan_at[i]
-                lf_txt = "" if info["lf"] is None else f"{info['lf']:.2f}"
-                html.append(f"<td class='mg' rowspan='{info['span']}'>{lf_txt}</td>")
-            elif c == "LF" and i in skip_at:
-                continue  # rowspan se cover ho gaya
-            elif c == "Avg" and i in rowspan_at:
-                # ✅ Avg — group ka total Diesel/KM se, merged cell
-                info = rowspan_at[i]
-                avg_txt = "" if info["avg"] is None else f"{info['avg']:.2f}"
-                html.append(f"<td class='mg' rowspan='{info['span']}'>{avg_txt}</td>")
-            elif c == "Avg" and i in skip_at:
-                continue  # rowspan se cover ho gaya
-            else:
-                html.append(f"<td>{_cell(r.get(c, ''))}</td>")
-        html.append("</tr>")
-
-    html.append("</tbody></table></div>")
-    st.markdown("".join(html).replace("\n", " "), unsafe_allow_html=True)
-    groups_text = ", ".join(" + ".join(g["dates"] if isinstance(g, dict) else g) for g in groups)
-    st.caption(f"🔗 Combined: {groups_text}")
-
-    # ── ✅ Mobile-friendly breakdown — HTML 'title' hover tooltip phone pe
-    # kaam nahi karta (koi hover event nahi hota touch devices pe), isliye
-    # yahan ek tap-able expander me wahi breakdown dikhaya hai (desktop pe
-    # bhi kaam karega, hover ke alawa). ──
-    if group_breakdowns:
-        with st.expander("📱 Combined KM/Income breakdown (tap to view)"):
-            for gb in group_breakdowns:
-                st.markdown(f"**🔗 {gb['label']}**")
-                _render_html_table(pd.DataFrame(gb["rows"] + [gb["total"]]))
-
-
-# ──────────────────────────────────────────────
-# HELPER: Editor widget state → DataFrame
-# ──────────────────────────────────────────────
-def _apply_editor_state(original_df: pd.DataFrame, editor_state: dict) -> pd.DataFrame:
-    if not editor_state:
-        return original_df.copy()
-    df = original_df.copy()
-    for row_idx, changes in editor_state.get("edited_rows", {}).items():
-        for col, val in changes.items():
-            if row_idx < len(df):
-                df.at[row_idx, col] = val
-    added = editor_state.get("added_rows", [])
-    if added:
-        new_rows = pd.DataFrame(added)
-        for col in df.columns:
-            if col not in new_rows.columns:
-                new_rows[col] = None
-        df = pd.concat([df, new_rows[df.columns]], ignore_index=True)
-    deleted = sorted(editor_state.get("deleted_rows", []), reverse=True)
-    for row_idx in deleted:
-        if row_idx < len(df):
-            df = df.drop(index=row_idx).reset_index(drop=True)
-    return df
-
-
-# ──────────────────────────────────────────────
-# HELPER: Total row builder
-# ──────────────────────────────────────────────
-def build_total_row(df: pd.DataFrame, numeric_cols: list, label_col: str = "Driver Name"):
-    total = {}
-    for col in df.columns:
-        if col == label_col:
-            total[col] = "TOTAL"
-        elif col == "Avg":
-            valid = pd.to_numeric(df["Avg"], errors="coerce").dropna()
-            total[col] = round(float(valid.mean()), 2) if not valid.empty else 0.0
-        elif col == "LF":
-            # ✅ LF ka total sum nahi hota — Total Income ÷ Total Actual KM ÷ 0.676
-            _inc = pd.to_numeric(df["Income"], errors="coerce").fillna(0).sum()
-            _km  = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
-            _lf  = _load_factor(_inc, _km)
-            total[col] = _lf if _lf is not None else ""
-        elif col in numeric_cols:
-            total[col] = round(float(pd.to_numeric(df[col], errors="coerce").sum()), 3)
+    rules = _load_rules()
+    start, end = pd.Timestamp(from_date), pd.Timestamp(to_date)
+    parts, cur = [], start
+    while cur <= end:                                   # range ko 1-15 / 16-31 halves me todo
+        if cur.day <= 15:
+            h_end = min(cur.replace(day=15), end)
         else:
-            total[col] = ""
-    return pd.DataFrame({k: [v] for k, v in total.items()})
+            h_end = min(cur + pd.offsets.MonthEnd(0), end)
+        contrib, _ = _split_expenses(e, rules, cur, h_end)
+        if not contrib.empty:
+            parts.append(pd.DataFrame({"Date": cur, "Category": contrib["Category"].values,
+                                       "Amount": contrib["amount"].values}))
+        cur = h_end + pd.Timedelta(days=1)
+
+    if not parts:
+        return exp.iloc[0:0]
+    return pd.concat(parts, ignore_index=True)
 
 
-# ──────────────────────────────────────────────
-# HELPER: Date range filter
-# ──────────────────────────────────────────────
-def _get_date_range(year, month, period):
-    if period == "1-15":
-        return pd.Timestamp(year, month, 1), pd.Timestamp(year, month, 15)
-    elif period == "16-31":
-        last_day = calendar.monthrange(year, month)[1]
-        return pd.Timestamp(year, month, 16), pd.Timestamp(year, month, last_day)
+def _p_suffix(p1_val, p2_val, fmt):
+    """Dono halves (1-15 aur 16-31) ki values sirf number/unit ke saath
+    dikhata hai — bina 'periodname:' label ke, jaise '12 days · 0 days'."""
+    return f"{fmt(p1_val)}  ·  {fmt(p2_val)}"
+
+
+def _validity_status(label: str, val_date):
+    """Insurance/Fitness/Pollution/Road Tax jaisi validity dates ke liye
+    ✅/⚠️/❌ status dikhata hai — Driver Report ke license-status jaisa hi."""
+    if not val_date:
+        st.caption(f"{label}: set nahi hai")
+        return
+    d = pd.to_datetime(val_date).date()
+    days_left = (d - date.today()).days
+    if days_left < 0:
+        st.error(f"❌ {label} EXPIRED {abs(days_left)} din pehle ({d})")
+    elif days_left <= 30:
+        st.warning(f"⚠️ {label} {days_left} din me expire ho rahi hai ({d})")
     else:
-        last_day = calendar.monthrange(year, month)[1]
-        return pd.Timestamp(year, month, 1), pd.Timestamp(year, month, last_day)
+        st.success(f"✅ {label} valid ({d} tak)")
 
 
-# ──────────────────────────────────────────────
-# HELPER: Year selector — ek hi jagah defined, poore app me (har file me)
-# yahi use hota hai. Jab kabhi saal badalne ki range change karni ho
-# (abhi: current year se 2 saal peeche tak), sirf yahin change karo.
-# ──────────────────────────────────────────────
-def year_options() -> list:
-    this_year = date.today().year
-    return list(range(this_year - 2, this_year + 1))
+def _metric_card(label: str, value: str, sublabel: str = ""):
+    """Glossy gradient card (THEME ke rang). Font-sizes clamp() se scale hote hain
+    taaki mobile pe bhi text readable rahe. HTML ek hi line me hai (markdown
+    usko code-block na samjhe)."""
+    sub_html = f"<div class='gl-sub'>{sublabel}</div>" if sublabel else ""
+    st.markdown(
+        f"<div class='gl-card'><div class='gl-label'>{label}</div>"
+        f"<div class='gl-value'>{value}</div>{sub_html}</div>",
+        unsafe_allow_html=True,
+    )
 
 
-def year_selectbox(label: str = "Year", key: str = "year"):
-    opts = year_options()
-    return st.selectbox(label, options=opts, index=opts.index(date.today().year), key=key)
+def _get_vehicle_records_for_period(bus_number: str, year: int, month: int, period: str) -> pd.DataFrame:
+    """Vehicle Records tab jaisa hi 'Next Period' aware filtering (ab sab periods ke liye):
+      • Next=True entry apne asli period ki jagah AGLE period me dikhti hai —
+        jaise 31-Sep ki Next=True entry October ke '1-15' me aati hai.
+      • '16-31' ke liye ulta — same month ke '1-15' ki Next=True entry '16-31' me aati hai.
+      • '01-31' = dono halves ka union, har half apne Next-logic ke saath. Matlab pichle month
+        ki Next wali row is month ke 01-31 me aati hai, aur is month ke 16-31 ki Next wali row
+        agle month me chali jaati hai.
+    Same logic Vehicle Records page ke _period_mask me hai — dono jagah numbers match karte hain."""
+    vr = get_vehicle_records(bus_number)
+    if vr.empty:
+        return vr
+    vr["Date"] = pd.to_datetime(vr["Date"])
+    if "Next" not in vr.columns:
+        vr["Next"] = False
+    return vr[_period_mask(vr, year, month, period)]
 
 
-# ──────────────────────────────────────────────
-# HELPER: Previous period shift (for Next flag)
-# ──────────────────────────────────────────────
-def shift_period_back(year, month, period):
-    if period == "16-31":
-        return pd.Timestamp(year, month, 1), pd.Timestamp(year, month, 15)
-    else:
-        prev_month = month - 1 if month > 1 else 12
-        prev_year  = year if month > 1 else year - 1
-        last_day   = calendar.monthrange(prev_year, prev_month)[1]
-        return pd.Timestamp(prev_year, prev_month, 16), pd.Timestamp(prev_year, prev_month, last_day)
+def _period_frames(bus_number: str, year: int, month: int, period: str, from_date: str, to_date: str):
+    """Ek bus ke period-filtered vr / fills / expenses / salary frames —
+    single-bus report jaisa hi filtering (All Buses view ke liye reuse)."""
+    vr = _get_vehicle_records_for_period(bus_number, year, month, period)
+    fills = get_fuel_fills(bus_number, from_date, to_date)
+
+    exp = _expenses_for_range(bus_number, from_date, to_date)   # ✅ recurring kharche baante hue
+
+    sal = get_driver_salary(bus_number=bus_number)
+    if not sal.empty:
+        sal["Date"] = pd.to_datetime(sal["Date"])
+        sal = sal[(sal["Date"] >= pd.Timestamp(from_date)) & (sal["Date"] <= pd.Timestamp(to_date))]
+    return vr, fills, exp, sal
 
 
-# ──────────────────────────────────────────────
-# ✅ HELPER: Period mask (1-15 / 16-31 / 01-31) — "Next" flag aware.
-#   • Next=False rows  -> apni date ke period me
-#   • Next=True rows   -> AGLE period me (31-Sep Next hai to Oct 1-15 me aayegi)
-#   • 01-31            -> dono halves ka union, har half apne Next-logic ke saath
-#                         (isliye pichle month ki Next wali row is month ke 01-31 me aati hai,
-#                          aur is month ke 16-31 ki Next wali row agle month me chali jaati hai)
-# df me 'Date' (Timestamp) aur 'Next' (bool) columns hone chahiye.
-# ──────────────────────────────────────────────
-def _period_mask(df: pd.DataFrame, year: int, month: int, period: str):
-    if period == "01-31":
-        return _period_mask(df, year, month, "1-15") | _period_mask(df, year, month, "16-31")
-    start, end           = _get_date_range(year, month, period)
-    prev_start, prev_end = shift_period_back(year, month, period)
-    normal  = (df["Date"] >= start) & (df["Date"] <= end) & (df["Next"] == False)
-    shifted = (df["Date"] >= prev_start) & (df["Date"] <= prev_end) & (df["Next"] == True)
-    return normal | shifted
-
-
-def _eff_half(d, is_next: bool) -> str:
-    """Row asli me kaunse half (1-15 / 16-31) ki ginti me aati hai (Next flag ke baad)."""
-    if not is_next:
-        return "1-15" if d.day <= 15 else "16-31"
-    return "16-31" if d.day <= 15 else "1-15"
-
-
-# ──────────────────────────────────────────────
-# ✅ HELPER: KM health — Actual KM ÷ Scheduled KM (period ke total se).
-#   1-15 / 16-31 : 80% se kam -> RED
-#   01-31        : 85% se kam -> RED
-# ──────────────────────────────────────────────
-KM_THRESHOLD = {"1-15": 80, "16-31": 80, "01-31": 85}
-
-
-def _km_health(df: pd.DataFrame, period: str):
-    sched = pd.to_numeric(df["Scheduled KM"], errors="coerce").fillna(0).sum()
-    act   = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
-    if sched <= 0:
-        return None
-    pct, thr = act / sched * 100, KM_THRESHOLD.get(period, 80)
-    return {"pct": pct, "thr": thr, "bad": pct < thr, "act": act, "sched": sched}
-
-
-# ──────────────────────────────────────────────
-# ✅ HELPER: KM shortfall deduction rules (Payment Summary me On/Off radio se)
-#   80% rule — har half-period (1-15 / 16-31) ALAG check hota hai.
-#              Kam pade to deduction us period ke bill se katta hai.
-#   85% rule — dono halves COMBINE (poora month) check hota hai, aur deduction
-#              sirf 2nd period (16-31) ke bill me lagta hai (1-15 me kuch nahi).
-#   Deduction = shortfall KM × Rate per KM, Final Payment me se minus.
-#   85% ke shortfall me wo KM dobara nahi gine jate jinka 80% rule me pehle hi
-#   deduction ho chuka hai (double deduction se bachne ke liye).
-# ──────────────────────────────────────────────
-HALF_THRESHOLD_PCT  = 80
-MONTH_THRESHOLD_PCT = 85
-
-
-def _month_half_stats(records_df: pd.DataFrame, year: int, month: int) -> dict:
-    """{'1-15': (scheduled, actual), '16-31': (scheduled, actual)} — poore month ka,
-    'Next' flag aware (01-31 view jaisa hi). records_df = get_vehicle_records() ka poora df."""
-    out = {"1-15": (0.0, 0.0), "16-31": (0.0, 0.0)}
-    if records_df is None or records_df.empty:
-        return out
-    d = records_df.copy()
-    d["Date"] = pd.to_datetime(d["Date"])
-    if "Next" not in d.columns:
-        d["Next"] = False
-    d = d[_period_mask(d, year, month, "01-31")]
-    if d.empty:
-        return out
-    halves = pd.Series([_eff_half(_d, bool(_n)) for _d, _n in zip(d["Date"], d["Next"])],
-                       index=d.index, dtype=object)
-    sch = pd.to_numeric(d["Scheduled KM"], errors="coerce").fillna(0)
-    act = pd.to_numeric(d["Actual KM"], errors="coerce").fillna(0)
-    for h in out:
-        out[h] = (float(sch[halves == h].sum()), float(act[halves == h].sum()))
-    return out
-
-
-def _round_km(x: float) -> int:
-    """Shortfall KM ko round-off (half-up: 294.5 -> 295), phir rate se multiply hota hai."""
-    return int(math.floor(x + 0.5))
-
-
-def get_km_rules(bus_number: str) -> dict:
-    """vehicle_payment_rate table se 80% / 85% rule ka On/Off. Row ya column na ho
-    (ya network error) to dono On (default)."""
-    out = {"rule80_on": True, "rule85_on": True}
-    try:
-        res = (supabase.table("vehicle_payment_rate").select("rule80_on, rule85_on")
-               .eq("bus_number", bus_number).execute())
-        row = (res.data or [None])[0]
-        if row:
-            out["rule80_on"] = row.get("rule80_on") is not False
-            out["rule85_on"] = row.get("rule85_on") is not False
-    except Exception:
-        pass   # columns abhi bane nahi (SQL nahi chali) ya network issue — default On
-    return out
-
-
-def save_km_rules(bus_number: str, rule80_on: bool, rule85_on: bool) -> bool:
-    """upsert — sirf ye 2 columns badalte hain, baaki payment config jaisa tha waisa."""
-    try:
-        supabase.table("vehicle_payment_rate").upsert(
-            {"bus_number": bus_number, "rule80_on": bool(rule80_on), "rule85_on": bool(rule85_on)},
-            on_conflict="bus_number",
-        ).execute()
-        return True
-    except Exception as e:
-        st.error(f"❌ 80%/85% rule save nahi hua (SQL chali? columns bane?): {e}")
-        return False
-
-
-def _shortfall_deductions(stats: dict, half: str, rate, rule80: bool, rule85: bool) -> dict:
-    """stats = _month_half_stats() ka output; half = jo view khula hai ('1-15' / '16-31' / '01-31').
-    rate = float (sab halves ke liye same) YA dict {'1-15': r, '16-31': r, '_default': r} (half-wise rate).
-    Return: is VIEW ke payment me jo deduction lagna hai (₹) + uske KM/percent/rate details."""
-    _r = (lambda h: rate.get(h, rate.get("_default", 0.0))) if isinstance(rate, dict) else (lambda h: rate)
-    res = {"ded80": 0.0, "ded85": 0.0, "km80": {}, "km85": 0.0,
-           "pct": {}, "month_pct": None, "rate80": {}, "rate85": 0.0}
-
-    # ── 80% — har half alag. covered = 80% rule me jitne KM ka deduction ho chuka (dono halves) ──
-    covered = 0.0
-    for h, (s_, a) in stats.items():
-        if s_ > 0:
-            res["pct"][h] = a / s_ * 100
-            if rule80 and a / s_ * 100 < HALF_THRESHOLD_PCT:
-                short = _round_km(HALF_THRESHOLD_PCT / 100 * s_ - a)   # KM round-off, phir rate se multiply
-                if short > 0:
-                    res["km80"][h] = short
-                    covered += short
-    view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
-    res["rate80"] = {h: _r(h) for h in view_halves}
-    res["ded80"] = sum(res["km80"].get(h, 0.0) * _r(h) for h in view_halves)
-
-    # ── 85% — dono halves combine; sirf 2nd period (16-31) ya poore month (01-31) view me lagta hai.
-    # Deduction 16-31 ke bill se katta hai, isliye rate bhi 16-31 ka. ──
-    s_m = sum(s_ for s_, _ in stats.values())
-    a_m = sum(a for _, a in stats.values())
-    if s_m > 0:
-        res["month_pct"] = a_m / s_m * 100
-        if rule85 and half in ("16-31", "01-31") and res["month_pct"] < MONTH_THRESHOLD_PCT:
-            short = max(0, _round_km(MONTH_THRESHOLD_PCT / 100 * s_m - a_m) - covered)   # KM round-off, phir rate se multiply
-            res["km85"] = short
-            res["rate85"] = _r("16-31")
-            res["ded85"] = short * res["rate85"]
-    return res
-
-
-def _total_dict_with_km_flag(total_row: pd.DataFrame, health):
-    """TOTAL row ka dict; Actual KM cell health ke hisaab se red/green."""
-    d = total_row.iloc[0].to_dict()
-    if health and "Actual KM" in d:
-        d["Actual KM"] = f"<span class='{'km-bad' if health['bad'] else 'km-ok'}'>{d['Actual KM']}</span>"
-    return d
-
-
-def _km_cards(health, df: pd.DataFrame, bus_number: str):
-    """3 cards (plain metric, poori row me barabar): Actual KM / Efficiency /
-    Diesel (ya CNG). Efficiency ke label me 🔴 (target se kam) ya 🟢 (theek) — target 80%, 01-31 me 85%."""
-    fuel  = fuel_label(bus_number)
-    unit  = "kg" if fuel == "CNG" else "L"
-    sched = pd.to_numeric(df["Scheduled KM"], errors="coerce").fillna(0).sum()
-    act   = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
-    qty   = pd.to_numeric(df["Diesel"], errors="coerce").fillna(0).sum()
-    avgs  = pd.to_numeric(df["Avg"], errors="coerce").dropna()
-
-    k1, k2, k3 = st.columns(3)   # row me sirf 3 cards, poori width me
-    k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Is period ka total Actual KM (Scheduled KM: {sched:,.0f})")
-    if health:
-        icon = "🔴" if health["bad"] else "🟢"
-        k2.metric(f"{icon} Efficiency ({'<' if health['bad'] else '≥'}{health['thr']}%)", f"{health['pct']:.1f}%",
-                  help=f"Actual {act:,.0f} ÷ Scheduled {sched:,.0f}. {health['thr']}% se kam ho to 🔴, warna 🟢.")
-    else:
-        k2.metric("🎯 Efficiency", "—", help="Is period me Scheduled KM nahi hai")
-    k3.metric(f"⛽ {fuel}", f"{qty:,.1f} {unit}" if qty > 0 else "—",
-              help=(f"Avg {avgs.mean():.2f} km/{unit}" if not avgs.empty else f"Is period ka {fuel} data nahi"))
-
-
-# ──────────────────────────────────────────────
-# ✅ HELPER: Ek period ka Payment (Standard / IPKM Slab) — Payment Summary + Bus Report jaisa formula.
-# ──────────────────────────────────────────────
-PERIOD_TAX = 11700  # ✅ ek poore half-period (1-15 / 16-31) ka tax — ab daily split hota hai (period_tax() neeche); ye default hai
-
-
-def _half_days(d) -> int:
-    """d jis half-period (1-15 / 16-end) me hai, uske kul din (15, ya 16/14/13 month ke hisaab se)."""
-    last = calendar.monthrange(d.year, d.month)[1]
-    return 15 if d.day <= 15 else last - 15
-
-
-def period_tax(start, end, upto=None) -> float:
-    """[start, end] (inclusive) ka tax, upto (default: aaj) tak ke dino ke liye.
-    Har half-period ka tax PERIOD_TAX (11,700) hi hai, bas daily split: 11,700 / us half ke din.
-    Poora/purana period = 11,700; chal rahe period me sirf ab tak ke din ka tax katta hai."""
-    d, last = pd.Timestamp(start).date(), pd.Timestamp(end).date()
-    last = min(last, pd.Timestamp(upto).date() if upto else date.today())
-    total = 0.0
-    while d <= last:
-        total += PERIOD_TAX / _half_days(d)
-        d += timedelta(days=1)
-    return round(total, 2)
-
-
-def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX, pre_tax_deduction=0.0):
-    # ✅ tax param — caller period_tax(start, end) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
-    # Default PERIOD_TAX rakha hai taaki Bus Report/profit_per_bus jaisi jagah jo bina tax ke call karti hain toot na jayein.
-    km_cost, ipkm, slab = 0.0, None, None
-    if method == "standard":
-        km_cost = km * rate
-        raw     = income - km_cost - tax
-        tax_pct = 0.01
-    else:
-        ipkm = round((income - tax) / km, 2) if km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
-        if ipkm < threshold:
-            raw, slab = (ipkm - deduction) * km, "Below threshold"
-        else:
-            # ✅ At/above threshold — High Rate hataya, ab (Threshold − Deduction) × KM
-            raw, slab = (threshold - deduction) * km, "At/Above threshold"
-        tax_pct = 0.02
-    # ✅ KM shortfall deduction (80%/85% rule) TAX SE PEHLE minus hota hai; tax us ke baad bache payment par lagta hai.
-    # pre_tax_deduction default 0 — Bus Report/profit_per_bus jaise purane callers pehle jaisa hi chalte hain.
-    net        = raw - pre_tax_deduction
-    tax_amount = net * tax_pct
-    return {"raw": raw, "pre_tax_ded": pre_tax_deduction, "net": net,
-            "tax_pct": tax_pct, "tax_amount": tax_amount,
-            "final": net - tax_amount - final_deduction,
-            "km_cost": km_cost, "ipkm": ipkm, "slab": slab}
-
-
-# ──────────────────────────────────────────────
-# HELPER: Generate PDF — Vehicle Records
-# ──────────────────────────────────────────────
+# ══════════════════════════════════════════════
+# 📥 PDF EXPORT — poora Bus Report ek PDF me. db.py me is tarah ka
+# multi-section report-generator maujood nahi tha (waha sirf single-table
+# generators the — vehicle_records ke _generate_pdf/_generate_expenses_pdf),
+# isliye yahin naya, is page ke hisaab se bana diya.
+# ══════════════════════════════════════════════
 def _safe_pdf_text(val) -> str:
     """FPDF core fonts (Helvetica) sirf Latin-1 support karte hain — unsupported chars replace karo"""
-    text = str(val)
-    return text.encode("latin-1", errors="replace").decode("latin-1")
+    return str(val).encode("latin-1", errors="replace").decode("latin-1")
 
 
-# ── ✅ PDF me combined (merged) cells — table ke jaisa hi: jis group ki dates
-# combine hui hain, unke Scheduled KM / Actual KM / Income / LF / Avg PDF me
-# bhi ek merged cell (sum / group value) me aate hain. Baaki columns per-row. ──
-_PDF_MERGE_COLS = ["Scheduled KM", "Actual KM", "Income", "LF", "Avg"]
+def _pdf_kv_section(pdf: FPDF, title: str, pairs: list):
+    """Ek section heading + label:value pairs ko 2-column grid mein
+    draw karta hai (Summary/Diesel/Payment/Expenses jaisi cards ke liye)."""
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_text_color(139, 58, 58)
+    pdf.cell(0, 8, _safe_pdf_text(title), ln=True)
+    pdf.set_text_color(0, 0, 0)
 
-
-def _pdf_group_layout(df: pd.DataFrame, groups):
-    """HTML merged table jaisa hi row-reordering: group ke members ek contiguous
-    block me aate hain. Return: (rows, first_info, skip_dates, used_groups)
-      first_info[date] -> group ki PEHLI row ki date -> merge info (span + values)
-      skip_dates       -> group ki baaki rows ki dates (merged cols yaha skip)
-    Overlapping/duplicate groups skip hote hain."""
-    rows = df.to_dict("records")
-    first_info, skip_dates, used_groups, claimed = {}, set(), [], set()
-
-    for g in groups or []:
-        dates = g["dates"] if isinstance(g, dict) else g
-        if any(d in claimed for d in dates):
-            continue
-        idxs = sorted(i for i, r in enumerate(rows) if r["Date"] in dates)
-        if len(idxs) != len(dates) or len(idxs) < 2:
-            continue
-
-        insert_at = idxs[0]
-        extracted = [rows[i] for i in idxs]
-        for i in sorted(idxs, reverse=True):
-            rows.pop(i)
-        rows[insert_at:insert_at] = extracted
-        claimed.update(dates)
-
-        def _sum(col):
-            return sum(
-                v for v in (pd.to_numeric(r.get(col), errors="coerce") for r in extracted) if pd.notna(v)
-            )
-
-        sch, act, inc = _sum("Scheduled KM"), _sum("Actual KM"), _sum("Income")
-        dsl, dkm = _sum("Diesel"), _sum("Diesel KM")
-        first_info[extracted[0]["Date"]] = {
-            "span": len(extracted),
-            "Scheduled KM": sch, "Actual KM": act, "Income": inc,
-            "LF": _load_factor(inc, act),
-            "Avg": _avg_value(dsl, dkm, act),
-        }
-        skip_dates.update(r["Date"] for r in extracted[1:])
-        used_groups.append([r["Date"] for r in extracted])
-
-    return rows, first_info, skip_dates, used_groups
-
-
-def _pdf_fit(pdf, text, w):
-    """Cell me fit karao: pehle font chhota, phir bhi na aaye to truncate."""
-    text = _safe_pdf_text(text)
-    base = pdf.font_size_pt
-    if pdf.get_string_width(text) > w - 1:
-        pdf.set_font_size(max(base - 2, 5))
-    while text and pdf.get_string_width(text) > w - 1:
-        text = text[:-1]
-    return text, base
-
-
-def _generate_pdf(df, total_row, bus_number, month, half, cards=None, groups=None):
-    """Vehicle Records PDF.
-    • groups : combined groups (active_groups) — in dates ke KM/Income/LF/Avg PDF me bhi merged dikhte hain
-    • cards  : [(label, value), ...] — diye gaye to table ke neeche Payment Summary cards print hote hain
-    """
-    pdf = FPDF(orientation="L", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=False)
-    pdf.add_page()
-    month_name = date(2000, month, 1).strftime("%B")
-
-    cols   = list(df.columns)
-    page_w = pdf.w - 2 * pdf.l_margin
-    weights = {"Date": 1.3, "Status": 1.0, "Driver Name": 2.2, "Conductor Name": 2.2,
-               "Remark": 1.6, "Next": 0.8, "Diesel": 1.1, "Diesel KM": 1.1,
-               "Scheduled KM": 1.5, "Actual KM": 1.2}
-    wsum   = sum(weights.get(c, 1.0) for c in cols)
-    widths = [page_w * weights.get(c, 1.0) / wsum for c in cols]
-    xs, _x = [], pdf.l_margin
-    for w in widths:
-        xs.append(_x)
-        _x += w
-
-    ROW_H  = 7
-    bottom = pdf.h - 10
-
-    def _title():
-        pdf.set_font("Helvetica", "B", 14)
-        pdf.set_text_color(0, 0, 0)
-        pdf.cell(0, 10, _safe_pdf_text(f"Vehicle Records - {bus_number}  |  {month_name} ({half})"), ln=True, align="C")
-        pdf.ln(3)
-
-    def _header():
-        pdf.set_draw_color(0, 0, 0)
-        pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Helvetica", "B", 8)
-        y = pdf.get_y()
-        for c, x, w in zip(cols, xs, widths):
-            pdf.set_xy(x, y)
-            pdf.cell(w, 8, _safe_pdf_text(c), border=1, align="C", fill=True)
-        pdf.set_xy(pdf.l_margin, y + 8)
-        pdf.set_text_color(0, 0, 0)
-
-    _title()
-    _header()
-
-    rows, first_info, skip_dates, used_groups = _pdf_group_layout(df, groups)
-    merge_set = set(_PDF_MERGE_COLS)
-
-    for i, r in enumerate(rows):
-        info = first_info.get(r["Date"])
-        span = info["span"] if info else 1
-        if pdf.get_y() + span * ROW_H > bottom:
-            pdf.add_page()
-            _header()
-        y = pdf.get_y()
-        zebra = (i % 2 == 0)
-        pdf.set_font("Helvetica", "", 8)
-
-        for c, x, w in zip(cols, xs, widths):
-            if c in merge_set and info:
-                # ✅ merged (combined) cell — group ke total / group value ke saath, kai rows ke barabar height
-                v = info.get(c)
-                if v is None or (isinstance(v, float) and pd.isna(v)):
-                    txt = ""
-                elif c in ("Scheduled KM", "Actual KM", "Income"):
-                    txt = f"{v:,.0f}"
-                else:
-                    txt = f"{v:.2f}"
-                pdf.set_fill_color(255, 244, 214); pdf.set_draw_color(0, 0, 0)
-                pdf.rect(x, y, w, span * ROW_H, style="DF")
-                pdf.set_xy(x, y + (span * ROW_H) / 2 - ROW_H / 2)
-                pdf.set_font("Helvetica", "B", 8)
-                pdf.cell(w, ROW_H, _safe_pdf_text(txt), align="C")
-                pdf.set_font("Helvetica", "", 8)
-            elif c in merge_set and r["Date"] in skip_dates:
-                continue  # upar ke merged cell se cover ho gaya
-            else:
-                val = r.get(c, "")
-                txt = "" if (val is None or (not isinstance(val, str) and pd.isna(val))) else val
-                if pdf.get_string_width(_safe_pdf_text(txt)) > w - 1:
-                    text, base = _pdf_fit(pdf, txt, w)
-                else:
-                    text, base = _safe_pdf_text(txt), None
-                pdf.set_fill_color(245, 245, 245) if zebra else pdf.set_fill_color(255, 255, 255)
-                pdf.set_draw_color(0, 0, 0)
-                pdf.set_xy(x, y)
-                pdf.cell(w, ROW_H, text, border=1, align="C", fill=True)
-                if base:
-                    pdf.set_font_size(base)
-        pdf.set_xy(pdf.l_margin, y + ROW_H)
-
-    # ── TOTAL row ──
-    if pdf.get_y() + 8 > bottom:
-        pdf.add_page(); _header()
-    y = pdf.get_y()
-    pdf.set_fill_color(230, 240, 255); pdf.set_font("Helvetica", "B", 8)
-    for c, x, w in zip(cols, xs, widths):
-        pdf.set_xy(x, y)
-        pdf.cell(w, 8, _safe_pdf_text(total_row.iloc[0][c]), border=1, align="C", fill=True)
-    pdf.set_xy(pdf.l_margin, y + 8)
-
-    if used_groups:
-        pdf.ln(2)
-        pdf.set_font("Helvetica", "I", 7); pdf.set_text_color(90, 90, 90)
-        pdf.cell(0, 5, _safe_pdf_text("Combined: " + ", ".join(" + ".join(g) for g in used_groups)), ln=True)
-        pdf.set_text_color(0, 0, 0)
-
-    # ── ✅ Payment Summary cards (sirf "Save with Cards" me) ──
-    if cards:
-        per_row, gap, h = 4, 4, 18
-        rows_n = (len(cards) + per_row - 1) // per_row
-        if pdf.get_y() + 14 + rows_n * (h + gap) > bottom:
-            pdf.add_page()
-        pdf.ln(4)
-        pdf.set_font("Helvetica", "B", 11); pdf.set_text_color(0, 0, 0)
-        pdf.cell(0, 8, "Payment Summary", ln=True)
-        w  = (page_w - gap * (per_row - 1)) / per_row
-        y0 = pdf.get_y() + 1
-        for i, (label, val) in enumerate(cards):
-            r_i, c_i = divmod(i, per_row)
-            x, y = pdf.l_margin + c_i * (w + gap), y0 + r_i * (h + gap)
-            pdf.set_fill_color(240, 243, 255); pdf.set_draw_color(120, 130, 200)
-            pdf.rect(x, y, w, h, style="DF")
-            pdf.set_xy(x, y + 2); pdf.set_font("Helvetica", "", 8); pdf.set_text_color(90, 90, 90)
-            pdf.cell(w, 5, _safe_pdf_text(label), align="C")
-            pdf.set_xy(x, y + 8); pdf.set_font("Helvetica", "B", 12); pdf.set_text_color(0, 0, 0)
-            pdf.cell(w, 8, _safe_pdf_text(val), align="C")
-    return bytes(pdf.output())
-
-
-def _generate_expenses_pdf(df, bus_number, month, period):
-    pdf = FPDF(orientation="L", unit="mm", format="A4")
-    pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=10)
-    pdf.set_font("Helvetica", "B", 14)
-    month_name = date(2000, month, 1).strftime("%B")
-    pdf.cell(0, 10, _safe_pdf_text(f"Vehicle Expenses - {bus_number}  |  {month_name} ({period})"), ln=True, align="C")
+    col_w = (pdf.w - 2 * pdf.l_margin) / 2
+    pdf.set_font("Helvetica", "", 10)
+    for i in range(0, len(pairs), 2):
+        row_pairs = pairs[i:i + 2]
+        for label, value in row_pairs:
+            pdf.set_font("Helvetica", "B", 10)
+            pdf.cell(col_w * 0.55, 7, _safe_pdf_text(f"{label}:"), border=0)
+            pdf.set_font("Helvetica", "", 10)
+            pdf.cell(col_w * 0.45, 7, _safe_pdf_text(value), border=0)
+        pdf.ln()
     pdf.ln(3)
+
+
+def _pdf_data_table(pdf: FPDF, df: pd.DataFrame, max_rows: int = 15):
+    """Generic dataframe -> bordered table (maintenance/driver-salary
+    records ke liye) — vehicle_records ke expenses-PDF table jaisa hi style."""
+    if df.empty:
+        return
+    df = df.head(max_rows)
     cols   = list(df.columns)
     page_w = pdf.w - 2 * pdf.l_margin
     col_w  = page_w / len(cols)
+
     pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_font("Helvetica", "B", 8)
     for col in cols:
         pdf.cell(col_w, 8, _safe_pdf_text(col), border=1, align="C", fill=True)
     pdf.ln()
-    pdf.set_text_color(0, 0, 0); pdf.set_font("Helvetica", "", 9)
+
+    pdf.set_text_color(0, 0, 0); pdf.set_font("Helvetica", "", 8)
     for i, row in df.iterrows():
         fill = i % 2 == 0
         pdf.set_fill_color(245, 245, 245) if fill else pdf.set_fill_color(255, 255, 255)
         for col in cols:
-            pdf.cell(col_w, 7, _safe_pdf_text(row[col]) if pd.notna(row[col]) else "", border=1, align="C", fill=fill)
+            val = row[col] if pd.notna(row[col]) else ""
+            pdf.cell(col_w, 7, _safe_pdf_text(val), border=1, align="C", fill=fill)
         pdf.ln()
-    total_amount = pd.to_numeric(df["Amount"], errors="coerce").sum()
-    pdf.set_fill_color(230, 240, 255); pdf.set_font("Helvetica", "B", 9)
-    for col in cols:
-        val = "TOTAL" if col == "Category" else (f"{total_amount:,.0f}" if col == "Amount" else "")
-        pdf.cell(col_w, 8, _safe_pdf_text(val), border=1, align="C", fill=True)
-    pdf.ln()
+    pdf.ln(3)
+
+
+def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str,
+                              full: dict, fuel: str, fuel_avg: float, unit: str,
+                              price: float, price_unit: str, expected_fuel_cost: float,
+                              data_note, salary_savings: float, final_bachat: float,
+                              maint_df: pd.DataFrame, sal_df: pd.DataFrame) -> bytes:
+    """Poora Bus Report (Summary + Diesel + Payment + Expenses/Salary +
+    Final Bachat + Maintenance + Driver Salary records) ek single PDF me."""
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=12)
+
+    month_name = date(2000, month, 1).strftime("%B")
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(0, 10, _safe_pdf_text(f"Bus Report — {bus_number}"), ln=True, align="C")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.cell(0, 7, _safe_pdf_text(f"{month_name} {year}  ({period})"), ln=True, align="C")
+    pdf.ln(4)
+
+    _pdf_kv_section(pdf, "Summary", [
+        ("Present Days", f"{full['present_days']}"),
+        ("On Leave", f"{full['leave_days']}"),
+        ("Actual KM", f"{full['actual_km']:,.0f}"),
+        ("Efficiency", f"{full['efficiency']}%"),
+    ])
+
+    diesel_pairs = [
+        (f"Total {fuel}", f"{full['diesel']:.2f} L ({full['diesel_days']} din)"),
+        ("Total Cost", f"Rs {full['diesel_cost']:,.0f}"),
+        ("Avg (Diesel KM basis)", f"{full['avg_diesel_km']:.2f} km/L"),
+        ("Avg (Actual KM basis)", f"{full['avg_actual_km']:.2f} km/L"),
+        (f"Expected {fuel} Cost", f"Rs {expected_fuel_cost:,.0f} (@ {fuel_avg} {unit}, Rs {price:.2f}/{price_unit})"),
+    ]
+    if data_note:
+        diesel_pairs.append(("Mileage Source", data_note.replace("📊 ", "").replace("⏳ ", "")))
+    _pdf_kv_section(pdf, f"{fuel}", diesel_pairs)
+
+    _pdf_kv_section(pdf, "Payment", [
+        ("Income", f"Rs {full['income']:,.0f}"),
+        ("Final Payment", f"Rs {full['final_payment']:,.0f} ({int(full['tax_pct']*100)}% tax + fixed deduction + KM shortfall minus)"),
+    ])
+
+    _pdf_kv_section(pdf, "Expenses & Driver Salary", [
+        ("Vehicle Expenses", f"Rs {full['expenses']:,.0f}"),
+        ("Driver Salary Paid", f"Rs {full['salary_paid']:,.0f}"),
+        ("Expected Driver Salary", f"Rs {full['expected_salary']:,.0f}"),
+        ("Salary Savings (Expected - Paid)", f"Rs {salary_savings:,.0f}"),
+    ])
+
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_fill_color(201, 162, 39)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(0, 10, _safe_pdf_text(f"Final Bachat: Rs {final_bachat:,.0f}"), ln=True, align="C", fill=True)
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(4)
+
+    if not maint_df.empty:
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(139, 58, 58)
+        pdf.cell(0, 8, _safe_pdf_text("Maintenance Records (this period)"), ln=True)
+        pdf.set_text_color(0, 0, 0)
+        _pdf_data_table(pdf, maint_df.drop(columns=["id"], errors="ignore").reset_index(drop=True))
+
+    if not sal_df.empty:
+        show_sal = sal_df.drop(columns=["id", "Updated By"], errors="ignore").copy()
+        show_sal["Date"] = pd.to_datetime(show_sal["Date"]).dt.strftime("%Y-%m-%d")
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(139, 58, 58)
+        pdf.cell(0, 8, _safe_pdf_text("Driver Salary Records (this period)"), ln=True)
+        pdf.set_text_color(0, 0, 0)
+        _pdf_data_table(pdf, show_sal.reset_index(drop=True))
+
     return bytes(pdf.output())
 
 
-# ──────────────────────────────────────────────
-# HELPER: Split Duty — ek din, driver/conductor KM ke hisaab se 2 logon me
-# baant do (dono role independent — sirf driver split, sirf conductor
-# split, ya dono, jo bhi us din chahiye)
-# ──────────────────────────────────────────────
-def _split_duty_section(bus_number: str, date_options: list):
-    st.markdown("#### 👥 Split Duty (ek din, 2 log — KM ke hisaab se)")
-    st.caption(
-        "Jis din ek driver/conductor ne half aur doosre ne baaki half chalaya "
-        "ho, us din ke liye dono logon ka apna-apna KM daalo — duty credit "
-        "(salary ke liye) automatically unke KM ke fraction ke hisaab se "
-        "baant jayega. Sirf driver split karo, sirf conductor, ya dono — "
-        "jo bhi us din laagu ho."
-    )
+# ══════════════════════════════════════════════
+# 📊 ALL BUSES OVERVIEW — saari accessible buses ka payment, expense aur
+# bachat ek jagah. Har bus ke liye wahi _compute_period_metrics aur wahi
+# Final Bachat formula use hota hai jo single-bus report me hai.
+#   Bachat = Final Payment − (Fuel + Vehicle Expenses + Other Expense + Driver Salary)
+# Fuel: "Expected" (Actual KM ÷ Avg × price) ya "Actual" (asli fills) — radio se chuno.
+# Driver Salary: "Expected" ya "Paid" — alag radio se chuno.
+# Kharche wale columns editable hain (what-if / adjustment) — edits sirf
+# is page ke table, charts aur PDF me lagte hain, DB me save nahi hote.
+# ══════════════════════════════════════════════
+# DB column (bus_report_adjustments) -> table column
+_ADJ_MAP = {
+    "fuel_cost": "Fuel Cost", "vehicle_expenses": "Vehicle Expenses", "other_expense": "Other Expense",
+    "driver_salary_expected": "Driver Salary (Expected)", "driver_salary_paid": "Driver Salary (Paid)",
+}
+_EDIT_COLS = ["Fuel Cost", "Vehicle Expenses", "Other Expense",
+              "Driver Salary (Expected)", "Driver Salary (Paid)"]
 
-    if not date_options:
-        st.caption("Koi date load nahi hui — pehle neeche 'Load' karo.")
+# Concise display names — Final Table, editor aur PDF me same (width kam karne ke liye)
+_PDF_SHORT = {
+    "Present Days": "Days", "Actual KM": "KM", "Final Payment": "Final Pay",
+    "Fuel Cost": "Fuel", "Fuel Cost (Expected)": "Fuel (Exp)", "Payment - Fuel": "Pay-Fuel",
+    "Vehicle Expenses": "Veh Exp", "Other Expense": "Other",
+    "Driver Salary (Expected)": "Salary (Exp)", "Driver Salary (Paid)": "Salary (Paid)",
+    "Total Expense": "Total Exp",
+}
+
+
+def _expected_fuel_for_bus(bus, m, from_date, to_date, use_dd=False):
+    """Single Bus page jaisa hi: (Actual KM ÷ Avg) × price. Price period ki fills se,
+    warna pichle 90 din ki last fill ka rate. use_dd=True par avg data-driven estimate se aata hai."""
+    fuel = fuel_label(bus)
+    is_cng = "CNG" in fuel
+    ftype = "cng" if is_cng else "diesel"
+    fr = _retry(get_vehicle_fuel_rate, bus)
+    avg = float(fr.get("cng_rate", 5.0) if is_cng else fr.get("diesel_rate", 5.5))
+
+    if m["diesel"] > 0:
+        price = m["diesel_cost"] / m["diesel"]
+    else:
+        recent = _retry(get_fuel_fills, bus, str((pd.Timestamp(from_date) - pd.Timedelta(days=90)).date()), to_date)
+        rates = pd.to_numeric(recent["Rate"], errors="coerce").dropna() if not recent.empty else []
+        price = float(rates.iloc[-1]) if len(rates) else 0.0
+
+    if use_dd:
+        est = estimate_bus_mileage(_retry(get_vehicle_records, bus), _retry(get_all_fuel_fills, bus), fuel_type=ftype)
+        avg = expected_diesel_cost(est, m["actual_km"], price, fuel_type=ftype)["avg_kmpl"]
+    return (m["actual_km"] / avg) * price if avg > 0 else 0.0
+
+
+def _with_total_row(df: pd.DataFrame) -> pd.DataFrame:
+    tot = df.drop(columns=["Bus"]).sum()
+    out = df.reset_index(drop=True).copy()
+    out.loc[len(out)] = ["TOTAL"] + [tot[c] for c in out.columns[1:]]
+    return out
+
+
+def _fmt_num_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Numbers ko comma-format me convert (Vehicle Records table jaisa look)."""
+    out = df.copy()
+    for col in out.columns:
+        if col != "Bus":
+            out[col] = out[col].map(lambda v: f"{v:,.0f}")
+    return out
+
+
+def _chart_insights(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
+    """Har chart ke neeche dikhne wali auto-explanation (6 lines, chart ke order me).
+    Data se hi banti hai — DB me save karne ki zaroorat nahi."""
+    rs = lambda v: f"Rs {v:,.0f}"
+    pct = lambda a, b: (a / b * 100) if b else 0.0
+    fp_t, te, bt = tot["Final Payment"], tot["Total Expense"], tot["Bachat"]
+    best, worst = ch["Bachat"].idxmax(), ch["Bachat"].idxmin()
+    out = []
+
+    out.append(f"Total Final Payment {rs(fp_t)} me se {rs(te)} kharcha hua aur bachat {rs(bt)} ({pct(bt, fp_t):.1f}%) rahi. "
+               f"Sabse zyada bachat bus {best} ({rs(ch['Bachat'][best])}), sabse kam bus {worst} ({rs(ch['Bachat'][worst])}).")
+
+    cats = {"Fuel": tot["Fuel Cost"], "Vehicle Expenses": tot["Vehicle Expenses"],
+            "Other Expense": tot["Other Expense"], f"Driver Salary ({salary_basis})": tot[sal_col]}
+    top_cat = max(cats, key=cats.get)
+    top_bus = ch["Total Expense"].idxmax()
+    out.append(f"Sabse bada kharcha {top_cat} hai: {rs(cats[top_cat])} ({pct(cats[top_cat], te):.0f}% of total expense). "
+               f"Sabse zyada total kharcha bus {top_bus} ki hai ({rs(ch['Total Expense'][top_bus])}).")
+
+    pos, n = int((ch["Bachat"] >= 0).sum()), len(ch)
+    neg = ch.index[ch["Bachat"] < 0].astype(str).tolist()
+    out.append(f"{n} me se {pos} buses bachat me hain. " + (f"Loss me: {', '.join(neg)}." if neg else "Koi bus loss me nahi hai."))
+
+    out.append("Expense ka hissa: " + ", ".join(f"{k} {pct(v, te):.0f}%" for k, v in cats.items() if v > 0) + ".")
+
+    km_t = tot["Actual KM"]
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    bpk = (ch["Bachat"] / km).dropna()
+    s5 = (f"Overall: income {rs(tot['Income'] / km_t)}/km, expense {rs(te / km_t)}/km, bachat {rs(bt / km_t)}/km "
+          f"(bachat Final Payment se banti hai, income se nahi, isliye income - expense = bachat nahi hota). "
+          if km_t else "")
+    if not bpk.empty:
+        s5 += f"Best bachat/km bus {bpk.idxmax()} (Rs {bpk.max():,.1f}), sabse kam bus {bpk.idxmin()} (Rs {bpk.min():,.1f})."
+    out.append(s5)
+
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    bp = (ch["Bachat"] / fp * 100).dropna()
+    s6 = f"Overall bachat Final Payment ka {pct(bt, fp_t):.1f}% hai. "
+    if not bp.empty:
+        s6 += f"Sabse high bus {bp.idxmax()} ({bp.max():.1f}%), sabse low bus {bp.idxmin()} ({bp.min():.1f}%)."
+    out.append(s6)
+    return out
+
+
+def _bus_condition_cards(df: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series,
+                         fuel_basis: str = "Actual"):
+    """Har bus ke liye per-KM / per-day metric cards + auto 'condition' line."""
+    st.markdown("#### 🚌 Bus-wise Per KM Analysis")
+    rs2 = lambda v: f"₹{v:,.2f}"
+    rs0 = lambda v: f"₹{v:,.0f}"
+
+    fleet_km = tot["Actual KM"]
+    fleet_bpk = tot["Bachat"] / fleet_km if fleet_km else 0
+    fleet_epk = tot["Total Expense"] / fleet_km if fleet_km else 0
+
+    d = df[df["Actual KM"] > 0].copy()
+    if d.empty:
+        st.caption("Kisi bus ka KM nahi hai, per-KM analysis nahi ban sakta.")
         return
+    d["bpk"] = d["Bachat"] / d["Actual KM"]
+    d["rank"] = d["bpk"].rank(ascending=False, method="min").astype(int)
 
-    split_date = st.selectbox("Date chuno", options=date_options, key=f"split_date_{bus_number}")
-    existing = get_duty_splits(bus_number, [split_date])
-    ex_row = existing.iloc[0].to_dict() if not existing.empty else {}
+    for _, r in d.iterrows():
+        km, days, fp, inc = r["Actual KM"], max(r["Present Days"], 1), r["Final Payment"], r["Income"]
+        sal = r[sal_col]
+        bachat, bpk = r["Bachat"], r["bpk"]
+        bpct = (bachat / fp * 100) if fp else 0
 
-    sc1, sc2 = st.columns(2)
-    with sc1:
-        st.markdown("**🧑‍✈️ Driver Split**")
-        d1 = st.text_input("Driver 1", value=ex_row.get("Driver 1") or "", key=f"sd_d1_{bus_number}_{split_date}")
-        d1km = st.number_input("Driver 1 KM", min_value=0.0, value=float(ex_row.get("Driver 1 KM") or 0), key=f"sd_d1km_{bus_number}_{split_date}")
-        d2 = st.text_input("Driver 2", value=ex_row.get("Driver 2") or "", key=f"sd_d2_{bus_number}_{split_date}")
-        d2km = st.number_input("Driver 2 KM", min_value=0.0, value=float(ex_row.get("Driver 2 KM") or 0), key=f"sd_d2km_{bus_number}_{split_date}")
-    with sc2:
-        st.markdown("**🎫 Conductor Split**")
-        c1 = st.text_input("Conductor 1", value=ex_row.get("Conductor 1") or "", key=f"sd_c1_{bus_number}_{split_date}")
-        c1km = st.number_input("Conductor 1 KM", min_value=0.0, value=float(ex_row.get("Conductor 1 KM") or 0), key=f"sd_c1km_{bus_number}_{split_date}")
-        c2 = st.text_input("Conductor 2", value=ex_row.get("Conductor 2") or "", key=f"sd_c2_{bus_number}_{split_date}")
-        c2km = st.number_input("Conductor 2 KM", min_value=0.0, value=float(ex_row.get("Conductor 2 KM") or 0), key=f"sd_c2km_{bus_number}_{split_date}")
+        # ── status + condition notes ──
+        if bachat < 0:
+            status = "🔴 Loss"
+        elif bpk < fleet_bpk * 0.75:
+            status = "🟠 Average se neeche"
+        elif bpk > fleet_bpk * 1.25:
+            status = "🟢 Best"
+        else:
+            status = "🟡 Average"
 
-    if d1.strip() and d2.strip() and (d1km + d2km) > 0:
-        total = d1km + d2km
-        st.caption(f"➡️ Driver credit: **{d1}** = {d1km/total:.2f} duty, **{d2}** = {d2km/total:.2f} duty")
-    if c1.strip() and c2.strip() and (c1km + c2km) > 0:
-        total_c = c1km + c2km
-        st.caption(f"➡️ Conductor credit: **{c1}** = {c1km/total_c:.2f} duty, **{c2}** = {c2km/total_c:.2f} duty")
+        notes = [f"Fleet avg bachat/km {rs2(fleet_bpk)} ke muqable is bus ka {rs2(bpk)} hai "
+                 f"(rank {r['rank']}/{len(d)})."]
+        if r["Total Expense"] / km > fleet_epk * 1.2:
+            notes.append(f"Expense/km ({rs2(r['Total Expense']/km)}) fleet avg ({rs2(fleet_epk)}) se zyada hai.")
+        top = max({"Fuel": r["Fuel Cost"], "Vehicle Exp": r["Vehicle Expenses"],
+                   "Salary": sal, "Other": r["Other Expense"]}.items(), key=lambda x: x[1])
+        if r["Total Expense"] > 0:
+            notes.append(f"Sabse bada kharcha {top[0]} ({top[1] / r['Total Expense'] * 100:.0f}%).")
+        if days < 10:
+            notes.append(f"⚠️ Sirf {int(days)} din chali — numbers reliable nahi.")
+        if r["Fuel Cost"] == 0:
+            notes.append("⚠️ Fuel cost 0 hai (fill data nahi?) — bachat zyada dikh rahi hogi.")
+        if r["Vehicle Expenses"] == 0:
+            notes.append("ℹ️ Vehicle expense 0 hai.")
 
-    bc1, bc2 = st.columns(2)
-    with bc1:
-        if st.button("💾 Save Split Duty", key=f"sd_save_{bus_number}_{split_date}", width='stretch'):
-            save_duty_split(
-                bus_number, split_date,
-                driver_1=d1, driver_1_km=d1km, driver_2=d2, driver_2_km=d2km,
-                conductor_1=c1, conductor_1_km=c1km, conductor_2=c2, conductor_2_km=c2km,
+        with st.expander(f"🚌 Bus {r['Bus']} — {status}  ·  Bachat {rs0(bachat)}", expanded=True):
+            t1, t2, t3, t4 = st.columns(4)
+            with t1: _metric_card("🛣️ Total KM", f"{km:,.0f}", sublabel=f"{int(r['Present Days'])} din chali")
+            with t2: _metric_card("💵 Income", rs0(inc))
+            with t3: _metric_card("💰 Final Payment", rs0(fp), sublabel=f"Income ka {fp / inc * 100:.0f}%" if inc else "")
+            with t4: _metric_card(f"⛽ Diesel / Fuel ({fuel_basis})", rs0(r["Fuel Cost"]),
+                                  sublabel=f"Final Pay − Fuel = {rs0(fp - r['Fuel Cost'])}")
+
+            a, b, c, e = st.columns(4)
+            with a: _metric_card("💵 Income / KM", rs2(inc / km))
+            with b: _metric_card("💰 Final Pay / KM", rs2(fp / km))
+            with c: _metric_card("🧾 Expense / KM", rs2(r["Total Expense"] / km))
+            with e: _metric_card("✅ Bachat / KM", rs2(bpk), sublabel=f"Fleet avg {rs2(fleet_bpk)}")
+
+            f1, f2, f3, f4 = st.columns(4)
+            with f1: _metric_card(f"⛽ Fuel / KM ({fuel_basis})", rs2(r["Fuel Cost"] / km))
+            with f2: _metric_card("🔧 Veh Exp / KM", rs2(r["Vehicle Expenses"] / km))
+            with f3: _metric_card(f"👤 Salary / KM ({salary_basis})", rs2(sal / km))
+            with f4: _metric_card("📊 Bachat %", f"{bpct:.1f}%", sublabel="of Final Payment")
+
+            g1, g2, g3, g4 = st.columns(4)
+            with g1: _metric_card("🛣️ KM / Day", f"{km / days:,.0f}")
+            with g2: _metric_card("💵 Income / Day", rs0(inc / days))
+            with g3: _metric_card("✅ Bachat / Day", rs0(bachat / days))
+            with g4: _metric_card(f"⛽ Fuel / Day ({fuel_basis})", rs0(r["Fuel Cost"] / days))
+
+            st.caption(" ".join(notes))
+
+
+def _extra_charts(df: pd.DataFrame, sal_col: str, salary_basis: str, fuel_basis: str):
+    """Ratio + per-KM + per-day charts (bus-wise), har chart ke neeche auto-insight.
+    Sab kuch edited/selected-basis wale df se banta hai."""
+    st.markdown("#### 📊 Ratio & Per-KM Charts")
+    ch = df.set_index("Bus")
+    km   = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    days = ch["Present Days"].where(ch["Present Days"] > 0)
+    inc  = ch["Income"].where(ch["Income"] > 0)
+    fp   = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    fuel = ch["Fuel Cost"].where(ch["Fuel Cost"] > 0)
+
+    rs0 = lambda v: f"₹{v:,.0f}"
+    rs2 = lambda v: f"₹{v:,.2f}"
+
+    def hi_lo(s, fmt):
+        s = s.dropna()
+        if s.empty:
+            return "Data nahi hai."
+        return f"Sabse zyada bus {s.idxmax()} ({fmt(s.max())}), sabse kam bus {s.idxmin()} ({fmt(s.min())})."
+
+    fuel_note = ""
+    zero_fuel = ch.index[ch["Fuel Cost"] <= 0].astype(str).tolist()
+    if zero_fuel:
+        fuel_note = f" ⚠️ Fuel 0 hai: {', '.join(zero_fuel)} — in buses ka fuel ratio reliable nahi."
+
+    # ── Row 1: KM aur KM/Day ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Total KM (bus-wise)**")
+        st.bar_chart(ch[["Actual KM"]])
+        st.caption(hi_lo(ch["Actual KM"], lambda v: f"{v:,.0f} km"))
+    with b:
+        st.markdown("**KM / Day (bus-wise)**")
+        kmd = (ch["Actual KM"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"KM / Day": kmd}))
+        st.caption(hi_lo(kmd.where(kmd > 0), lambda v: f"{v:,.0f} km/din"))
+
+    # ── Row 2: Income vs Final Payment, Final Pay % of Income ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Income vs Final Payment**")
+        st.bar_chart(ch[["Income", "Final Payment"]], stack=False)
+        gap = (ch["Income"] - ch["Final Payment"]).sum()
+        st.caption(f"Income se Final Payment tak total {rs0(gap)} kat jaata hai (tax + deduction + slab).")
+    with b:
+        st.markdown("**Final Payment % of Income**")
+        fpi = (fp / inc * 100).fillna(0).round(1)
+        st.bar_chart(pd.DataFrame({"Final Pay % of Income": fpi}))
+        st.caption(hi_lo(fpi.where(fpi > 0), lambda v: f"{v:.1f}%"))
+
+    # ── Row 3: Final Payment vs Fuel, Fuel % of Final Payment ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown(f"**Final Payment vs Fuel ({fuel_basis})**")
+        st.bar_chart(ch[["Final Payment", "Fuel Cost"]], stack=False)
+        st.caption(f"Total Final Payment {rs0(ch['Final Payment'].sum())} me fuel {rs0(ch['Fuel Cost'].sum())} gaya.{fuel_note}")
+    with b:
+        st.markdown(f"**Fuel % of Final Payment ({fuel_basis})**")
+        fpct = (fuel / fp * 100).fillna(0).round(1)
+        st.bar_chart(pd.DataFrame({"Fuel % of Final Pay": fpct}))
+        st.caption(hi_lo(fpct.where(fpct > 0), lambda v: f"{v:.1f}%") + " Jitna kam utna better.")
+
+    # ── Row 4: Payment ÷ Fuel ratio, Fuel / KM ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown(f"**Payment ÷ Fuel ratio (x) ({fuel_basis})**")
+        ratio = (fp / fuel).fillna(0).round(2)
+        st.bar_chart(pd.DataFrame({"Final Pay ÷ Fuel": ratio}))
+        st.caption("Har ₹1 fuel pe kitna Final Payment mila. " + hi_lo(ratio.where(ratio > 0), lambda v: f"{v:.2f}x") + " Jitna zyada utna better.")
+    with b:
+        st.markdown(f"**Fuel / KM (₹/km) ({fuel_basis})**")
+        fpk = (ch["Fuel Cost"] / km).fillna(0).round(2)
+        st.bar_chart(pd.DataFrame({"Fuel / KM": fpk}))
+        st.caption(hi_lo(fpk.where(fpk > 0), rs2) + " Jitna kam utna better.")
+
+    # ── Row 5: Final Pay/KM vs Expense/KM, cost structure per KM ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Final Pay / KM vs Expense / KM (₹/km)**")
+        pe = pd.DataFrame({
+            "Final Pay / KM": ch["Final Payment"] / km,
+            "Expense / KM": ch["Total Expense"] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(pe, stack=False)
+        st.caption("Final Pay / KM − Expense / KM = Bachat / KM. " + hi_lo(pe["Final Pay / KM"].where(pe["Final Pay / KM"] > 0), rs2).replace("Sabse zyada", "Best payment/km:").replace(", sabse kam", ", kam"))
+    with b:
+        st.markdown(f"**Kharcha per KM — kahan ja raha hai (₹/km)**")
+        cost = pd.DataFrame({
+            f"Fuel ({fuel_basis})": ch["Fuel Cost"] / km,
+            "Vehicle Exp": ch["Vehicle Expenses"] / km,
+            "Other": ch["Other Expense"] / km,
+            f"Salary ({salary_basis})": ch[sal_col] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(cost)
+        tot_pk = cost.sum(axis=1).where(cost.sum(axis=1) > 0)
+        st.caption("Stacked = total expense/km. " + hi_lo(tot_pk, rs2) + " (zyada = mehnga bus).")
+
+    # ── Row 6: Bachat/Day, Income/Day ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Bachat / Day (₹)**")
+        bpd = (ch["Bachat"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"Bachat / Day": bpd}))
+        st.caption(hi_lo(bpd.where(days.notna()), rs0))
+    with b:
+        st.markdown("**Income / Day (₹)**")
+        ipd = (ch["Income"] / days).fillna(0).round(0)
+        st.bar_chart(pd.DataFrame({"Income / Day": ipd}))
+        st.caption(hi_lo(ipd.where(ipd > 0), rs0))
+
+
+def _combined_charts(df: pd.DataFrame, sal_col: str, salary_basis: str, fuel_basis: str, tot: pd.Series):
+    """Combined (multi-metric, dual-axis) + alag-alag type ke charts: combo, bubble, 100% stacked,
+    heatmap, waterfall, donut, line, pareto, area, diverging bar, quadrant scatter.
+    Altair se bante hain; har chart ke neeche auto-insight."""
+    st.markdown("#### 🧩 Combined & Advanced Charts")
+    H = 300
+    fuel_lbl, sal_lbl = f"Fuel ({fuel_basis})", f"Salary ({salary_basis})"
+    rs0 = lambda v: f"₹{v:,.0f}"
+    rs2 = lambda v: f"₹{v:,.2f}"
+    TXT = "#DDDDDD"
+
+    d = df.copy()
+    d["Bus"] = d["Bus"].astype(str)
+    km = d["Actual KM"].where(d["Actual KM"] > 0)
+    fp = d["Final Payment"].where(d["Final Payment"] > 0)
+    d["Bachat %"] = (d["Bachat"] / fp * 100).fillna(0).round(1)
+    d["Income/KM"] = (d["Income"] / km).fillna(0).round(2)
+    d["Final Pay/KM"] = (d["Final Payment"] / km).fillna(0).round(2)
+    d["Expense/KM"] = (d["Total Expense"] / km).fillna(0).round(2)
+    d["Bachat/KM"] = (d["Bachat"] / km).fillna(0).round(2)
+    d["Fuel/KM"] = (d["Fuel Cost"] / km).fillna(0).round(2)
+    d["VehExp/KM"] = (d["Vehicle Expenses"] / km).fillna(0).round(2)
+    d["Salary/KM"] = (d[sal_col] / km).fillna(0).round(2)
+    order = d["Bus"].tolist()
+    dk = d[d["Actual KM"] > 0]                      # scatter/quadrant ke liye sirf chalne wali buses
+    fleet_bpk = (tot["Bachat"] / tot["Actual KM"]) if tot["Actual KM"] else 0.0
+    fleet_fpk = (tot["Fuel Cost"] / tot["Actual KM"]) if tot["Actual KM"] else 0.0
+
+    def best_worst(col, fmt, higher_better=True):
+        s = d.set_index("Bus")[col]
+        s = s[d.set_index("Bus")["Actual KM"] > 0] if col.endswith("/KM") else s
+        if s.empty:
+            return "Data nahi hai."
+        hi, lo = s.idxmax(), s.idxmin()
+        b, w = (hi, lo) if higher_better else (lo, hi)
+        return f"Best bus {b} ({fmt(s[b])}), sabse weak bus {w} ({fmt(s[w])})."
+
+    # ── 1) COMBO: bars (Payment / Expense / Bachat) + line (Bachat %) dual-axis ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Combo: Payment / Expense / Bachat (bars) + Bachat % (line)**")
+        m = d.melt(id_vars="Bus", value_vars=["Final Payment", "Total Expense", "Bachat"],
+                   var_name="Metric", value_name="Amount")
+        bars = alt.Chart(m).mark_bar().encode(
+            x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)), xOffset="Metric:N",
+            y=alt.Y("Amount:Q", title="₹"),
+            color=alt.Color("Metric:N", scale=alt.Scale(domain=["Final Payment", "Total Expense", "Bachat"],
+                                                       range=["#2E86AB", "#C0392B", "#27AE60"])),
+            tooltip=["Bus", "Metric", alt.Tooltip("Amount:Q", format=",.0f")],
+        )
+        line = alt.Chart(d).mark_line(point=True, color="#F1C40F", strokeWidth=3).encode(
+            x=alt.X("Bus:N", sort=order),
+            y=alt.Y("Bachat %:Q", title="Bachat % (line)", axis=alt.Axis(orient="right")),
+            tooltip=["Bus", "Bachat %"],
+        )
+        st.altair_chart(alt.layer(bars, line).resolve_scale(y="independent").properties(height=H), width='stretch')
+        st.caption("Bars ₹ me (left axis), peeli line Bachat % (right axis). " + best_worst("Bachat %", lambda v: f"{v:.1f}%"))
+
+    # ── 2) BUBBLE: KM vs Bachat, size = Final Payment ──
+    with b:
+        st.markdown("**Bubble: KM vs Bachat (size = Final Payment)**")
+        if dk.empty:
+            st.caption("Kisi bus ka KM nahi hai.")
+        else:
+            pts = alt.Chart(dk).mark_circle(opacity=0.8).encode(
+                x=alt.X("Actual KM:Q", title="Actual KM"), y=alt.Y("Bachat:Q", title="Bachat ₹"),
+                size=alt.Size("Final Payment:Q", legend=None, scale=alt.Scale(range=[300, 3000])),
+                color=alt.Color("Bus:N"),
+                tooltip=["Bus", alt.Tooltip("Actual KM:Q", format=",.0f"),
+                         alt.Tooltip("Bachat:Q", format=",.0f"), alt.Tooltip("Final Payment:Q", format=",.0f")],
             )
-            st.success(f"✅ {split_date} ka split duty saved!")
-            st.rerun()
-    with bc2:
-        if not existing.empty:
-            if st.button("🗑️ Remove Split (is date ki)", key=f"sd_del_{bus_number}_{split_date}", width='stretch'):
-                delete_duty_split(bus_number, split_date)
-                st.success(f"✅ {split_date} ka split duty hata diya — ab normal 1.0 duty (Driver/Conductor Name field wale) apply hoga.")
-                st.rerun()
+            lbl = alt.Chart(dk).mark_text(dy=-4, color=TXT, fontWeight="bold").encode(
+                x="Actual KM:Q", y="Bachat:Q", text="Bus:N")
+            zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(strokeDash=[4, 4], color="#C0392B").encode(y="y:Q")
+            st.altair_chart((pts + lbl + zero).properties(height=H), width='stretch')
+            st.caption("Right + upar = zyada KM aur zyada bachat (best). Bada bubble = bada Final Payment. Laal line ke neeche = loss.")
 
-    all_splits = get_duty_splits(bus_number, date_options)
-    if not all_splits.empty:
-        with st.expander("📋 Is period ke saare split-duty entries"):
-            _render_html_table(all_splits.drop(columns=["id"], errors="ignore"))
+    # ── 3) 100% STACKED: expense mix per bus ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**100% Stacked: Expense mix (bus-wise)**")
+        mix = d.melt(id_vars="Bus", value_vars=["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col],
+                     var_name="Category", value_name="Amount")
+        mix["Category"] = mix["Category"].replace({"Fuel Cost": fuel_lbl})
+        st.altair_chart(
+            alt.Chart(mix).mark_bar().encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Amount:Q", stack="normalize", axis=alt.Axis(format="%"), title="Expense share"),
+                color="Category:N", tooltip=["Bus", "Category", alt.Tooltip("Amount:Q", format=",.0f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Har bus ka kharcha 100% maan ke dikhaya: kis bus me fuel ka hissa zyada, kis me salary/vehicle expense ka.")
+
+    # ── 4) HEATMAP: bus × per-KM metrics ──
+    with b:
+        st.markdown("**Heatmap: Bus × per-KM metrics (₹/km)**")
+        hcols = ["Income/KM", "Final Pay/KM", "Expense/KM", "Fuel/KM", "VehExp/KM", "Salary/KM", "Bachat/KM"]
+        hm = d.melt(id_vars="Bus", value_vars=hcols, var_name="Metric", value_name="Value")
+        hm["Norm"] = hm.groupby("Metric")["Value"].transform(
+            lambda s: (s - s.min()) / (s.max() - s.min()) if s.max() > s.min() else 0.5)
+        rect = alt.Chart(hm).mark_rect().encode(
+            x=alt.X("Metric:N", sort=hcols, axis=alt.Axis(labelAngle=-30), title=None),
+            y=alt.Y("Bus:N", sort=order, title=None),
+            color=alt.Color("Norm:Q", scale=alt.Scale(scheme="teals"), legend=None),
+            tooltip=["Bus", "Metric", alt.Tooltip("Value:Q", format=",.2f")],
+        )
+        txt = alt.Chart(hm).mark_text(fontSize=11).encode(
+            x=alt.X("Metric:N", sort=hcols), y=alt.Y("Bus:N", sort=order), text=alt.Text("Value:Q", format=".2f"),
+            color=alt.condition(alt.datum.Norm > 0.55, alt.value("white"), alt.value("black")),
+        )
+        st.altair_chart((rect + txt).properties(height=H), width='stretch')
+        st.caption("Har column me sabse gehra rang = us metric me sabse zyada value. Ek nazar me bus-vs-bus compare.")
+
+    # ── 5) WATERFALL: fleet Final Payment -> Bachat ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Waterfall: Final Payment → Bachat (fleet)**")
+        run = float(tot["Final Payment"])
+        steps = [("Final Payment", 0.0, run, "Total")]
+        for nm, v in [(fuel_lbl, tot["Fuel Cost"]), ("Vehicle Exp", tot["Vehicle Expenses"]),
+                      ("Other", tot["Other Expense"]), (sal_lbl, tot[sal_col])]:
+            steps.append((nm, run - float(v), run, "Kharcha"))
+            run -= float(v)
+        steps.append(("Bachat", 0.0, run, "Total" if run >= 0 else "Loss"))
+        wf = pd.DataFrame(steps, columns=["Step", "start", "end", "Type"])
+        wf["Label"] = [rs0(abs(e - s)) for s, e in zip(wf["start"], wf["end"])]
+        wf["top"] = wf[["start", "end"]].max(axis=1)
+        wbar = alt.Chart(wf).mark_bar().encode(
+            x=alt.X("Step:N", sort=wf["Step"].tolist(), axis=alt.Axis(labelAngle=-20), title=None),
+            y=alt.Y("start:Q", title="₹"), y2="end:Q",
+            color=alt.Color("Type:N", legend=None, scale=alt.Scale(domain=["Total", "Kharcha", "Loss"],
+                                                                  range=["#27AE60", "#C0392B", "#7a1d1d"])),
+            tooltip=["Step", "Label"],
+        )
+        wtxt = alt.Chart(wf).mark_text(dy=-8, color=TXT, fontSize=11).encode(
+            x=alt.X("Step:N", sort=wf["Step"].tolist()), y="top:Q", text="Label:N")
+        st.altair_chart((wbar + wtxt).properties(height=H), width='stretch')
+        st.caption("Poori fleet ka Final Payment kaise ek ek kharche me kat ke Bachat bana.")
+
+    # ── 6) DONUT: Final Payment ka batwara ──
+    with b:
+        st.markdown("**Donut: Final Payment ka batwara (fleet)**")
+        parts = {fuel_lbl: tot["Fuel Cost"], "Vehicle Exp": tot["Vehicle Expenses"],
+                 "Other": tot["Other Expense"], sal_lbl: tot[sal_col], "Bachat": max(tot["Bachat"], 0)}
+        dn = pd.DataFrame({"Category": list(parts.keys()), "Amount": [float(v) for v in parts.values()]})
+        dn = dn[dn["Amount"] > 0]
+        if dn.empty:
+            st.caption("Data nahi hai.")
+        else:
+            dn["Pct"] = (dn["Amount"] / dn["Amount"].sum() * 100).round(1)
+            st.altair_chart(
+                alt.Chart(dn).mark_arc(innerRadius=60).encode(
+                    theta="Amount:Q", color="Category:N",
+                    tooltip=["Category", alt.Tooltip("Amount:Q", format=",.0f"), "Pct"],
+                ).properties(height=H), width='stretch')
+            st.caption("Final Payment ka kitna % kahan gaya aur kitna bacha: " +
+                       ", ".join(f"{r.Category} {r.Pct:.0f}%" for r in dn.itertuples()) + ".")
+
+    # ── 7) LINE: ₹/km profile across buses ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Line: ₹/km profile (Income / Final Pay / Expense / Bachat)**")
+        lm = d.melt(id_vars="Bus", value_vars=["Income/KM", "Final Pay/KM", "Expense/KM", "Bachat/KM"],
+                    var_name="Metric", value_name="Rs_per_km")
+        st.altair_chart(
+            alt.Chart(lm).mark_line(point=True, strokeWidth=2.5).encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Rs_per_km:Q", title="₹ / km"), color="Metric:N",
+                tooltip=["Bus", "Metric", alt.Tooltip("Rs_per_km:Q", format=",.2f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Income/KM aur Expense/KM ke beech ka gap jitna bada, bachat/km utni achhi. " + best_worst("Bachat/KM", rs2))
+
+    # ── 8) PARETO: bachat sorted + cumulative % ──
+    with b:
+        st.markdown("**Pareto: Bachat (bars) + Cumulative % (line)**")
+        p = d[["Bus", "Bachat"]].sort_values("Bachat", ascending=False).reset_index(drop=True)
+        pos_total = float(p["Bachat"].clip(lower=0).sum())
+        if pos_total <= 0:
+            st.caption("Kisi bus ki positive bachat nahi hai, Pareto nahi ban sakta.")
+        else:
+            p["Cum %"] = (p["Bachat"].clip(lower=0).cumsum() / pos_total * 100).round(1)
+            porder = p["Bus"].tolist()
+            pbar = alt.Chart(p).mark_bar().encode(
+                x=alt.X("Bus:N", sort=porder, axis=alt.Axis(labelAngle=0)), y=alt.Y("Bachat:Q", title="Bachat ₹"),
+                color=alt.condition(alt.datum.Bachat >= 0, alt.value("#27AE60"), alt.value("#C0392B")),
+                tooltip=["Bus", alt.Tooltip("Bachat:Q", format=",.0f"), "Cum %"],
+            )
+            pline = alt.Chart(p).mark_line(point=True, color="#F1C40F", strokeWidth=3).encode(
+                x=alt.X("Bus:N", sort=porder),
+                y=alt.Y("Cum %:Q", title="Cumulative % (line)", scale=alt.Scale(domain=[0, 100]),
+                        axis=alt.Axis(orient="right")),
+            )
+            st.altair_chart(alt.layer(pbar, pline).resolve_scale(y="independent").properties(height=H), width='stretch')
+            top2 = p["Cum %"].iloc[min(1, len(p) - 1)]
+            st.caption(f"Top {min(2, len(p))} buses hi total positive bachat ka {top2:.0f}% de rahi hain.")
+
+    # ── 9) AREA: cumulative Final Payment vs Expense (KM ke order me) ──
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Area: Cumulative Final Payment vs Expense (zyada KM → kam KM)**")
+        s = d.sort_values("Actual KM", ascending=False).reset_index(drop=True)
+        s["Cum Final Payment"] = s["Final Payment"].cumsum()
+        s["Cum Expense"] = s["Total Expense"].cumsum()
+        sorder = s["Bus"].tolist()
+        am = s.melt(id_vars="Bus", value_vars=["Cum Final Payment", "Cum Expense"], var_name="Metric", value_name="Amount")
+        st.altair_chart(
+            alt.Chart(am).mark_area(opacity=0.55, line=True).encode(
+                x=alt.X("Bus:N", sort=sorder, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Amount:Q", stack=None, title="₹ (cumulative)"),
+                color=alt.Color("Metric:N", scale=alt.Scale(domain=["Cum Final Payment", "Cum Expense"],
+                                                           range=["#2E86AB", "#C0392B"])),
+                tooltip=["Bus", "Metric", alt.Tooltip("Amount:Q", format=",.0f")],
+            ).properties(height=H), width='stretch')
+        st.caption("Dono areas ke beech ka gap = ab tak ki jodi hui bachat. Buses KM ke ghatte order me hain.")
+
+    # ── 10) DIVERGING: Bachat/KM vs fleet average ──
+    with b:
+        st.markdown("**Diverging: Bachat/KM − Fleet average**")
+        dv = d[["Bus", "Bachat/KM", "Actual KM"]].copy()
+        dv = dv[dv["Actual KM"] > 0]
+        dv["Diff"] = (dv["Bachat/KM"] - fleet_bpk).round(2)
+        if dv.empty:
+            st.caption("Data nahi hai.")
+        else:
+            dbar = alt.Chart(dv).mark_bar().encode(
+                x=alt.X("Bus:N", sort=order, axis=alt.Axis(labelAngle=0)), y=alt.Y("Diff:Q", title="₹/km vs fleet avg"),
+                color=alt.condition(alt.datum.Diff >= 0, alt.value("#27AE60"), alt.value("#C0392B")),
+                tooltip=["Bus", "Bachat/KM", "Diff"],
+            )
+            zr = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color=TXT).encode(y="y:Q")
+            st.altair_chart((dbar + zr).properties(height=H), width='stretch')
+            st.caption(f"Fleet avg bachat/km {rs2(fleet_bpk)}. Hara = avg se upar, laal = avg se neeche.")
+
+    # ── 11) QUADRANT: Fuel/KM vs Bachat/KM ──
+    st.markdown(f"**Quadrant: {fuel_lbl}/KM vs Bachat/KM (lines = fleet average)**")
+    if dk.empty:
+        st.caption("Data nahi hai.")
+    else:
+        sc = alt.Chart(dk).mark_circle(size=260, opacity=0.85).encode(
+            x=alt.X("Fuel/KM:Q", title=f"{fuel_lbl} ₹/km"), y=alt.Y("Bachat/KM:Q", title="Bachat ₹/km"),
+            color="Bus:N", tooltip=["Bus", "Fuel/KM", "Bachat/KM", alt.Tooltip("Final Payment:Q", format=",.0f")],
+        )
+        lb = alt.Chart(dk).mark_text(dy=-16, color=TXT, fontWeight="bold").encode(x="Fuel/KM:Q", y="Bachat/KM:Q", text="Bus:N")
+        vr_ = alt.Chart(pd.DataFrame({"x": [fleet_fpk]})).mark_rule(strokeDash=[5, 5], color="#999").encode(x="x:Q")
+        hr_ = alt.Chart(pd.DataFrame({"y": [fleet_bpk]})).mark_rule(strokeDash=[5, 5], color="#999").encode(y="y:Q")
+        st.altair_chart((sc + lb + vr_ + hr_).properties(height=H + 40), width='stretch')
+        st.caption("Upar-left = kam fuel/km aur zyada bachat/km (best). Neeche-right = mehnga fuel aur kam bachat (dhyan do).")
 
 
-# ──────────────────────────────────────────────
-# ✅ VIEW-ONLY Vehicle Records — sirf dekhna: koi entry/edit/delete/combine/
-# split nahi; Income, LF, Payment Summary aur PDF nahi (paisa wale parts).
-# ──────────────────────────────────────────────
-def _view_only_records(bus_number: str):
-    st.markdown(f"### Vehicle Records {bus_number} 🚐")
-    st.caption("👁️ View-only mode — data edit nahi ho sakta, aur income/payment is account me nahi dikhta.")
+def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: pd.Series) -> list:
+    """All Buses ke 6 charts ko matplotlib se PNG bytes me banata hai
+    (PDF me embed karne ke liye). matplotlib install na ho to [] return."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return []
 
-    fetch_key = f"vo_fetched_{bus_number}"
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        year = year_selectbox(key=f"vo_year_{bus_number}")
-    with col1:
-        month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
-                             format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"vo_month_{bus_number}")
-    with col2:
-        default_half = "1-15" if date.today().day <= 15 else "16-31"
-        half = st.radio("Period", ["1-15", "16-31", "01-31"], index=0 if default_half == "1-15" else 1,
-                        horizontal=True, key=f"vo_half_{bus_number}")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Load", key=f"vo_refresh_{bus_number}", width='stretch'):
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
+    def _png(fig):
+        buf = io.BytesIO()
+        fig.tight_layout()
+        fig.savefig(buf, format="png", dpi=150)
+        plt.close(fig)
+        return buf.getvalue()
 
-    if fetch_key not in st.session_state:
-        st.session_state[fetch_key] = get_vehicle_records(bus_number)
-    fetched_df = st.session_state[fetch_key]
-    if fetched_df.empty:
-        st.info("No records found.")
-        return
+    def _bars(title, frame, colors, stacked=False):
+        fig, ax = plt.subplots(figsize=(6.4, 3.2))
+        frame.plot(kind="bar", ax=ax, color=colors, width=0.8, rot=0, stacked=stacked)
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("")
+        ax.axhline(0, color="black", linewidth=0.6)
+        ax.legend(fontsize=7)
+        return _png(fig)
 
-    df = fetched_df.copy()
-    df["Date"] = pd.to_datetime(df["Date"])
-    if "Next" not in df.columns:
-        df["Next"] = False
-    df = df[_period_mask(df, year, month, half)].copy()
-    df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
-    if "Diesel KM" not in df.columns:
-        df["Diesel KM"] = 0
-    df["Avg"] = [_avg_value(_d, _dk, _ak) for _d, _dk, _ak in zip(df["Diesel"], df["Diesel KM"], df["Actual KM"])]
-    if "Remark" not in df.columns:
-        df["Remark"] = ""
-    # ❌ Income / LF / payment — jaan-boojh ke columns me shamil nahi
-    df = df[["Date", "Status", "Driver Name", "Conductor Name", "Scheduled KM", "Actual KM",
-             "Diesel", "Diesel KM", "Avg", "Remark", "Next"]]
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+    imgs = []
 
-    _render_html_table(df)
-    total_row = build_total_row(df, ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg"], label_col="Driver Name")
-    _health   = _km_health(df, half)
-    _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
-    _km_cards(_health, df, bus_number)
+    imgs.append(_bars("Payment vs Expense vs Bachat", ch[["Final Payment", "Total Expense", "Bachat"]],
+                      ["#2E86AB", "#C0392B", "#27AE60"]))
+    imgs.append(_bars("Expense breakdown (bus-wise)",
+                      ch[["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col]],
+                      ["#E67E22", "#8E44AD", "#7F8C8D", "#2980B9"], stacked=True))
 
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    vals = ch["Bachat"]
+    ax.bar(ch.index.astype(str), vals, color=["#27AE60" if v >= 0 else "#C0392B" for v in vals])
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.set_title("Bachat (bus-wise)", fontsize=10)
+    imgs.append(_png(fig))
 
-# ──────────────────────────────────────────────
-# 1. VEHICLE RECORDS
-# ──────────────────────────────────────────────
-def editable_grid(bus_number: str):
-    if not _guard_bus(bus_number):
-        return
-    if is_view_only():
-        _view_only_records(bus_number)
-        return
-
-    numeric_cols = ["Scheduled KM", "Actual KM", "Diesel", "Diesel KM", "Avg", "Income"]
-    key          = f"grid_{bus_number}"
-    fetch_key    = f"fetched_{bus_number}"
-    confirm_key  = f"show_confirm_{bus_number}"
-    pending_key  = f"pending_df_{bus_number}"
-    sched_km_key = f"sched_km_{bus_number}"
-
-    # ── ✅ Reset counter — ed_key is isse suffix hota hai. Har successful
-    # save ke baad iska value +1 hota hai, taaki agli baar ek BILKUL NAYA
-    # (kabhi na dekha gaya) widget key mile — Streamlit ko fresh widget
-    # banana majboori ho jaata hai, purana typed data kisi bhi internal
-    # caching ki wajah se reh nahi sakta. ──
-    reset_key = f"grid_reset_{bus_number}"
-    if reset_key not in st.session_state:
-        st.session_state[reset_key] = 0
-    ed_key = f"editor_{bus_number}_{st.session_state[reset_key]}"
-
-    if sched_km_key not in st.session_state:
-        st.session_state[sched_km_key] = get_scheduled_km(bus_number)
-    scheduled_km = st.session_state[sched_km_key]
-
-    # ── ✅ Driver Name ko "dropdown + writable" banane ke liye — DB me
-    # jitne bhi distinct drivers hain (case-insensitive dedup, junk names
-    # already filtered), plus a sentinel "Add New Driver" option placed
-    # FIRST in the list, which opens a free-text input when selected. ──
-    DRIVER_NEW = "➕ Add New Driver"
-    driver_options = [DRIVER_NEW] + get_drivers_for_buses()
-
-    st.markdown(f"### Vehicle Records {bus_number} 🚐")
-
-    if key not in st.session_state:
-        st.session_state[key] = pd.DataFrame({
-            "Date":           [date.today()],
-            "Status":         ["Present"],
-            "Driver Name":    [None],
-            "Conductor Name": [None],
-            "Scheduled KM":   [scheduled_km],
-            "Actual KM":      [scheduled_km],
-            "Diesel":         [None],
-            "Diesel KM":      [None],
-            "Income":         [None],
-            "Remark":         [""],
-            "Next":           [False],
-        })
-
-
-    # ── Extract Records from Image ──
-    FIELD_DEFS = {
-        "Diesel":         ("diesel",         "'DSL/CNG' column. POSITIONAL RULE (most reliable — use this over header text): scan each row from RIGHT to LEFT starting at the REMARKS column (which contains 'ON ROUTE'/'LEAVE APPROVED'/'NEXT PERIOD' text). The Diesel/DSL/CNG number is in the column IMMEDIATELY to the left of REMARKS — the very last numeric column in the row, adjacent to REMARKS with nothing numeric between them. Do NOT use the 'LF' (Load Factor) or 'IPKM' columns — those are several columns further left (right after the INCOME column) and contain unrelated calculated decimal ratios that superficially look similar. If a row's REMARKS says 'ON ROUTE' and there's a number just to its left, THAT number is the Diesel/CNG value, not IPKM or LF. If genuinely blank/zero for that row, set 0 or null."),
-        "Income":         ("income",         "'Income', 'INCOME', 'Base Fare' (NOT per-km, NOT load factor)"),
-        "Remark":         ("remark",         "'Remark', 'REMARK' column — copy the exact text as-is (e.g. 'ON ROUTE', 'LEAVE APPROVED', 'ABSENT', 'NEXT PERIOD'). If empty set null."),
-        "Driver Name":    ("driver_name",    "'Driver', 'Driver Name', 'DRIVER' column — copy exact name as-is"),
-        "Conductor Name": ("conductor_name", "'Conductor', 'Conductor Name', 'COND' column — copy exact name as-is"),
-        "Scheduled KM":   ("scheduled_km",   "'Scheduled KM', 'SCH KM', 'Sch.KM' column (numeric)"),
-        "Actual KM":      ("actual_km",      "'Actual KM', 'ACT KM', 'Actual' column (numeric)"),
+    split = {
+        "Fuel": tot["Fuel Cost"], "Vehicle Expenses": tot["Vehicle Expenses"],
+        "Other Expense": tot["Other Expense"], f"Driver Salary ({salary_basis})": tot[sal_col],
     }
+    split = {k: v for k, v in split.items() if v > 0}
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    if split:
+        ax.pie(list(split.values()), labels=list(split.keys()), autopct="%1.0f%%",
+               wedgeprops=dict(width=0.45), textprops={"fontsize": 7})
+    ax.set_title("Total expense split", fontsize=10)
+    imgs.append(_png(fig))
 
-    with st.expander("📷 Extract Records from Image (optional)"):
-        st.caption("Agar sheet chaudi hai aur do photos mein aayi hai, dono upload karo.")
+    perkm = pd.DataFrame({
+        "Income/KM": ch["Income"] / km, "Expense/KM": ch["Total Expense"] / km, "Bachat/KM": ch["Bachat"] / km,
+    }).fillna(0)
+    imgs.append(_bars("Per KM: Income / Expense / Bachat (Rs/km)", perkm, ["#2E86AB", "#C0392B", "#27AE60"]))
 
-        st.markdown("**Kya extract karna hai?**")
-        selected_fields = st.pills(
-            "Fields",
-            options=list(FIELD_DEFS.keys()),
-            selection_mode="multi",
-            default=["Income", "Remark"],
-            key=f"extract_fields_{bus_number}",
-            label_visibility="collapsed",
-        )
-        if not selected_fields:
-            st.caption("⚠️ Kam se kam ek field select karo.")
+    pct = (ch["Bachat"] / fp * 100).fillna(0)
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    ax.bar(ch.index.astype(str), pct, color=["#27AE60" if v >= 0 else "#C0392B" for v in pct])
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.set_title("Bachat % of Final Payment", fontsize=10)
+    imgs.append(_png(fig))
+    return imgs
 
-        ai_choice = st.radio(
-            "🤖 AI Model",
-            ["🤖 Claude (Accurate — 2 images ek saath)", "⚡ Groq (Fast — 1 image at a time)"],
-            index=1,
-            horizontal=True,
-            key=f"ai_choice_{bus_number}"
-        )
 
-        img_file_1 = st.file_uploader("Image 1 (Date wali, ya poori image)",
-                                       type=["jpg","jpeg","png","webp"],
-                                       key=f"inc_img1_{bus_number}")
-        img_file_2 = st.file_uploader("Image 2 (optional — baaki columns wali)",
-                                       type=["jpg","jpeg","png","webp"],
-                                       key=f"inc_img2_{bus_number}")
+def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
+                            tot: pd.Series, salary_basis: str, chart_imgs: list = None, insights: list = None,
+                            fuel_basis: str = "Actual") -> bytes:
+    """All Buses ka summary + final table + saare charts ek landscape PDF me."""
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=10)
 
-        if img_file_1 and selected_fields and st.button("🔍 Extract", key=f"inc_extract_{bus_number}"):
-            with st.spinner("Extracting..."):
-                from src.screens.products_manager import (
-                    _extract_data_from_images, _compress_image
-                )
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(0, 9, _safe_pdf_text("All Buses Report"), ln=True, align="C")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.cell(0, 7, _safe_pdf_text(f"{date(2000, month, 1).strftime('%B')} {year}  ({period})"), ln=True, align="C")
+    pdf.ln(3)
 
-                field_bullets = "\n".join(
-                    f"- {FIELD_DEFS[f][0]}: {FIELD_DEFS[f][1]}" for f in selected_fields
-                )
-                json_keys = ", ".join(["date"] + [FIELD_DEFS[f][0] for f in selected_fields])
+    _pdf_kv_section(pdf, "Summary", [
+        ("Total KM", f"{tot['Actual KM']:,.0f}"),
+        ("Total Final Payment", f"Rs {tot['Final Payment']:,.0f}"),
+        ("Total Expense", f"Rs {tot['Total Expense']:,.0f}"),
+        ("Total Bachat", f"Rs {tot['Bachat']:,.0f}"),
+    ])
 
-                always_ignore = {"IPKM", "LF", "OTH.INC", "load factor", "per-km rates"}
-                km_labels = {"Scheduled KM", "Actual KM"}
-                ignore_extra = km_labels - set(selected_fields)
-                ignore_list = ", ".join(sorted(ignore_extra | always_ignore))
+    cols = list(show_df.columns)
+    first_w = 18
+    other_w = (pdf.w - 2 * pdf.l_margin - first_w) / (len(cols) - 1)
+    widths = [first_w] + [other_w] * (len(cols) - 1)
 
-                prompt = (
-                    "This is a vehicle log table with varying column names across different sheets. "
-                    + ("Two images are provided — they show the SAME rows in the SAME order, "
-                       "just different columns of a wide table split across two photos. "
-                       "Merge them row-by-row by position. "
-                       if img_file_2 else "")
-                    + "Extract every row (skip the TOTAL/summary row). "
-                    "For each row extract these fields if matching column exists:\n"
-                    "- date: Convert to YYYY-MM-DD.\n"
-                    f"{field_bullets}\n\n"
-                    f"IGNORE: {ignore_list}. "
-                    + ("CRITICAL for the diesel field: it sits immediately left of the REMARKS "
-                       "column, NOT immediately left of the INCOME column (that position, a few "
-                       "columns further left, holds IPKM then LF — both must be ignored for diesel). "
-                       "Verify by counting from the right edge of the table (REMARKS is rightmost, "
-                       "diesel is one column left of it) rather than from the left. "
-                       if "Diesel" in selected_fields else "")
-                    + "If field not present set null. "
-                    f"Return ONLY JSON array with keys: {json_keys}. "
-                    "No explanation, no markdown."
-                )
+    pdf.set_fill_color(52, 73, 94); pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 7)
+    for col, w in zip(cols, widths):
+        pdf.cell(w, 8, _safe_pdf_text(_PDF_SHORT.get(col, col)), border=1, align="C", fill=True)
+    pdf.ln()
 
-                if "Claude" in ai_choice:
-                    import anthropic, base64, json, re
-                    client = anthropic.Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
-
-                    img1_bytes = _compress_image(img_file_1.read())
-                    b64_1      = base64.standard_b64encode(img1_bytes).decode("utf-8")
-
-                    content = [
-                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_1}},
-                    ]
-                    if img_file_2:
-                        img2_bytes = _compress_image(img_file_2.read())
-                        b64_2      = base64.standard_b64encode(img2_bytes).decode("utf-8")
-                        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_2}})
-
-                    content.append({"type": "text", "text": prompt})
-
-                    try:
-                        msg = client.messages.create(
-                            model="claude-sonnet-4-6",
-                            max_tokens=4000,
-                            messages=[{"role": "user", "content": content}],
-                        )
-                        raw   = re.sub(r"```json|```", "", msg.content[0].text.strip()).strip()
-                        match = re.search(r"\[.*\]", raw, re.DOTALL)
-                        if match:
-                            raw = match.group(0)
-                        result = json.loads(raw)
-                        if not isinstance(result, list):
-                            result = []
-                    except Exception as e:
-                        st.error(f"❌ Claude extract failed: {e}")
-                        result = []
-
-                else:
-                    images = [(img_file_1.read(), img_file_1.type)]
-                    if img_file_2:
-                        images.append((img_file_2.read(), img_file_2.type))
-                    result = _extract_data_from_images(images, prompt)
-
-            if result:
-                rows = []
-                for r in result:
-                    remark_text = str(r.get("remark") or "").strip().upper() if "Remark" in selected_fields else ""
-
-                    is_absent_or_leave = ("ABSENT" in remark_text) or ("LEAVE APPROVED" in remark_text) or ("LEAVE" in remark_text and "APPROV" in remark_text)
-                    status = "On Leave" if is_absent_or_leave else "Present"
-                    is_next = "NEXT" in remark_text and "PERIOD" in remark_text
-
-                    rows.append({
-                        "Date":           pd.to_datetime(r.get("date"), errors="coerce"),
-                        "Status":         status,
-                        "Driver Name":    (r.get("driver_name") or None) if "Driver Name" in selected_fields else None,
-                        "Conductor Name": (r.get("conductor_name") or None) if "Conductor Name" in selected_fields else None,
-                        "Scheduled KM":   (0 if is_absent_or_leave else (r.get("scheduled_km") if "Scheduled KM" in selected_fields else None)),
-                        "Actual KM":      (0 if is_absent_or_leave else (r.get("actual_km") if "Actual KM" in selected_fields else None)),
-                        "Diesel":         r.get("diesel") if "Diesel" in selected_fields else None,
-                        "Diesel KM":      None,
-                        "Income":         r.get("income") if "Income" in selected_fields else None,
-                        "Remark":         "",
-                        "Next":           is_next,
-                    })
-                new_df = pd.DataFrame(rows)
-                new_df = new_df.dropna(subset=["Date"])
-                new_df["Date"] = new_df["Date"].dt.date
-                st.session_state[key] = new_df
-                st.success(f"✅ {len(new_df)} rows extracted — baaki fields bhar ke Save karo")
-                st.rerun()
-            else:
-                st.warning("⚠️ Extraction failed, fill manually.")
-    st.caption(
-        f"ℹ️ **{fuel_label(bus_number)}** yahan bharoge to: nayi date pe seedha add ho "
-        f"jayega; purani date (jisme pehle se data hai) pe **3 options milenge** — "
-        f"Yes Update (purana replace), Add Diesel (naya add), Cancel. **Explicitly '0'** "
-        f"bharoge to us date ki saari existing fills clear ho jaayengi."
-    )
-    st.data_editor(
-        st.session_state[key],
-        num_rows="dynamic",
-        width='stretch',
-        hide_index=True,
-        key=ed_key,
-        column_config={
-            "Date":           st.column_config.DateColumn("Date", default=date.today()),
-            "Status":         st.column_config.SelectboxColumn("Status", options=["Present", "On Leave"], default="Present"),
-            "Driver Name":    st.column_config.SelectboxColumn("Driver Name", options=driver_options),  # dropdown + "Add New Driver" option
-            "Conductor Name": st.column_config.TextColumn("Conductor Name"),
-            "Scheduled KM":   st.column_config.NumberColumn("Scheduled KM", min_value=0, default=scheduled_km),
-            "Actual KM":      st.column_config.NumberColumn("Actual KM", min_value=0, default=scheduled_km),
-            "Diesel":         st.column_config.NumberColumn(f"{fuel_label(bus_number)} (naya fill)", min_value=0.0, step=0.01, format="%.2f"),
-            "Diesel KM":      st.column_config.NumberColumn(f"{fuel_label(bus_number)} KM", min_value=0),
-            "Income":         st.column_config.NumberColumn("Income", min_value=0),
-            "Remark":         st.column_config.TextColumn("Remark"),
-            "Next":           st.column_config.CheckboxColumn("Next", default=False),
-        },
-    )
-
-    editor_state  = st.session_state.get(ed_key, {})
-    edited_df     = _apply_editor_state(st.session_state[key], editor_state)
-    on_leave_mask = edited_df["Status"] == "On Leave"
-    edited_df.loc[on_leave_mask, ["Scheduled KM", "Actual KM", "Income"]] = 0
-
-    # ── When "➕ Add New Driver" is selected, show a free-text input for
-    # that row — the typed value is written straight back into edited_df,
-    # so the save flow doesn't need to know whether it came from the
-    # dropdown or was newly typed. ──
-    for _drv_idx, _drv_row in edited_df.iterrows():
-        if _drv_row.get("Driver Name") == DRIVER_NEW:
-            _typed_driver = st.text_input(
-                f"New driver name — {_drv_row['Date']}",
-                key=f"new_driver_{bus_number}_{_drv_idx}",
-            )
-            if _typed_driver.strip():
-                edited_df.at[_drv_idx, "Driver Name"] = _typed_driver.strip()
-
-    # ── Naye vs purane data ka column-wise compare karo — sirf REAL conflict
-    #    (jaha already koi non-empty value ek alag value se overwrite ho rahi
-    #    ho) pe hi confirmation mango. Agar sirf khaali field bhari ja rahi
-    #    hai (jaise Diesel pehle blank tha), to seedha save ho jaye. ──
-    _COMPARE_COLS = ["Status", "Driver Name", "Conductor Name", "Scheduled KM",
-                     "Actual KM", "Diesel KM", "Income", "Remark", "Next"]
-    _NUMERIC_COMPARE_COLS = {"Scheduled KM", "Actual KM", "Diesel KM", "Income"}
-
-    def _is_empty_val(v) -> bool:
-        if v is None:
-            return True
-        if isinstance(v, float) and pd.isna(v):
-            return True
-        s = str(v).strip().lower()
-        return s in ("", "none", "nan")
-
-    def _values_differ(col: str, old_val, new_val) -> bool:
-        """Column-aware comparison. Numeric columns (Scheduled KM, Actual KM,
-        Diesel KM, Income) number ki tarah compare hote hain — taaki DB se
-        aayi '446.0' (float) aur editor ki '446' (int) SAME maani jayein.
-        Pehle plain str() compare hota tha, jisse same value hone par bhi
-        false conflict dikhta tha (446.0 != 446 as strings). Baaki (text)
-        columns pehle jaisa hi string compare (trimmed) karte hain."""
-        if col in _NUMERIC_COMPARE_COLS:
-            try:
-                return float(old_val) != float(new_val)
-            except (TypeError, ValueError):
-                pass
-        return str(old_val).strip() != str(new_val).strip()
-
-    diesel_confirm_key = f"diesel_confirm_{bus_number}"
-    diesel_pending_key = f"diesel_pending_{bus_number}"
-
-    # ── ✅ Diesel-specific 3-button confirmation — sirf tab dikhta hai jab
-    # kisi date ka Diesel field bhara ho AUR us date ka fuel_fills me pehle
-    # se data ho. Yeh KM/Income wale generic conflict-confirmation (upar)
-    # se bilkul alag/independent hai — dono ek saath bhi dikh sakte hain. ──
-    if st.session_state.get(diesel_confirm_key):
-        pending_diesel = st.session_state.get(diesel_pending_key, [])
-        st.warning(
-            f"⚠️ Neeche di gayi dates ka {fuel_label(bus_number)} data already maujood "
-            f"hai — batao kya karna hai:"
-        )
-        for item in pending_diesel:
-            st.markdown(f"📅 **{item['date']}** — naya entered value: **{item['qty']:.2f} L**")
-
-        dc1, dc2, dc3 = st.columns(3)
-        with dc1:
-            if st.button("✅ Yes, Update", key=f"diesel_yes_{bus_number}", width='stretch'):
-                for item in pending_diesel:
-                    rate_data = get_diesel_rate_payment(bus_number, item["month"], item["period"])
-                    replace_fuel_fill_for_date(bus_number, item["date"], item["qty"], rate_data["rate"])
-                st.session_state.pop(diesel_confirm_key, None)
-                st.session_state.pop(diesel_pending_key, None)
-                st.success(f"✅ {fuel_label(bus_number)} data update ho gaya (purani saari entries replace ho gayi)!")
-                st.rerun()
-        with dc2:
-            if st.button("➕ Add Diesel", key=f"diesel_add_{bus_number}", width='stretch'):
-                for item in pending_diesel:
-                    rate_data = get_diesel_rate_payment(bus_number, item["month"], item["period"])
-                    save_fuel_fill(bus_number, item["date"], item["qty"], rate_data["rate"])
-                st.session_state.pop(diesel_confirm_key, None)
-                st.session_state.pop(diesel_pending_key, None)
-                st.success(f"✅ Naya {fuel_label(bus_number)} fill add ho gaya (purani entries wahi rahengi)!")
-                st.rerun()
-        with dc3:
-            if st.button("❌ Cancel", key=f"diesel_cancel_{bus_number}", width='stretch'):
-                st.session_state.pop(diesel_confirm_key, None)
-                st.session_state.pop(diesel_pending_key, None)
-                st.info(f"{fuel_label(bus_number)} change cancel ho gaya.")
-                st.rerun()
-
-    driver_clash_confirm_key = f"driver_clash_confirm_{bus_number}"
-    driver_clash_pending_key = f"driver_clash_pending_{bus_number}"
-
-    def _perform_save(cleaned_df: pd.DataFrame):
-        """Actual diesel-handling + conflict-check + save logic. Called
-        either directly (no driver clash) or after the user confirms
-        'Save Anyway' on the driver-clash screen."""
-        # ── Diesel/CNG entered here does NOT directly overwrite
-        # vehicle_records.diesel. Three cases:
-        # 1. Empty → nothing happens
-        # 2. Positive value, this date has NO existing fuel_fills data yet
-        #    → a new fill is added directly (no confirmation)
-        # 3. Positive value, this date ALREADY has data → not saved yet,
-        #    a 3-button confirmation (Yes Update / Add Diesel / Cancel)
-        #    appears the next time the page renders
-        # 4. Explicitly 0 → all existing fills for that date are cleared
-        # save_fuel_fill()/clear_fuel_fills_for_date()/replace_fuel_fill_for_date()
-        # internally also sync that date's vehicle_records.diesel total. ──
-        new_fill_count      = 0
-        cleared_date_count  = 0
-        diesel_conflict_pending = []
-
-        diesel_rows = [
-            (idx, row) for idx, row in cleaned_df.iterrows()
-            if row.get("Diesel") is not None and pd.notna(row.get("Diesel"))
-        ]
-        positive_dates = [
-            str(row["Date"]) for _, row in diesel_rows if float(row["Diesel"]) > 0
-        ]
-        already_filled_dates = get_existing_fuel_fill_dates(bus_number, positive_dates)
-
-        for idx, row in diesel_rows:
-            qty = float(row["Diesel"])
-            row_date_str = str(row["Date"])
-            if qty > 0:
-                row_date   = pd.Timestamp(row["Date"])
-                row_period = "1-15" if row_date.day <= 15 else "16-31"
-                if row_date_str in already_filled_dates:
-                    diesel_conflict_pending.append({
-                        "date": row_date_str, "qty": qty,
-                        "month": row_date.month, "period": row_period,
-                    })
-                else:
-                    rate_data = get_diesel_rate_payment(bus_number, row_date.month, row_period)
-                    save_fuel_fill(bus_number, row_date_str, qty, rate_data["rate"])
-                    new_fill_count += 1
-            else:
-                # ✅ explicitly 0 — clear/reset all fills for this date
-                cleared = clear_fuel_fills_for_date(bus_number, row_date_str)
-                if cleared:
-                    cleared_date_count += 1
-            cleaned_df.at[idx, "Diesel"] = None  # ✅ vehicle_records save-path should not touch this
-
-        if diesel_conflict_pending:
-            st.session_state[diesel_pending_key] = diesel_conflict_pending
-            st.session_state[diesel_confirm_key]  = True
-
-        if fetch_key not in st.session_state:
-            st.session_state[fetch_key] = get_vehicle_records(bus_number)
-        fetched_df = st.session_state[fetch_key]
-
-        existing_by_date = {}
-        if not fetched_df.empty:
-            for _, r in fetched_df.iterrows():
-                existing_by_date[str(r["Date"])] = r.to_dict()
-
-        safe_rows, conflict_rows, conflict_old = [], [], {}
-        for _, new_row in cleaned_df.iterrows():
-            date_str = str(new_row["Date"])
-            old_row  = existing_by_date.get(date_str)
-            if old_row is None:
-                safe_rows.append(new_row)
-                continue
-            has_conflict = False
-            for col in _COMPARE_COLS:
-                old_val = old_row.get(col, "")
-                new_val = new_row.get(col, "")
-                if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
-                    has_conflict = True
-                    break
-            if has_conflict:
-                conflict_rows.append(new_row)
-                conflict_old[date_str] = old_row
-            else:
-                safe_rows.append(new_row)  # ✅ only filling empty fields, or value is unchanged — direct save
-
-        if safe_rows:
-            save_vehicle_records(bus_number, pd.DataFrame(safe_rows))
-
-        if conflict_rows:
-            st.session_state[pending_key]              = pd.DataFrame(conflict_rows)
-            st.session_state[f"{pending_key}_old"]      = conflict_old
-            st.session_state[confirm_key]               = True
-            msg_parts = []
-            if safe_rows:
-                msg_parts.append(f"{len(safe_rows)} row(s) saved directly")
-            if new_fill_count:
-                msg_parts.append(f"{new_fill_count} new {fuel_label(bus_number)} fill added")
-            if cleared_date_count:
-                msg_parts.append(f"{cleared_date_count} date(s) {fuel_label(bus_number)} entries cleared")
-            if msg_parts:
-                st.success("✅ " + ", ".join(msg_parts) + ".")
-            if diesel_conflict_pending:
-                st.info(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
+    for i, row in show_df.reset_index(drop=True).iterrows():
+        is_total = row["Bus"] == "TOTAL"
+        pdf.set_font("Helvetica", "B" if is_total else "", 7.5)
+        if is_total:
+            pdf.set_fill_color(255, 243, 208)
+        elif i % 2 == 0:
+            pdf.set_fill_color(245, 245, 245)
         else:
-            msg_parts = ["✅ Saved!"]
-            if new_fill_count:
-                msg_parts.append(f"({new_fill_count} new {fuel_label(bus_number)} fill also added)")
-            if cleared_date_count:
-                msg_parts.append(f"({cleared_date_count} date(s) {fuel_label(bus_number)} entries cleared)")
-            st.success(" ".join(msg_parts))
-            if diesel_conflict_pending:
-                st.info(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
-            st.session_state[reset_key] += 1
-            st.session_state.pop(key, None)
-            st.session_state.pop(ed_key, None)
-            st.session_state.pop(fetch_key, None)
+            pdf.set_fill_color(255, 255, 255)
+        for col, w in zip(cols, widths):
+            v = row[col]
+            txt = str(v) if col == "Bus" else f"{v:,.0f}"
+            if col == "Bachat" and v < 0:
+                pdf.set_text_color(200, 0, 0)
+            else:
+                pdf.set_text_color(0, 0, 0)
+            pdf.cell(w, 7, _safe_pdf_text(txt), border=1, align="C", fill=True)
+        pdf.ln()
+
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "", 8)
+    pdf.cell(0, 6, _safe_pdf_text(
+        f"Bachat = Final Payment - Total Expense (Fuel [{fuel_basis}] + Vehicle Exp + Other Exp + Driver Salary [{salary_basis}])"
+    ), ln=True)
+
+    if chart_imgs:
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(139, 58, 58)
+        pdf.cell(0, 8, "Charts", ln=True)
+        pdf.set_text_color(0, 0, 0)
+        gap = 6
+        note_h = 14
+        cw = (pdf.w - 2 * pdf.l_margin - gap) / 2
+        chh = cw * 0.5
+        y = pdf.get_y() + 2
+        for i, img in enumerate(chart_imgs):
+            col = i % 2
+            if col == 0:
+                if i > 0:
+                    y += chh + note_h + 3
+                if y + chh + note_h > pdf.h - 10:
+                    pdf.add_page()
+                    y = pdf.t_margin
+            x = pdf.l_margin + col * (cw + gap)
+            pdf.image(io.BytesIO(img), x=x, y=y, w=cw)
+            if insights and i < len(insights):
+                pdf.set_xy(x, y + chh + 0.5)
+                pdf.set_font("Helvetica", "I", 7)
+                pdf.multi_cell(cw, 3.5, _safe_pdf_text(insights[i]))
+    return bytes(pdf.output())
+
+
+def _all_buses_view(accessible):
+    c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
+    with c1:
+        year = year_selectbox(key="brall_year")
+    with c2:
+        month = st.selectbox(
+            "Month", options=list(range(1, 13)), index=date.today().month - 1,
+            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="brall_month",
+        )
+    with c3:
+        period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="brall_period")
+    with c4:
+        st.markdown("<br>", unsafe_allow_html=True)
+        load = st.button("🔄 Load All", key="brall_load", type="primary", width='stretch')
+
+    # ✅ Expected fuel ke liye data-driven average (Single Bus page wale checkbox jaisa)
+    use_dd = st.checkbox("📊 Expected fuel ke liye data-driven average use karo", value=False, key="brall_dd")
+
+    if load:
+        # naya load -> purane edits reset
+        st.session_state["brall_ver"] = st.session_state.get("brall_ver", 0) + 1
+    ver = st.session_state.get("brall_ver", 0)
+
+    start, end = _get_date_range(year, month, period)
+    from_date, to_date = str(start.date()), str(end.date())
+    rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
+    # ✅ br_all4: payment ab Vehicle Records jaisa (daily-split tax + shortfall). date.today() key me hai
+    # kyunki chal rahe period ka tax roz badalta hai.
+    ckey = f"br_all4_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}_{use_dd}_{date.today()}"
+
+    # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
+    if load or ckey not in st.session_state:
+        rows, skipped = [], []
+        rate_cache = {}
+        with st.spinner("Saari buses ka data load ho raha hai..."):
+            for bus in accessible:
+                vr, fills, exp, sal = _retry(_period_frames, bus, year, month, period, from_date, to_date)
+                if vr.empty:
+                    # Record hi nahi hai to skip — warna fixed tax/deduction minus karke galat loss dikha deta
+                    skipped.append(bus)
+                    continue
+                all_vr = _retry(get_vehicle_records, bus)   # ✅ 80%/85% shortfall poore month ke records se
+                m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache,
+                                            year=year, month=month, period=period, all_vr=all_vr)
+                rows.append({
+                    "Bus": bus,
+                    "Present Days": m["present_days"],
+                    "Actual KM": round(m["actual_km"]),
+                    "Income": round(m["income"]),
+                    "Final Payment": round(m["final_payment"]),
+                    "Fuel Cost": round(m["diesel_cost"]),
+                    "Fuel Cost (Expected)": round(_expected_fuel_for_bus(bus, m, from_date, to_date, use_dd)),
+                    "Vehicle Expenses": round(m["expenses"]),
+                    "Other Expense": 0,
+                    "Driver Salary (Expected)": round(m["expected_salary"]),
+                    "Driver Salary (Paid)": round(m["salary_paid"]),
+                })
+        st.session_state[ckey] = (pd.DataFrame(rows), skipped)
+
+    computed, skipped = st.session_state[ckey]
+    if computed.empty:
+        st.info("📭 Is period me kisi bhi bus ka record nahi mila.")
+        return
+
+    # ── 💾 DB me saved edits (bus_report_adjustments) — calculated values ke upar override ──
+    skey = f"{ckey}_saved"
+    if load or skey not in st.session_state:
+        try:
+            st.session_state[skey] = _retry(get_bus_report_adjustments, year, month, period)
+        except Exception as e:
+            st.session_state[skey] = {}
+            st.warning(f"Saved edits load nahi hue (table / RLS policy check karo): {e}")
+    saved = st.session_state[skey]
+
+    base = computed.copy()
+    base[_EDIT_COLS + ["Fuel Cost (Expected)"]] = base[_EDIT_COLS + ["Fuel Cost (Expected)"]].astype(float)
+    for bus, vals in saved.items():
+        mask = base["Bus"] == bus
+        for dbc, col in _ADJ_MAP.items():
+            if dbc in vals:
+                base.loc[mask, col] = vals[dbc]
+
+    msg = st.session_state.pop("brall_msg", None)
+    if msg:
+        st.success(msg)
+
+    # ── Fuel aur Driver Salary ke liye alag-alag radio ──
+    r1, r2 = st.columns(2)
+    with r1:
+        fuel_basis = st.radio("Bachat me fuel kaunsa count ho?", ["Expected", "Actual"],
+                              horizontal=True, key="brall_fuelbasis")
+    with r2:
+        salary_basis = st.radio("Bachat me driver salary kaunsi count ho?", ["Expected", "Paid"],
+                                horizontal=True, key="brall_salbasis")
+    sal_col = f"Driver Salary ({salary_basis})"
+
+    st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
+    cards = st.container()   # cards neeche edit hone ke baad fill honge
+
+    # ── ✏️ Editable kharche ──
+    st.markdown("#### ✏️ Kharche edit karo")
+    st.caption("Fuel, Vehicle Expenses, Other Expense aur Driver Salary cells edit karo — summary, final table, "
+               "charts aur PDF sab isi ke hisaab se update honge. Permanent rakhne ke liye 💾 Save edits dabao. "
+               "(Vehicle Expenses me installment/insurance jaise recurring kharche apne periods me baante hue hain.) "
+               "Fuel (Exp) sirf dekhne ke liye hai — fuel radio 'Expected' ho to bachat me wahi count hota hai, "
+               "'Actual' ho to editable Fuel cell count hota hai.")
+    if saved:
+        st.caption(
+            f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}. Saved row ki values calculated values ko "
+            f"override karti hain — kisi bus ka asli expense/salary bhar diya ho aur yahan apne aap change na ho, "
+            f"to us row ka **↩️ Reset** tick karke **'Tick kiye rows reset'** dabao (us bus ke saved edits hat jayenge, "
+            f"calculated values wapas). Reset se page ke unsaved edits bhi undo ho jaate hain, to pehle Save kar lo."
+        )
+    btn_row = st.container()
+
+    # 💾 = is bus ka saved edit laga hua hai; ↩️ Reset = tick karke us row ke edits hatao
+    # (base me "Fuel Cost (Expected)" pehle se "Fuel Cost" ke theek baad hai)
+    editor_in = base.copy()
+    editor_in.insert(1, "Saved", ["💾" if b in saved else "" for b in editor_in["Bus"]])
+    editor_in["Reset"] = False
+    _editor_cfg = {c: st.column_config.NumberColumn(_PDF_SHORT.get(c, c), min_value=0, step=100, format="%d", width="small")
+                   for c in _EDIT_COLS}
+    for _c in ("Present Days", "Actual KM", "Income", "Final Payment", "Fuel Cost (Expected)"):   # disabled columns — sirf chhota label
+        _editor_cfg[_c] = st.column_config.NumberColumn(_PDF_SHORT.get(_c, _c), format="%d", width="small")
+    _editor_cfg["Saved"] = st.column_config.TextColumn("Saved", width="small")
+    _editor_cfg["Reset"] = st.column_config.CheckboxColumn(
+        "↩️ Reset", width="small", help="Tick karke 'Tick kiye rows reset' dabao — us bus ke saved edits hat ke calculated values wapas aa jayengi",
+    )
+    edited = st.data_editor(
+        editor_in, hide_index=True, width='stretch', key=f"brall_editor_{ckey}_{ver}",
+        disabled=[c for c in editor_in.columns if c not in _EDIT_COLS + ["Reset"]],
+        column_config=_editor_cfg,
+    )
+    reset_buses = [b for b, r in zip(edited["Bus"], edited["Reset"]) if r is True or r == True]
+
+    df = edited.drop(columns=["Saved", "Reset"]).copy()
+    for c in _EDIT_COLS + ["Fuel Cost (Expected)"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    fuel_actual = df.set_index("Bus")["Fuel Cost"].copy()      # save ke liye asli (edited) fuel
+    if fuel_basis == "Expected":
+        df["Fuel Cost"] = df["Fuel Cost (Expected)"]
+    df = df.drop(columns=["Fuel Cost (Expected)"])
+    df["Total Expense"] = df["Fuel Cost"] + df["Vehicle Expenses"] + df["Other Expense"] + df[sal_col]
+    df["Bachat"] = df["Final Payment"] - df["Total Expense"]
+    # ✅ Pay-Fuel = Final Payment − Fuel Cost (Fuel Cost ke theek baad wala column)
+    df.insert(df.columns.get_loc("Fuel Cost") + 1, "Payment - Fuel", df["Final Payment"] - df["Fuel Cost"])
+    tot = df.drop(columns=["Bus"]).sum()
+
+    with btn_row:
+        bb1, bb2, bb3, bb4 = st.columns(4)
+        save_clicked = bb1.button("💾 Save edits", key="brall_save", type="primary", width='stretch')
+        undo_clicked = bb2.button("↩️ Undo (unsaved)", key="brall_undo", width='stretch')
+        reset_clicked = bb3.button("↩️ Tick kiye rows reset", key="brall_reset_rows", width='stretch',
+                                   disabled=not reset_buses)
+        del_clicked = bb4.button("🗑️ Saare saved edits hatao", key="brall_del", width='stretch', disabled=not saved)
+
+    if undo_clicked:
+        st.session_state["brall_ver"] = ver + 1
+        st.rerun()
+
+    if reset_clicked:
+        # tick kiye hue buses ke saved edits DB se hatao -> calculated values wapas
+        to_del = [b for b in reset_buses if b in saved]
+        try:
+            if to_del:
+                _retry(delete_bus_report_adjustments, year, month, period, to_del)
+        except Exception as e:
+            st.error(f"❌ Reset nahi hua: {e}")
+        else:
+            st.session_state[skey] = {b: v for b, v in saved.items() if b not in reset_buses}
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = f"↩️ {', '.join(reset_buses)} — calculated values wapas aa gayi."
             st.rerun()
 
-    if st.session_state.get(driver_clash_confirm_key):
-        # ── Driver clash confirmation screen — behaves like the other
-        # conflict-confirmation flows: save is PAUSED, the clash is shown
-        # clearly, and the user must explicitly choose to proceed or cancel. ──
-        pending_clash_df = st.session_state.get(driver_clash_pending_key)
-        clash_rows        = st.session_state.get(f"{driver_clash_pending_key}_clashes", [])
-
-        st.warning("⚠️ Driver clash found — review before saving:")
-        for c in clash_rows:
-            st.markdown(
-                f"📅 **{c['Date']}** — Driver **{c['Driver']}** is already on "
-                f"vehicle **{c['Also Present on']}** on this date."
+    if save_clicked:
+        # sirf wahi buses save hongi jinke values calculated values se alag hain
+        comp_i = computed.set_index("Bus")[_EDIT_COLS].astype(float)
+        ed_i = df.set_index("Bus")[_EDIT_COLS].astype(float)
+        ed_i["Fuel Cost"] = fuel_actual          # Expected mode me expected value galti se save na ho
+        changed = ((ed_i - comp_i).abs() > 0.5).any(axis=1).values
+        changed_buses = list(ed_i.index[changed])
+        rows = [{"bus_number": bus, **{dbc: float(ed_i.loc[bus, col]) for dbc, col in _ADJ_MAP.items()}}
+                for bus in changed_buses]
+        stale = [b for b in saved if b not in changed_buses]   # wapas calculated jaisa kar diya -> saved row hatao
+        try:
+            if rows:
+                _retry(save_bus_report_adjustments, year, month, period, rows)
+            if stale:
+                _retry(delete_bus_report_adjustments, year, month, period, stale)
+        except Exception as e:
+            st.error(f"❌ Save nahi hua: {e}")
+        else:
+            st.session_state[skey] = {
+                r["bus_number"]: {k: v for k, v in r.items() if k != "bus_number"} for r in rows
+            }
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = (
+                f"✅ {len(rows)} bus ke edits save ho gaye." if rows
+                else "ℹ️ Calculated values se koi change nahi hai (saved edits hata diye)."
             )
-        _render_html_table(pd.DataFrame(clash_rows))
+            st.rerun()
 
-        cc1, cc2 = st.columns(2)
+    if del_clicked:
+        try:
+            _retry(delete_bus_report_adjustments, year, month, period, list(saved.keys()))
+        except Exception as e:
+            st.error(f"❌ Delete nahi hua: {e}")
+        else:
+            st.session_state[skey] = {}
+            st.session_state["brall_ver"] = ver + 1
+            st.session_state["brall_msg"] = "🗑️ Saved edits hata diye — calculated values wapas aa gayi."
+            st.rerun()
+
+    # ── Cards (edits ke baad ke totals) ──
+    with cards:
+        a, b, c, d = st.columns(4)
+        with a:
+            _metric_card("🛣️ Total KM", f"{tot['Actual KM']:,.0f}", sublabel=f"{len(df)} buses")
+        with b:
+            _metric_card("💰 Total Final Payment", f"₹{tot['Final Payment']:,.0f}", sublabel=f"Income ₹{tot['Income']:,.0f}")
+        with c:
+            _metric_card("🧾 Total Expense", f"₹{tot['Total Expense']:,.0f}",
+                         sublabel=f"Fuel ({fuel_basis}) ₹{tot['Fuel Cost']:,.0f} · Other ₹{tot['Vehicle Expenses'] + tot['Other Expense']:,.0f}")
+        with d:
+            _metric_card("✅ Total Bachat", f"₹{tot['Bachat']:,.0f}",
+                         sublabel=f"Driver salary ({salary_basis}) ₹{tot[sal_col]:,.0f}")
+
+    # ── 📋 Final table (Vehicle Records jaisa gradient-header style) ──
+    st.markdown("#### 📋 Final Table")
+    show = _with_total_row(df)
+    _render_html_table(_fmt_num_table(show).rename(columns=_PDF_SHORT), compact=True)
+
+    # ── 🚌 Bus-wise per KM / per day cards (har bus ki condition) ──
+    _bus_condition_cards(df, sal_col, salary_basis, tot, fuel_basis)
+
+    # ── 📈 Charts ──
+    st.markdown("#### 📈 Charts")
+    ch = df.set_index("Bus")
+    insights = _chart_insights(ch, sal_col, salary_basis, tot)
+    km = ch["Actual KM"].where(ch["Actual KM"] > 0)
+    fp = ch["Final Payment"].where(ch["Final Payment"] > 0)
+
+    g1, g2 = st.columns(2)
+    with g1:
+        st.markdown("**Payment vs Expense vs Bachat**")
+        st.bar_chart(ch[["Final Payment", "Total Expense", "Bachat"]], stack=False)
+        st.caption(insights[0])
+    with g2:
+        st.markdown("**Expense breakdown (bus-wise)**")
+        st.bar_chart(ch[["Fuel Cost", "Vehicle Expenses", "Other Expense", sal_col]])
+        st.caption(insights[1])
+
+    g3, g4 = st.columns(2)
+    with g3:
+        st.markdown("**Bachat (bus-wise)**")
+        st.bar_chart(ch[["Bachat"]])
+        st.caption(insights[2])
+    with g4:
+        st.markdown("**Total expense split**")
+        split = pd.DataFrame({
+            "Category": ["Fuel", "Vehicle Expenses", "Other Expense", f"Driver Salary ({salary_basis})"],
+            "Amount": [tot["Fuel Cost"], tot["Vehicle Expenses"], tot["Other Expense"], tot[sal_col]],
+        })
+        split = split[split["Amount"] > 0]
+        if split.empty:
+            st.caption("Koi expense nahi hai.")
+        else:
+            donut = alt.Chart(split).mark_arc(innerRadius=60).encode(
+                theta="Amount:Q", color=alt.Color("Category:N"), tooltip=["Category", "Amount"],
+            )
+            st.altair_chart(donut, width='stretch')
+            st.caption(insights[3])
+
+    g5, g6 = st.columns(2)
+    with g5:
+        st.markdown("**Per KM: Income / Expense / Bachat (₹/km)**")
+        perkm = pd.DataFrame({
+            "Income/KM": ch["Income"] / km,
+            "Expense/KM": ch["Total Expense"] / km,
+            "Bachat/KM": ch["Bachat"] / km,
+        }).fillna(0).round(2)
+        st.bar_chart(perkm, stack=False)
+        st.caption(insights[4])
+    with g6:
+        st.markdown("**Bachat % of Final Payment**")
+        st.bar_chart(pd.DataFrame({"Bachat %": (ch["Bachat"] / fp * 100)}).fillna(0).round(1))
+        st.caption(insights[5])
+
+    # ── 📊 Ratio & per-KM / per-day charts ──
+    _extra_charts(df, sal_col, salary_basis, fuel_basis)
+
+    # ── 🧩 Combined + advanced chart types (combo, bubble, heatmap, waterfall, donut...) ──
+    _combined_charts(df, sal_col, salary_basis, fuel_basis, tot)
+
+    # ── Best / worst bus ──
+    best, worst = df.loc[df["Bachat"].idxmax()], df.loc[df["Bachat"].idxmin()]
+    st.success(f"🏆 Sabse zyada bachat: {best['Bus']} (₹{best['Bachat']:,.0f})")
+    if worst["Bachat"] < 0:
+        st.error(f"⚠️ Loss me: {worst['Bus']} (₹{worst['Bachat']:,.0f})")
+    if skipped:
+        st.caption(f"Is period me record nahi mila: {', '.join(skipped)}")
+
+    # ── 📥 Downloads (sabse last me) ──
+    st.markdown("<br>", unsafe_allow_html=True)
+    fname = f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}"
+    chart_imgs = _build_chart_images(ch, sal_col, salary_basis, tot)
+    if not chart_imgs:
+        st.caption("⚠️ PDF me charts ke liye requirements.txt me `matplotlib` add karo.")
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button(
+            "📥 Download PDF (summary + table + charts)",
+            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs, insights, fuel_basis),
+            file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
+        )
+    with dl2:
+        st.download_button(
+            "📥 Download CSV", show.to_csv(index=False).encode("utf-8"),
+            file_name=f"{fname}.csv", mime="text/csv", key="brall_csv", width='stretch',
+        )
+
+
+def bus_report_view():
+    _page_style()
+
+    top_l, top_r = st.columns([5, 1])
+    with top_l:
+        st.markdown("### 🚌 Bus Report")
+    with top_r:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("🏠 Home", key="br_home_btn", width='stretch'):
+            st.session_state['login_state'] = None
+            st.rerun()
+
+    accessible = get_accessible_vehicles()
+    if not accessible:
+        st.info("Koi accessible vehicle nahi mila.")
+        return
+
+    # ── ✅ NEW: Single Bus report ya All Buses overview ──
+    mode = st.radio("View", ["🚌 Single Bus", "📊 All Buses"], horizontal=True, key="br_mode")
+    if mode == "📊 All Buses":
+        _all_buses_view(accessible)
+        return
+
+    bus_number = st.selectbox("Bus chuno", options=accessible, key="br_bus")
+
+    # ══════════════════════════════════════════════
+    # ⛽ Fuel Avg Config — bus chuno ke neeche hi.
+    # Har vehicle ke liye alag CNG (km/kg) / Diesel (km/L)
+    # AVERAGE save hota hai (mileage, ₹/km nahi). "Expected
+    # Fuel Cost" line isi avg se calculate hogi:
+    #     (Actual KM ÷ Avg) × fuel price
+    # Default: CNG 5, Diesel 5.5. DB column names wahi
+    # (cng_rate / diesel_rate) — sirf meaning km/L ho gayi.
+    # ══════════════════════════════════════════════
+    fuel_rate = get_vehicle_fuel_rate(bus_number)
+    fr1, fr2, fr3 = st.columns([2, 2, 1])
+    with fr1:
+        cng_rate_input = st.number_input(
+            "CNG Avg (km/kg)", min_value=0.1, step=0.1,
+            value=max(0.1, float(fuel_rate.get("cng_rate", 5.0))), key=f"br_cngrate_{bus_number}",
+        )
+    with fr2:
+        diesel_rate_input = st.number_input(
+            "Diesel Avg (km/L)", min_value=0.1, step=0.1,
+            value=max(0.1, float(fuel_rate.get("diesel_rate", 5.5))), key=f"br_dieselrate_{bus_number}",
+        )
+    with fr3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("💾 Save Avg", key=f"br_save_rate_{bus_number}", width='stretch'):
+            save_vehicle_fuel_rate(bus_number, cng_rate_input, diesel_rate_input)
+            st.success("✅ Avg saved!")
+            st.rerun()
+
+    # ── ✅ NEW — Data-driven mileage toggle. Off rehne par sab kuch bilkul
+    # pehle jaisa hi (manual avg jo upar set kiya). On karne par, actual_km
+    # se reconstruct kiye gaye fill-interval-KM se ek outlier-robust,
+    # KM-weighted average nikalta hai, aur "Expected Diesel Cost" line
+    # usi ko use karti hai — koi extra manual field (jaise Diesel KM)
+    # ki zaroorat nahi. ──
+    use_data_driven = st.checkbox(
+        "📊 Use data-driven average (recommended)", value=False,
+        key=f"br_datadriven_{bus_number}",
+        help="Manual number ki jagah, actual KM aur fill-history se nikala hua outlier-robust average use karega.",
+    )
+
+    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
+    with col_year:
+        year = year_selectbox(key="br_year")
+    with col1:
+        br_month = st.selectbox(
+            "Month", options=list(range(1, 13)), index=date.today().month - 1,
+            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="br_month",
+        )
+    with col2:
+        br_period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="br_period")
+    with col3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        load = st.button("🔄 Load Report", key="br_load", type='primary', width='stretch')
+
+    start, end = _get_date_range(year, br_month, br_period)
+    from_date, to_date = str(start.date()), str(end.date())
+
+    st.markdown("---")
+
+    # ══════════════════════════════════════════════
+    # 📋 Vehicle Info & Compliance — collapsed dropdown
+    # (expander) me. Fields ki keys bus_number ke saath
+    # unique hain (br_owner_<bus>, etc.) — isse jab bus
+    # switch hota hai to Streamlit purani bus ki cached
+    # widget value dikhana band kar deta hai aur naye bus
+    # ke liye saved value (ya khali, agar save hi nahi hai)
+    # dikhata hai, kisi doosre bus ki nahi. ──
+    # ══════════════════════════════════════════════
+    comp = get_vehicle_compliance(bus_number)
+
+    def _default_date(key):
+        return pd.to_datetime(comp[key]).date() if comp.get(key) else date.today()
+
+    with st.expander("📋 Vehicle Info & Compliance — edit karne ke liye kholo", expanded=False):
+        cc1, cc2, cc3 = st.columns(3)
         with cc1:
-            if st.button("✅ Save Anyway", key=f"clash_save_{bus_number}", width='stretch'):
-                for k in [driver_clash_confirm_key, f"{driver_clash_pending_key}_clashes"]:
-                    st.session_state.pop(k, None)
-                _perform_save(pending_clash_df)
+            owner_name = st.text_input("Owner Name", value=comp.get("owner_name") or "", key=f"br_owner_{bus_number}")
+            route_name = st.text_input("Route Name", value=comp.get("route_name") or "", key=f"br_route_{bus_number}")
         with cc2:
-            if st.button("❌ Cancel", key=f"clash_cancel_{bus_number}", width='stretch'):
-                for k in [driver_clash_confirm_key, driver_clash_pending_key, f"{driver_clash_pending_key}_clashes"]:
-                    st.session_state.pop(k, None)
-                st.info("Save cancelled.")
-                st.rerun()
-    elif st.session_state.get(confirm_key):
-        conflict_df = st.session_state.get(pending_key)
-        old_lookup  = st.session_state.get(f"{pending_key}_old", {})
+            capacity = st.number_input("Capacity", min_value=0, value=int(comp.get("capacity") or 0), key=f"br_capacity_{bus_number}")
+            registration_date = st.date_input("Registration Date", value=_default_date("registration_date"), key=f"br_reg_date_{bus_number}")
+        with cc3:
+            insurance_validity = st.date_input("Insurance Validity", value=_default_date("insurance_validity"), key=f"br_insurance_{bus_number}")
+            fitness_validity   = st.date_input("Fitness Validity",   value=_default_date("fitness_validity"),   key=f"br_fitness_{bus_number}")
 
-        st.warning("⚠️ Neeche di gayi dates ki kuch values already bhari hui hain aur alag value se badal rahi hain — pehle compare kar lo:")
-        # ✅ Poore conflict_df me se kaunse fields me actually conflict hai,
-        # yeh collect karo — sirf unhi ke buttons dikhenge neeche (jaise sirf
-        # KM change hua ho to Driver/Conductor button dikhega hi nahi).
-        conflicting_fields = set()
-        for _, new_row in conflict_df.iterrows():
-            date_str = str(new_row["Date"])
-            old_row  = old_lookup.get(date_str, {})
-            diff_rows = []
-            for col in _COMPARE_COLS:
-                old_val = old_row.get(col, "")
-                new_val = new_row.get(col, "")
-                if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
-                    diff_rows.append({"Field": col, "Old Value": old_val, "New Value": new_val})
-                    conflicting_fields.add(col)
-            st.markdown(f"**📅 {date_str}**")
-            if diff_rows:
-                _render_html_table(pd.DataFrame(diff_rows))
-            else:
-                st.caption("(koi conflicting field nahi mila)")
+        cc4, cc5 = st.columns(2)
+        with cc4:
+            pollution_validity = st.date_input("Pollution (PUC) Validity", value=_default_date("pollution_validity"), key=f"br_pollution_{bus_number}")
+        with cc5:
+            road_tax_validity   = st.date_input("Road Tax Validity",        value=_default_date("road_tax_validity"),   key=f"br_roadtax_{bus_number}")
 
-        show_driver_btn    = "Driver Name" in conflicting_fields
-        show_conductor_btn = "Conductor Name" in conflicting_fields
-        show_sched_km_btn  = "Scheduled KM" in conflicting_fields
-        show_actual_km_btn = "Actual KM" in conflicting_fields
-        show_income_btn    = "Income" in conflicting_fields
-
-        btn_specs = []
-        if show_driver_btn:
-            btn_specs.append(("🧑‍✈️ Sirf Driver", f"upd_driver_{bus_number}", ["driver_name"], "✅ Sirf Driver Name update hua — baaki fields purane hi rahe!"))
-        if show_conductor_btn:
-            btn_specs.append(("🎫 Sirf Conductor", f"upd_conductor_{bus_number}", ["conductor_name"], "✅ Sirf Conductor Name update hua — baaki fields purane hi rahe!"))
-        if show_sched_km_btn:
-            btn_specs.append(("📏 Sirf Scheduled KM", f"upd_sched_km_{bus_number}", ["scheduled_km"], "✅ Sirf Scheduled KM update hua — baaki fields purane hi rahe!"))
-        if show_actual_km_btn:
-            btn_specs.append(("🛣️ Sirf Actual KM", f"upd_actual_km_{bus_number}", ["actual_km"], "✅ Sirf Actual KM update hua — baaki fields purane hi rahe!"))
-        if show_income_btn:
-            btn_specs.append(("💰 Sirf Income", f"upd_income_{bus_number}", ["income"], "✅ Sirf Income update hua — baaki fields purane hi rahe!"))
-
-        n_btns = len(btn_specs) + 2  # +2 for Sab Update aur Cancel
-        cols = st.columns(n_btns)
-        for i, (label, btn_key, fields, success_msg) in enumerate(btn_specs):
-            with cols[i]:
-                if st.button(label, key=btn_key, width='stretch'):
-                    save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
-                    st.success(success_msg)
-                    st.session_state[reset_key] += 1
-                    for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
-                        st.session_state.pop(k, None)
-                    st.rerun()
-        with cols[len(btn_specs)]:
-            if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
-                save_vehicle_records(bus_number, conflict_df)
-                st.success("✅ Saari fields update ho gayi!")
-                st.session_state[reset_key] += 1
-                for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
-                    st.session_state.pop(k, None)
-                st.rerun()
-        with cols[len(btn_specs) + 1]:
-            if st.button("❌ Cancel", key=f"no_{bus_number}", width='stretch'):
-                for k in [confirm_key, pending_key, f"{pending_key}_old"]:
-                    st.session_state.pop(k, None)
-                st.rerun()
-    else:
-        if st.button("💾 Save Changes", key=f"save_{bus_number}", width='stretch'):
-            cleaned_df = edited_df[edited_df["Date"].notna()].copy()
-            if cleaned_df.empty:
-                st.warning("⚠️ No valid rows to save.")
-                return
-
-            # ── Cross-vehicle driver clash check — if the same driver name
-            # is already 'Present' on a DIFFERENT vehicle on the same date,
-            # PAUSE the save (same pattern as the other conflict-confirmation
-            # flows above) and show a clear clash screen instead of saving
-            # right away. ──
-            clashes = []
-            for _, crow in cleaned_df.iterrows():
-                if crow.get("Status") == "Present" and crow.get("Driver Name"):
-                    clash_bus = check_driver_clash(crow["Driver Name"], str(crow["Date"]), bus_number)
-                    if clash_bus:
-                        clashes.append({
-                            "Date": crow["Date"], "Driver": crow["Driver Name"], "Also Present on": clash_bus,
-                        })
-
-            if clashes:
-                st.session_state[driver_clash_pending_key] = cleaned_df
-                st.session_state[f"{driver_clash_pending_key}_clashes"] = clashes
-                st.session_state[driver_clash_confirm_key] = True
-                st.rerun()
-            else:
-                _perform_save(cleaned_df)
-
-    st.markdown("### Saved Records 📋")
-
-    # ── Delete row by date ──
-    with st.expander("🗑️ Delete a record by date"):
-        del_date = st.date_input(
-            "Select date to delete", value=None, format="DD-MM-YYYY",
-            key=f"del_date_{bus_number}",
-        )
-        if st.button("Delete this record", key=f"del_btn_{bus_number}"):
-            if del_date is None:
-                st.warning("⚠️ Pehle ek date chuno.")
-            else:
-                delete_vehicle_record(bus_number, str(del_date))
-                st.success(f"✅ Deleted record for {del_date}")
-                st.session_state.pop(fetch_key, None)
-                st.rerun()
-
-    if fetch_key not in st.session_state:
-        st.session_state[fetch_key] = get_vehicle_records(bus_number)
-    fetched_df = st.session_state[fetch_key]
-
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        year = year_selectbox(key=f"year_{bus_number}")
-    with col1:
-        month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
-                             format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"month_{bus_number}")
-    with col2:
-        default_half = "1-15" if date.today().day <= 15 else "16-31"
-        half = st.radio("Period", ["1-15", "16-31", "01-31"], index=0 if default_half == "1-15" else 1,
-                        horizontal=True, key=f"half_{bus_number}")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Load", key=f"refresh_{bus_number}", width='stretch'):
-            st.session_state.pop(fetch_key, None)
+        if st.button("💾 Save Vehicle Info", key=f"br_save_compliance_{bus_number}"):
+            save_vehicle_compliance(
+                bus_number,
+                owner_name=owner_name, route_name=route_name, capacity=capacity,
+                registration_date=str(registration_date),
+                insurance_validity=str(insurance_validity),
+                fitness_validity=str(fitness_validity),
+                pollution_validity=str(pollution_validity),
+                road_tax_validity=str(road_tax_validity),
+            )
+            st.success("✅ Vehicle info saved!")
             st.rerun()
 
-    if not fetched_df.empty:
-        display_df = fetched_df.copy()
-        display_df["Date"] = pd.to_datetime(display_df["Date"])
-        if "Next" not in display_df.columns:
-            display_df["Next"] = False
-        start, end           = _get_date_range(year, month, half)
-        display_df           = display_df[_period_mask(display_df, year, month, half)].copy()
-        # ✅ har row ka asli (effective) half — 01-31 me payment har half ke hisaab se alag nikalta hai
-        row_half             = pd.Series([_eff_half(_d, bool(_n)) for _d, _n in zip(display_df["Date"], display_df["Next"])],
-                                         index=display_df.index, dtype=object)
-        display_df["Date"]   = display_df["Date"].dt.strftime("%Y-%m-%d")
-        if "Diesel KM" not in display_df.columns:
-            display_df["Diesel KM"] = 0
-        # ✅ Avg: Diesel KM bhara ho to Diesel KM ÷ Diesel, warna Actual KM ÷ Diesel (combined groups neeche override)
-        display_df["Avg"] = [
-            _avg_value(_dsl, _dkm, _akm)
-            for _dsl, _dkm, _akm in zip(display_df["Diesel"], display_df["Diesel KM"], display_df["Actual KM"])
-        ]
-        for col, default in [("Income", 0), ("Remark", "")]:
-            if col not in display_df.columns:
-                display_df[col] = default
-        display_df = display_df[["Date", "Status", "Driver Name", "Conductor Name",
-                                  "Scheduled KM", "Actual KM", "Diesel", "Diesel KM",
-                                  "Avg", "Income", "Remark", "Next"]]
+    # ── Validity Status: dropdown ke bahar hi rahega, taaki band
+    # hone par bhi expiry warnings turant dikhti rahen ──
+    st.markdown("**Validity Status:**")
+    vc1, vc2, vc3, vc4 = st.columns(4)
+    with vc1:
+        _validity_status("Insurance", comp.get("insurance_validity"))
+    with vc2:
+        _validity_status("Fitness", comp.get("fitness_validity"))
+    with vc3:
+        _validity_status("Pollution (PUC)", comp.get("pollution_validity"))
+    with vc4:
+        _validity_status("Road Tax", comp.get("road_tax_validity"))
 
-        # ── ✅ LF (Load Factor) — Income ke baad wala column. Har row ke liye
-        # (Income ÷ Actual KM) ÷ 0.676; jis din bus nahi chali / income 0 ho,
-        # khali. Combined groups ka LF neeche active_groups ke baad group-total
-        # se override hota hai. ──
-        display_df.insert(
-            display_df.columns.get_loc("Income") + 1, "LF",
-            [_load_factor(_inc, _km) for _inc, _km in zip(display_df["Income"], display_df["Actual KM"])],
-        )
+    st.markdown("---")
 
-        # ── ✅ Split-duty override — jis date ka split-duty entry hai, uska
-        # Driver Name / Conductor Name column yahan grid mein khud "Naam1
-        # (KM1) / Naam2 (KM2)" format mein dikhega, seedha DB se — manual
-        # "A / B" type karne ki zaroorat nahi. ──
-        _splits_for_grid = get_duty_splits(bus_number, display_df["Date"].tolist())
-        if not _splits_for_grid.empty:
-            _split_lookup = {str(r["Date"]): r for _, r in _splits_for_grid.iterrows()}
+    # ── Period ka data fetch (cached) ──
+    rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
+    report_key = f"br_report_v5_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v5: expenses se fuel category hata di — purana cache na dikhe
+    if load or report_key not in st.session_state:
+        vr = _get_vehicle_records_for_period(bus_number, year, br_month, br_period)
 
-            def _split_display(date_str, p1_col, p1km_col, p2_col, p2km_col, fallback):
-                r = _split_lookup.get(date_str)
-                if r is None:
-                    return fallback
-                p1, p1km = str(r.get(p1_col) or "").strip(), float(r.get(p1km_col) or 0)
-                p2, p2km = str(r.get(p2_col) or "").strip(), float(r.get(p2km_col) or 0)
-                if p1 and p2 and (p1km + p2km) > 0:
-                    return f"{p1} ({p1km:.0f}) / {p2} ({p2km:.0f})"
-                return fallback
+        fills = get_fuel_fills(bus_number, from_date, to_date)
 
-            display_df["Driver Name"] = display_df.apply(
-                lambda r: _split_display(r["Date"], "Driver 1", "Driver 1 KM", "Driver 2", "Driver 2 KM", r["Driver Name"]),
-                axis=1,
-            )
-            display_df["Conductor Name"] = display_df.apply(
-                lambda r: _split_display(r["Date"], "Conductor 1", "Conductor 1 KM", "Conductor 2", "Conductor 2 KM", r["Conductor Name"]),
-                axis=1,
-            )
+        exp = _expenses_for_range(bus_number, from_date, to_date)   # ✅ recurring kharche baante hue
 
-        # ── ✅ Split Duty section — is loaded period ki dates ke liye ──
-        with st.expander("👥 Split Duty (ek din, 2 log KM ke hisaab se)"):
-            _split_duty_section(bus_number, display_df["Date"].tolist())
+        sal = get_driver_salary(bus_number=bus_number)
+        if not sal.empty:
+            sal["Date"] = pd.to_datetime(sal["Date"])
+            sal = sal[(sal["Date"] >= pd.Timestamp(from_date)) & (sal["Date"] <= pd.Timestamp(to_date))]
 
-        # ── Kayi din ke KM combine karo (Excel jaisa merge cell) — same period me kayi groups ho sakte hain ──
-        date_options = display_df["Date"].tolist()
-        combine_key = f"km_combines_{bus_number}"
-        if combine_key not in st.session_state:
-            st.session_state[combine_key] = get_km_combines(bus_number)
-        # sirf wahi groups rakho jinki saari dates is loaded period me maujood hain
-        active_groups = [
-            g for g in st.session_state[combine_key]
-            if all(d in date_options for d in g["dates"])
-        ]
+        # ── Maintenance: overdue-check poori history se (safety ke liye —
+        # koi bhi purana overdue record miss na ho), display TABLE sirf is
+        # period ke records tak scoped. Pehle 'maint' poore history ka tha
+        # (period-blind), isliye Sept ke report mein bhi July/Aug ke
+        # records dikh rahe the. ──
+        maint_all = get_maintenance_records(bus_number)
+        maint = maint_all.copy()
+        if not maint.empty:
+            maint["Date"] = pd.to_datetime(maint["Date"])
+            maint = maint[(maint["Date"] >= pd.Timestamp(from_date)) & (maint["Date"] <= pd.Timestamp(to_date))]
+            maint["Date"] = maint["Date"].dt.strftime("%Y-%m-%d")
 
-        # ── ✅ LF — combined group ke liye: group ke total Income ÷ total Actual KM
-        # se ek hi LF, group ki pehli member row pe; baaki member rows pe khali
-        # (taaki PDF me raw per-date split se galat LF na dikhe; HTML table me
-        # ye LF cell waise bhi merge ho jaata hai). ──
-        _lf_claimed = set()
-        for _g in active_groups:
-            if any(_d in _lf_claimed for _d in _g["dates"]):
-                continue  # overlapping/duplicate group — skip
-            _lf_claimed.update(_g["dates"])
-            _m = display_df["Date"].isin(_g["dates"])
-            if not _m.any():
-                continue
-            _g_inc = pd.to_numeric(display_df.loc[_m, "Income"], errors="coerce").fillna(0).sum()
-            _g_km  = pd.to_numeric(display_df.loc[_m, "Actual KM"], errors="coerce").fillna(0).sum()
-            display_df.loc[_m, "LF"] = float("nan")
-            display_df.loc[display_df.index[_m][0], "LF"] = _load_factor(_g_inc, _g_km)
-            # ✅ Avg bhi group ke total Diesel / Diesel KM / Actual KM se (pehli member row pe)
-            _g_dsl = pd.to_numeric(display_df.loc[_m, "Diesel"], errors="coerce").fillna(0).sum()
-            _g_dkm = pd.to_numeric(display_df.loc[_m, "Diesel KM"], errors="coerce").fillna(0).sum()
-            display_df.loc[_m, "Avg"] = float("nan")
-            display_df.loc[display_df.index[_m][0], "Avg"] = _avg_value(_g_dsl, _g_dkm, _g_km)
+        st.session_state[report_key] = {"vr": vr, "fills": fills, "exp": exp, "sal": sal, "maint": maint, "maint_all": maint_all}
 
-        # Overlapping/duplicate groups detect karo (jaise purani testing se stale entries)
-        # — inhi ki wajah se table half-broken dikhti thi, ab UI me clearly flag karte hain.
-        _claimed = set()
-        overlapping_group_ids = set()
-        for g in active_groups:
-            if any(d in _claimed for d in g["dates"]):
-                overlapping_group_ids.add(g["id"])
-            else:
-                _claimed.update(g["dates"])
+    data = st.session_state[report_key]
+    vr, fills, exp, sal = data["vr"], data["fills"], data["exp"], data["sal"]
+    maint = data.get("maint", pd.DataFrame())
+    maint_all = data.get("maint_all", maint)
 
-        if active_groups:
-            _render_km_merged_table(display_df, active_groups)
-        else:
-            _render_html_table(display_df)
-
-        if overlapping_group_ids:
-            st.warning(
-                "⚠️ Kuch combined groups ki dates overlap kar rahi hain (purani/duplicate "
-                "entries ho sakti hain) — neeche ⚠️ mark ki hui groups ko 'Hatao' se hata do."
-            )
-
-        used_dates = {d for g in active_groups for d in g["dates"]}
-        available_dates = [d for d in date_options if d not in used_dates]
-
-        if active_groups or len(available_dates) >= 2:
-            with st.expander("🔗 Kayi Din Ka KM Combine Karo"):
-                if len(available_dates) >= 2:
-                    selected_dates = st.multiselect(
-                        "Combine karne ke liye dates chuno (2 ya usse zyada)",
-                        options=available_dates, key=f"combine_multi_{bus_number}",
-                    )
-                    if st.button("Combine Karo", key=f"combine_btn_{bus_number}",
-                                 disabled=len(selected_dates) < 2):
-                        save_km_combine(bus_number, selected_dates)
-                        st.session_state[combine_key] = get_km_combines(bus_number)
-                        st.rerun()
-                    if 0 < len(selected_dates) < 2:
-                        st.caption("⚠️ Kam se kam 2 dates chuno.")
-
-                if active_groups:
-                    st.caption("Combined groups:")
-                    for g in active_groups:
-                        dates = g["dates"]
-                        rows_g = [display_df[display_df["Date"] == d] for d in dates]
-                        sch_vals = [pd.to_numeric(r["Scheduled KM"].iloc[0], errors="coerce") if not r.empty else 0 for r in rows_g]
-                        act_vals = [pd.to_numeric(r["Actual KM"].iloc[0], errors="coerce") if not r.empty else 0 for r in rows_g]
-                        inc_vals = [pd.to_numeric(r["Income"].iloc[0], errors="coerce") if not r.empty else 0 for r in rows_g]
-                        sch_sum = sum(v for v in sch_vals if pd.notna(v))
-                        act_sum = sum(v for v in act_vals if pd.notna(v))
-                        inc_sum = sum(v for v in inc_vals if pd.notna(v))
-                        is_overlap = g["id"] in overlapping_group_ids
-                        label = f"{'⚠️ ' if is_overlap else '🔗 '}{' + '.join(dates)}"
-                        rc1, rc2, rc3 = st.columns([3, 1, 1])
-                        with rc1:
-                            st.markdown(
-                                f"<span style='{'color:#FFB347;' if is_overlap else ''}'>{label}</span>",
-                                unsafe_allow_html=True,
-                            )
-                        with rc2:
-                            # ✅ Mobile-friendly — button tap karke breakdown dikhega,
-                            # hover tooltip ki tarah phone pe fail nahi hoga
-                            if st.button("🔍 Details", key=f"combine_detail_{bus_number}_{g['id']}"):
-                                st.session_state[f"show_detail_{bus_number}_{g['id']}"] = \
-                                    not st.session_state.get(f"show_detail_{bus_number}_{g['id']}", False)
-                        with rc3:
-                            if st.button("❌ Hatao", key=f"uncombine_btn_{bus_number}_{g['id']}"):
-                                delete_km_combine(bus_number, g["id"])
-                                st.session_state[combine_key] = get_km_combines(bus_number)
-                                st.rerun()
-                        if st.session_state.get(f"show_detail_{bus_number}_{g['id']}"):
-                            detail_rows = [
-                                {"Date": d, "Scheduled KM": s, "Actual KM": a, "Income": inc}
-                                for d, s, a, inc in zip(dates, sch_vals, act_vals, inc_vals)
-                            ]
-                            detail_rows.append({
-                                "Date": "TOTAL", "Scheduled KM": sch_sum, "Actual KM": act_sum, "Income": inc_sum,
-                                "LF": _load_factor(inc_sum, act_sum),
-                                "Avg": _avg_value(
-                                    pd.to_numeric(display_df.loc[display_df["Date"].isin(dates), "Diesel"], errors="coerce").fillna(0).sum(),
-                                    pd.to_numeric(display_df.loc[display_df["Date"].isin(dates), "Diesel KM"], errors="coerce").fillna(0).sum(),
-                                    act_sum,
-                                ),
-                            })
-                            _render_html_table(pd.DataFrame(detail_rows))
-
-        total_row = build_total_row(display_df, numeric_cols, label_col="Driver Name")
-        _health   = _km_health(display_df, half)
-        _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=_total_dict_with_km_flag(total_row, _health))
-
-        # ── 💰 Payment Summary — 2 methods, per-vehicle chosen + saved.
-        # Dono methods ke result me se 1% tax + fixed deduction minus hoke
-        # Final Payment banta hai. ──
-        st.markdown("#### 💰 Payment Summary")
-        cfg_key = f"payment_cfg_{bus_number}"
-        if cfg_key not in st.session_state:
-            st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
-        cfg = st.session_state[cfg_key]
-
-        method_label = st.radio(
-            "Payment Method (is vehicle ke liye)",
-            ["Standard (Income − KM×Rate − Tax)", "IPKM Slab (kuch vehicles ke liye)"],
-            index=0 if cfg["method"] == "standard" else 1,
-            key=f"payment_method_{bus_number}", horizontal=True,
-        )
-        method = "standard" if "Standard" in method_label else "ipkm_slab"
-
-        # ── Rate / IPKM inputs — Final Fixed Deduction usi row me (Standard: rate ke saath, IPKM Slab: threshold + deduction ke saath) ──
-        _fd_help = "Payment banne ke baad minus hoga"
-        if method == "standard":
-            pc1, pc2 = st.columns([2, 1])
-            with pc1:
-                payment_rate = st.number_input(
-                    "Rate per Actual KM (₹)", min_value=0.0, step=0.5, format="%.2f",
-                    value=float(cfg["rate"]), key=f"payment_rate_input_{bus_number}",
-                )
-            with pc2:
-                final_deduction = st.number_input(
-                    "Final Fixed Deduction (₹)", min_value=0.0, step=50.0, format="%.2f",
-                    value=float(cfg["final_deduction"]), key=f"final_deduction_{bus_number}", help=_fd_help,
-                )
-            threshold, deduction = cfg["ipkm_threshold"], cfg["ipkm_deduction"]
-        else:
-            ic1, ic2, ic3 = st.columns(3)
-            with ic1:
-                threshold = st.number_input(
-                    "IPKM Threshold (amount1)", min_value=0.0, step=0.1, format="%.2f",
-                    value=float(cfg["ipkm_threshold"]), key=f"ipkm_threshold_{bus_number}",
-                )
-            with ic2:
-                deduction = st.number_input(
-                    "Deduction (amount2)", min_value=0.0, step=0.1, format="%.2f",
-                    value=float(cfg["ipkm_deduction"]), key=f"ipkm_deduction_{bus_number}",
-                    help="Ye amount 80%/85% KM shortfall deduction me per-KM rate ki tarah bhi use hota hai.",
-                )
-            with ic3:
-                final_deduction = st.number_input(
-                    "Final Fixed Deduction (₹)", min_value=0.0, step=50.0, format="%.2f",
-                    value=float(cfg["final_deduction"]), key=f"final_deduction_{bus_number}", help=_fd_help,
-                )
-            payment_rate = cfg["rate"]
-
-        # ── ✅ KM shortfall rules — On/Off radio (alag-alag). Saved value vehicle_payment_rate table se aati hai
-        # aur neeche 💾 Save Payment Config dabane par wahin save hoti hai.
-        #   80% : har period (1-15 aur 16-31) alag check, kam pade to usi period ke bill se katega.
-        #   85% : dono period combine (poora month) check, deduction sirf 2nd period (16-31) ke bill me.
-        #   Deduction rate: Standard = Rate per Actual KM, IPKM Slab = Deduction (amount2). ──
-        _rules_key = f"km_rules_{bus_number}"
-        if _rules_key not in st.session_state:
-            st.session_state[_rules_key] = get_km_rules(bus_number)
-        _saved_rules = st.session_state[_rules_key]
-        rr1, rr2 = st.columns(2)
-        with rr1:
-            rule80_on = st.radio(
-                "📉 80% rule — har period alag (1-15 / 16-31)", ["On", "Off"],
-                index=0 if _saved_rules["rule80_on"] else 1, horizontal=True, key=f"rule80_{bus_number}",
-                help="Period ka Actual KM, Scheduled KM ke 80% se kam ho to (80% × Scheduled − Actual) KM × rate us period ke bill se katega. Rate: Standard me Rate per Actual KM, IPKM Slab me Deduction (amount2). 💾 Save Payment Config se save hota hai.",
-            ) == "On"
-        with rr2:
-            rule85_on = st.radio(
-                "📉 85% rule — dono period combine, deduction 16-31 me", ["On", "Off"],
-                index=0 if _saved_rules["rule85_on"] else 1, horizontal=True, key=f"rule85_{bus_number}",
-                help="Poore month (1-15 + 16-31 combine) ka KM 85% se kam ho to shortfall KM × rate sirf 2nd period (16-31) ke bill se katega. 80% rule me jo KM pehle hi kat chuke, wo dobara nahi ginte. 💾 Save Payment Config se save hota hai.",
-            ) == "On"
-
-        if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
-            save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
-            _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
-            st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
-            if _ok_rules:
-                st.session_state[_rules_key] = {"rule80_on": rule80_on, "rule85_on": rule85_on}
-                st.success("✅ Saved!")
-                st.rerun()
-
-        total_income    = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0).sum()
-        total_actual_km = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0).sum()
-
-        # ── ✅ Payment periods: 1-15 / 16-31 me ek hi period. 01-31 me har half ka payment alag
-        # nikalta hai (apna tax + apna final deduction + apna slab) aur jod deta hai — sirf wahi halves
-        # jinme data hai (khali half ka tax nahi lagta).
-        # ✅ Tax ab period_tax() se: har half ka 11,700 daily split hota hai — poora/purana period = 11,700,
-        # chal rahe period me sirf ab tak ke din ka tax (period_tax(), is file me upar). ──
-        _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
-        _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
-        if half == "01-31":
-            _groups, _group_halves = [], []
-            for _h in ("1-15", "16-31"):
-                _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
-                if _hi > 0 or _hk > 0:
-                    _hs, _he = _get_date_range(year, month, _h)
-                    _groups.append((_hi, _hk, period_tax(_hs, _he)))
-                    _group_halves.append(_h)
-            if not _groups:
-                _groups = [(total_income, total_actual_km, period_tax(start, end))]
-                _group_halves = ["16-31"]
-        else:
-            _groups = [(total_income, total_actual_km, period_tax(start, end))]
-            _group_halves = [half]
-        _n_periods = len(_groups)
-
-        # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me).
-        # Order: Payment − shortfall deduction (TAX SE PEHLE) → bache hue par tax% → Final Fixed Deduction → Final Payment.
-        # Shortfall KM round-off hota hai, phir rate se multiply: Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)". ──
-        _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
-        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _ded_rate, rule80_on, rule85_on)
-        shortfall_total = _sf["ded80"] + _sf["ded85"]
-        _view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
-        _half_pre = {h: _sf["km80"].get(h, 0) * _ded_rate for h in _view_halves}          # 80% — apne period ke payment se
-        _half_pre["16-31"] = _half_pre.get("16-31", 0.0) + _sf["ded85"]                   # 85% — 2nd period (16-31) ke payment se
-        _pre_by_group = [_half_pre.get(_gh, 0.0) for _gh in _group_halves]
-        _leftover = shortfall_total - sum(_pre_by_group)                                    # kisi half ka payment group nahi bana to last group se
-        if _pre_by_group and _leftover > 0.005:
-            _pre_by_group[-1] += _leftover
-
-        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t, _pd)
-                      for (_i, _k, _t), _pd in zip(_groups, _pre_by_group)]
-
-        tax_total             = sum(_t for _, _, _t in _groups)
-        final_deduction_total = final_deduction * _n_periods
-        raw_payment           = sum(r["raw"] for r in _res)
-        tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par
-        final_payment         = sum(r["final"] for r in _res)          # shortfall + tax + fixed deduction sab minus ho chuke
-        tax_pct               = _res[0]["tax_pct"]
-        _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
-
-        _km_cards(_health, display_df, bus_number)   # ✅ KM cards: Payment Summary ke cards ke theek upar
-
-        if method == "standard":
-            km_cost = sum(r["km_cost"] for r in _res)
-            mc1, mc2, mc3, mc4 = st.columns(4)
-            mc1.metric("Total Income", f"₹{total_income:,.0f}")
-            mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
-            mc3.metric("Tax (daily split)", f"₹{tax_total:,.0f}",
-                       help="Har period ka ₹11,700, period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
-            mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
-            # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
-            pdf_cards = [
-                ("Total Income", f"Rs {total_income:,.0f}"), ("KM Cost", f"Rs {km_cost:,.0f}"),
-                ("Tax (daily split)", f"Rs {tax_total:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
-            ]
-        else:
-            ipkm = round((total_income - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
-            _slabs    = {r["slab"] for r in _res}
-            slab_used = next(iter(_slabs)) if len(_slabs) == 1 else "Mixed (halves alag)"
-            mc1, mc2, mc3, mc4 = st.columns(4)
-            mc1.metric("Total Income", f"₹{total_income:,.0f}")
-            mc2.metric("IPKM", f"₹{ipkm:.2f}",
-                       help="(Total Income − Tax) / Total Actual KM" + (" — 01-31 me har half ka slab alag lagta hai" if _n_periods > 1 else ""))
-            mc3.metric("Slab Used", slab_used)
-            mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
-            pdf_cards = [
-                ("Total Income", f"Rs {total_income:,.0f}"), ("IPKM", f"Rs {ipkm:.2f}"),
-                ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
-            ]
-
-        # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
-        # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
-        _fills = get_fuel_fills(bus_number, str(start.date()), str(end.date()))
-        diesel_cost = float(pd.to_numeric(_fills["Amount"], errors="coerce").fillna(0).sum()) if not _fills.empty else 0.0
-        pay_per_km  = final_payment / total_actual_km if total_actual_km > 0 else 0
-        fuel_per_km = diesel_cost / total_actual_km if (total_actual_km > 0 and diesel_cost > 0) else None
-
-        # ── ✅ Vehicle Expenses — Profit per Bus / Expenses page jaisa hi logic (_split_expenses):
-        # normal kharche us period ki date se, recurring (installment/insurance) kharche apne
-        # coverage ke periods me barabar baante hue (rules Expenses page me set hote hain).
-        # fuel/diesel/cng category skip — wo fuel_fills se already upar aa raha hai (double count na ho). ──
-        from src.screens.profit_per_bus import _load_rules, _split_expenses   # lazy import — circular import se bachne ke liye
-        expense_total, recurring_part = 0.0, 0.0
-        _exp = get_vehicle_expenses(bus_number)
-        if not _exp.empty:
-            _e = pd.DataFrame({
-                "bus_number": bus_number,
-                "date":       pd.to_datetime(_exp["Date"], errors="coerce"),
-                "category":   _exp["Category"].fillna("").astype(str),
-                "amount":     pd.to_numeric(_exp["Amount"], errors="coerce").fillna(0),
-            }).dropna(subset=["date"])
-            _e = _e[~_e["category"].str.strip().str.lower().isin({"fuel", "diesel", "cng"})]
-            _rules  = _load_rules()
-            _ranges = [(start, end)] if half != "01-31" else [_get_date_range(year, month, "1-15"), _get_date_range(year, month, "16-31")]
-            _parts  = [_split_expenses(_e, _rules, pd.Timestamp(_a), pd.Timestamp(_b))[0] for _a, _b in _ranges]   # 01-31: dono halves ka hissa
-            _parts  = [_pp for _pp in _parts if not _pp.empty]
-            _contrib = pd.concat(_parts, ignore_index=True) if _parts else pd.DataFrame(columns=["bus_number", "Category", "amount", "recurring"])
-            if not _contrib.empty:
-                expense_total  = float(_contrib["amount"].sum())
-                recurring_part = float(_contrib.loc[_contrib["recurring"], "amount"].sum())
-        expense_per_km = expense_total / total_actual_km if (total_actual_km > 0 and expense_total > 0) else None
-
-        # ── Cards: Row 2 = kaat-chhaant (tax/deduction) + fuel + expenses (4 cards),
-        # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
-        fp1, fp2, fp3, fp4 = st.columns(4)
-        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}",
-                   help=("(Payment − KM shortfall deduction) par tax — deduction tax se pehle minus hota hai"
-                         if shortfall_total > 0 else None))
-        fp2.metric("Final Fixed Deduction", f"₹{final_deduction_total:,.0f}")
-        fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
-                   help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
-                        else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
-        fp4.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
-                   help=(f"Is me ₹{recurring_part:,.0f} recurring (installment/insurance) kharche ka is period ka hissa hai"
-                         if recurring_part > 0 else "Is period ke Vehicle Expenses (recurring rules ke saath)"))
-
-        # ── ✅ KM shortfall deduction cards (80% / 85% rules) — sirf jab koi rule On ho ──
-        if rule80_on or rule85_on:
-            _vh = ["1-15", "16-31"] if half == "01-31" else [half]
-            _pf = lambda h: f"{_sf['pct'][h]:.1f}%" if h in _sf["pct"] else "—"
-
-            if not rule80_on:
-                _help80 = "80% rule Off hai"
-            else:
-                _help80 = "Har period alag (target 80%): " + " | ".join(
-                    f"{h}: {_pf(h)}" + (f" → {_sf['km80'][h]:,.0f} KM kam × ₹{_sf['rate80'].get(h, 0):.2f}" if h in _sf["km80"] else " ✓")
-                    for h in _vh
-                )
-
-            if not rule85_on:
-                _help85 = "85% rule Off hai"
-            elif half == "1-15":
-                _help85 = "85% rule sirf 2nd period (16-31) / 01-31 view me lagta hai — 1-15 me kuch nahi katta"
-            elif _sf["month_pct"] is None:
-                _help85 = "Is month me Scheduled KM nahi hai"
-            else:
-                _help85 = f"Poora month combine: {_sf['month_pct']:.1f}% (target 85%)"
-                if _sf["km85"] > 0:
-                    _help85 += f" → {_sf['km85']:,.0f} KM kam × ₹{_sf['rate85']:.2f} (80% rule me jo KM pehle hi kate, wo nikaal ke)"
-                elif _sf["month_pct"] < 85:
-                    _help85 += " — shortfall 80% rule me hi cover ho chuka, extra deduction nahi"
-                else:
-                    _help85 += " ✓ — deduction nahi"
-
-            sd1, sd2, sd3 = st.columns(3)
-            sd1.metric("📉 80% Shortfall Deduction", f"₹{_sf['ded80']:,.0f}" if rule80_on else "Off", help=_help80)
-            sd2.metric("📉 85% Shortfall Deduction",
-                       "Off" if not rule85_on else ("—" if half == "1-15" else f"₹{_sf['ded85']:,.0f}"), help=_help85)
-            sd3.metric("📉 Total KM Shortfall Deduction", f"₹{shortfall_total:,.0f}",
-                       help="80% + 85% rule ka total (shortfall KM round-off × rate) — Payment me se TAX SE PEHLE minus hota hai, tax bache hue par lagta hai")
-            if (_sf["km80"] or _sf["km85"] > 0) and _ded_rate <= 0:
-                st.warning("⚠️ Shortfall deduction rate 0 hai ("
-                           + ("Rate per Actual KM" if method == "standard" else "Deduction (amount2)")
-                           + "), isliye deduction ₹0 aa raha hai.")
-
-        _money2 = lambda v: f"₹{v:,.2f}" if v is not None else "—"
-        _chip   = lambda l, v: f"<div class='fp-chip'><div class='l'>{l}</div><div class='v'>{v}</div></div>"
-        _chips  = (_chip("🛣️ Payment / KM", _money2(pay_per_km))
-                   + _chip(f"⛽ {fuel_label(bus_number)} / KM", _money2(fuel_per_km))
-                   + _chip("🧾 Expense / KM", _money2(expense_per_km)))
-        _neg    = " neg" if final_payment < 0 else ""
-        _sub    = f"Bus {bus_number} · {date(2000, month, 1).strftime('%B')} ({half}) · {total_actual_km:,.0f} KM"
-        st.markdown(
-            _HERO_CSS + "".join(l.strip() for l in (
-                f"<div class='fp-hero'>"
-                f"<div class='fp-main'><div class='lbl'>💵 Final Payment</div>"
-                f"<div class='val{_neg}'>₹{final_payment:,.0f}</div><div class='sub'>{_sub}</div></div>"
-                f"<div class='fp-chips'>{_chips}</div>"
-                f"</div>"
-            ).splitlines()),
-            unsafe_allow_html=True,
-        )
-
-        pdf_cards += [
-            (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
-            ("Final Fixed Deduction", f"Rs {final_deduction_total:,.0f}"),
-        ]
-        if rule80_on:
-            pdf_cards.append(("80% Shortfall Deduction", f"Rs {_sf['ded80']:,.0f}"))
-        if rule85_on and half != "1-15":
-            pdf_cards.append(("85% Shortfall Deduction", f"Rs {_sf['ded85']:,.0f}"))
-        pdf_cards += [
-            ("Final Payment", f"Rs {final_payment:,.0f}"),
-            ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
-            (f"{fuel_label(bus_number)} Total", f"Rs {diesel_cost:,.0f}" if diesel_cost > 0 else "-"),
-            (f"{fuel_label(bus_number)} / KM", f"Rs {fuel_per_km:,.2f}" if fuel_per_km is not None else "-"),
-            ("Expenses (this period)", f"Rs {expense_total:,.0f}"),
-            ("Expense / KM", f"Rs {expense_per_km:,.2f}" if expense_per_km is not None else "-"),
-        ]
-
-        # ── ✅ Save — 2 options. Dono PDFs me combined dates merged dikhti hain
-        # (active_groups pass hota hai). With Cards me saare Payment Summary cards bhi print hote hain. ──
-        _fname = f"vehicle_records_{bus_number}_{date(2000,month,1).strftime('%B')}_{half.replace('-','_')}"
-        sv1, sv2, _sv3 = st.columns([1, 1, 2])
-        with sv1:
-            st.download_button(
-                "📥 Save with Cards (PDF)",
-                data=_generate_pdf(display_df, total_row, bus_number, month, half,
-                                   cards=pdf_cards, groups=active_groups),
-                file_name=f"{_fname}_with_cards.pdf", mime="application/pdf",
-                key=f"pdf_cards_{bus_number}", width='stretch',
-            )
-        with sv2:
-            st.download_button(
-                "📥 Save without Cards (PDF)",
-                data=_generate_pdf(display_df, total_row, bus_number, month, half,
-                                   groups=active_groups),
-                file_name=f"{_fname}.pdf", mime="application/pdf",
-                key=f"pdf_{bus_number}", width='stretch',
-            )
-    else:
-        st.info("No records found.")
-
-
-# ──────────────────────────────────────────────
-# 2. DRIVER SALARY
-# ──────────────────────────────────────────────
-def driver_salary(bus_number: str = ""):
-    if not _guard_bus(bus_number, finance=True):
+    if vr.empty:
+        st.info(f"📭 {bus_number} ke liye {date(2000, br_month, 1).strftime('%B')} {year} ({br_period}) me koi record nahi mila.")
         return
-    key       = f"driver_salary_{bus_number}"
-    ed_key    = f"editor_salary_{bus_number}"
-    fetch_key = f"fetched_salary_{bus_number}"
 
-    if key not in st.session_state:
-        st.session_state[key] = pd.DataFrame({
-            "Date":        [date.today()],
-            "Driver Name": [None],
-            "Salary":      [0],
-            "Transaction": [""],
-        })
+    # ── Poore period (full/half, jo bhi selected hai) ke metrics ──
+    sched_per_day = _retry(get_scheduled_km, bus_number)   # ek hi baar DB se
+    rate_cache = {}                                        # driver rates ka per-run cache
+    full_vr    = get_vehicle_records(bus_number)           # ✅ poora history — 80%/85% shortfall + mileage estimate dono me kaam aata hai
+    full = _compute_period_metrics(vr, fills, exp, sal, bus_number, sched_per_day, rate_cache,
+                                   year=year, month=br_month, period=br_period, all_vr=full_vr)   # ✅ Vehicle Records jaisa payment
 
-    st.markdown("### Driver Salary 💰")
-    st.data_editor(
-    st.session_state[key],
-    num_rows="dynamic",
-    width='stretch',
-    hide_index=True,
-    key=ed_key,
-    column_config={
-        "Date":        st.column_config.DateColumn("Date", default=date.today()),
-        "Driver Name": st.column_config.TextColumn("Driver Name"),
-        "Salary":      st.column_config.NumberColumn("Salary", min_value=0, default=0),
-        "Transaction": st.column_config.SelectboxColumn("Transaction", options=["cash", "online"], default="cash"),
-    },
-)
+    # ── Agar poora month (01-31) selected hai, to 1-15 aur 16-31 ke
+    # metrics alag se nikalo — har ledger line ke sub-text me dono
+    # halves ka breakdown dikhane ke liye ──
+    show_split = (br_period == "01-31")
+    p1_metrics = p2_metrics = None
+    if show_split:
+        p1_start, p1_end = _get_date_range(year, br_month, "1-15")
+        p2_start, p2_end = _get_date_range(year, br_month, "16-31")
 
-    editor_state = st.session_state.get(ed_key, {})
-    edited_df    = _apply_editor_state(st.session_state[key], editor_state)
+        # ✅ vehicle records: date se nahi, _period_mask se — taaki 'Next' flag wali rows
+        # (jaise pichle month ki 31-Sep) sahi half me aayein aur halves ka total = 01-31 ka total
+        vr_p1  = vr[_period_mask(vr, year, br_month, "1-15")]
+        vr_p2  = vr[_period_mask(vr, year, br_month, "16-31")]
+        fills_p1 = _filter_by_range(fills, p1_start, p1_end)
+        fills_p2 = _filter_by_range(fills, p2_start, p2_end)
+        exp_p1 = _filter_by_range(exp, p1_start, p1_end)
+        exp_p2 = _filter_by_range(exp, p2_start, p2_end)
+        sal_p1 = _filter_by_range(sal, p1_start, p1_end)
+        sal_p2 = _filter_by_range(sal, p2_start, p2_end)
 
-    if st.button("💾 Save Changes", key=f"save_salary_{bus_number}"):
-        cleaned_df = edited_df[
-            edited_df["Driver Name"].notna() &
-            (edited_df["Driver Name"].astype(str).str.strip() != "")
-        ].copy()
-        if cleaned_df.empty:
-            st.warning("⚠️ No valid rows to save.")
-            return
-        save_driver_salary(cleaned_df, bus_number=bus_number)
-        st.success("✅ Saved!")
-        st.session_state.pop(key, None)
-        st.session_state.pop(ed_key, None)  
-        st.session_state.pop(fetch_key, None)
-        st.rerun()
-        
-    st.markdown("### Saved Salary Records 📋")
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        sal_year = year_selectbox(key=f"sal_year_{bus_number}")
-    with col1:
-        sal_month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
-                                 format_func=lambda x: date(2000, x, 1).strftime("%B"),
-                                 key=f"sal_month_{bus_number}")
-    with col2:
-        default_half = "1-15" if date.today().day <= 15 else "16-31"
-        sal_half = st.radio("Period", ["1-15", "16-31"], index=0 if default_half == "1-15" else 1,
-                            horizontal=True, key=f"sal_half_{bus_number}")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Load", key=f"ref_sal_{bus_number}", width='stretch'):
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
+        p1_metrics = _compute_period_metrics(vr_p1, fills_p1, exp_p1, sal_p1, bus_number, sched_per_day, rate_cache,
+                                             year=year, month=br_month, period="1-15", all_vr=full_vr)
+        p2_metrics = _compute_period_metrics(vr_p2, fills_p2, exp_p2, sal_p2, bus_number, sched_per_day, rate_cache,
+                                             year=year, month=br_month, period="16-31", all_vr=full_vr)
 
-    if fetch_key not in st.session_state:
-        st.session_state[fetch_key] = get_driver_salary(bus_number=bus_number)
-    fetched_df = st.session_state[fetch_key]
+    def _sub(base_sublabel, key, fmt):
+        """Existing sublabel (jaise '17 din') ke saath 1-15/16-31 breakdown
+        jodta hai — sirf jab 01-31 selected ho."""
+        if not show_split:
+            return base_sublabel
+        split_txt = _p_suffix(p1_metrics[key], p2_metrics[key], fmt)
+        return f"{base_sublabel}  ·  {split_txt}" if base_sublabel else split_txt
 
-    if not fetched_df.empty:
-        disp = fetched_df.copy()
-        disp["Date"] = pd.to_datetime(disp["Date"])
-        start, end   = _get_date_range(sal_year, sal_month, sal_half)
-        disp         = disp[(disp["Date"] >= start) & (disp["Date"] <= end)].copy()
-        disp["Date"] = disp["Date"].dt.strftime("%Y-%m-%d")
+    fmt_int   = lambda v: f"{v:.0f} days"
+    fmt_km    = lambda v: f"{v:,.0f} km"
+    fmt_pct   = lambda v: f"{v}%"
+    fmt_l     = lambda v: f"{v:.2f} L"
+    fmt_rs    = lambda v: f"₹{v:,.0f}"
+    fmt_kml   = lambda v: f"{v:.2f} km/L"
 
-        st.data_editor(
-            disp, width='stretch', hide_index=True, num_rows="dynamic",
-            key=f"edit_sal_{bus_number}",
-            column_config={
-                "id":          None,
-                "Date":        st.column_config.TextColumn("Date"),
-                "Driver Name": st.column_config.TextColumn("Driver Name"),
-                "Salary":      st.column_config.NumberColumn("Salary", min_value=0),
-                "Transaction": st.column_config.TextColumn("Transaction"),
-                "Updated By":  None,
-            }
-        )
-
-        if st.button("💾 Update Salary", key=f"update_sal_{bus_number}"):
-            sal_state = st.session_state.get(f"edit_sal_{bus_number}", {})
-            for row_idx, changes in sal_state.get("edited_rows", {}).items():
-                update_driver_salary(disp.iloc[row_idx]["id"], changes)
-            for row_idx in sorted(sal_state.get("deleted_rows", []), reverse=True):
-                delete_driver_salary(disp.iloc[row_idx]["id"])
-            st.success("✅ Updated!")
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
-
-        total_row = build_total_row(disp, ["Salary"], label_col="Driver Name")
-        _render_html_table(pd.DataFrame(columns=total_row.columns), total_row=total_row.iloc[0].to_dict())
-    else:
-        st.info("No records found.")
-
-
-# ──────────────────────────────────────────────
-# 3. VEHICLE EXPENSES
-# ──────────────────────────────────────────────
-def expenses(bus_number: str = ""):
-    if not _guard_bus(bus_number, finance=True):
-        return
-    key       = f"expenses_{bus_number}"
-    ed_key    = f"editor_expenses_{bus_number}"
-    fetch_key = f"fetched_expenses_{bus_number}"
-
-    if key not in st.session_state:
-        st.session_state[key] = pd.DataFrame({
-            "Date":        [date.today()],
-            "Category":    [""],
-            "Amount":      [0],
-            "Description": [""],
-        })
-
-    st.markdown("### Vehicle Expenses 🧾")
-    st.data_editor(
-        st.session_state[key],
-        num_rows="dynamic",
-        width='stretch',
-        hide_index=True,
-        key=ed_key,
-        column_config={
-            "Date":        st.column_config.DateColumn("Date", default=date.today()),
-            "Category":    st.column_config.TextColumn("Category"),
-            "Amount":      st.column_config.NumberColumn("Amount", min_value=0, default=0),
-            "Description": st.column_config.TextColumn("Description"),
-        },
-    )
-
-    editor_state = st.session_state.get(ed_key, {})
-    edited_df    = _apply_editor_state(st.session_state[key], editor_state)
-
-    if st.button("💾 Save Changes", key=f"save_expenses_{bus_number}"):
-        cleaned_df = edited_df[
-            edited_df["Category"].notna() &
-            (edited_df["Category"].str.strip() != "")
-        ].copy()
-        if cleaned_df.empty:
-            st.warning("⚠️ No valid rows to save.")
-            return
-        save_vehicle_expenses(bus_number, cleaned_df)
-        st.success("✅ Saved!")
-        st.session_state.pop(key, None)
-        st.session_state.pop(ed_key, None)  
-        st.session_state.pop(fetch_key, None)
-        st.rerun()
-
-    st.markdown("### Saved Expenses 📋")
-    if fetch_key not in st.session_state:
-        st.session_state[fetch_key] = get_vehicle_expenses(bus_number)
-    fetched_df = st.session_state[fetch_key]
-
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        exp_year = year_selectbox(key=f"exp_year_{bus_number}")
-    with col1:
-        exp_month = st.selectbox("Month", options=list(range(1, 13)), index=date.today().month - 1,
-                                 format_func=lambda x: date(2000, x, 1).strftime("%B"),
-                                 key=f"exp_month_{bus_number}")
-    with col2:
-        exp_period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2,
-                              horizontal=True, key=f"exp_period_{bus_number}")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Refresh", key=f"ref_exp_{bus_number}", width='stretch'):
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
-
-    if not fetched_df.empty:
-        display_exp = fetched_df.copy()
-        display_exp["Date"] = pd.to_datetime(display_exp["Date"])
-        start, end  = _get_date_range(exp_year, exp_month, exp_period)
-        display_exp = display_exp[(display_exp["Date"] >= start) & (display_exp["Date"] <= end)].copy()
-        display_exp["Date"] = display_exp["Date"].dt.strftime("%Y-%m-%d")
-
-        st.data_editor(
-            display_exp, width='stretch', hide_index=True, num_rows="dynamic",
-            key=f"edit_exp_{bus_number}",
-            column_config={
-                "id":          None,
-                "Date":        st.column_config.TextColumn("Date"),
-                "Category":    st.column_config.TextColumn("Category"),
-                "Amount":      st.column_config.NumberColumn("Amount", min_value=0),
-                "Description": st.column_config.TextColumn("Description"),
-            }
-        )
-
-        if st.button("💾 Update Expenses", key=f"update_exp_{bus_number}"):
-            exp_state = st.session_state.get(f"edit_exp_{bus_number}", {})
-            for row_idx, changes in exp_state.get("edited_rows", {}).items():
-                update_vehicle_expense(display_exp.iloc[row_idx]["id"], changes)
-            for row_idx in sorted(exp_state.get("deleted_rows", []), reverse=True):
-                delete_vehicle_expense(display_exp.iloc[row_idx]["id"])
-            st.success("✅ Updated!")
-            st.session_state.pop(fetch_key, None)
-            st.rerun()
-
-        total_amount = pd.to_numeric(display_exp["Amount"], errors="coerce").sum()
-        st.markdown(f"""
-        <div style='background:#2D2D5E;border-radius:8px;padding:12px 20px;margin-top:8px;'>
-            <span style='color:#aaa;'>Total: </span>
-            <span style='color:#7B8CFF;font-size:1.2rem;font-weight:bold;'>₹{total_amount:,.0f}</span>
-        </div>""", unsafe_allow_html=True)
-
-        pdf_data = _generate_expenses_pdf(
-            display_exp[["Date", "Category", "Amount", "Description"]],
-            bus_number, exp_month, exp_period
-        )
-        st.download_button("📥 Download PDF", data=pdf_data,
-                           file_name=f"expenses_{bus_number}_{date(2000,exp_month,1).strftime('%B')}_{exp_period.replace('-','_')}.pdf",
-                           mime="application/pdf", key=f"exp_pdf_{bus_number}")
-    else:
-        st.info("No records found.")
-
-
-# ──────────────────────────────────────────────
-# 4. DIESEL / CNG VIEW — multiple fills per date allowed
-# ──────────────────────────────────────────────
-def diesel_view(bus_number: str = ""):
-    if not _guard_bus(bus_number):
-        return
+    # ── Diesel/CNG ──
+    # Expected Cost = (Actual KM ÷ Avg km/L ya km/kg) × fuel price per L/kg
     fuel = fuel_label(bus_number)
-    st.markdown(f"### {fuel} View ⛽")
+    is_cng = "CNG" in fuel
+    fuel_avg = cng_rate_input if is_cng else diesel_rate_input
+    unit = "km/kg" if is_cng else "km/L"
+    price_unit = "kg" if is_cng else "L"
 
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        d_year = year_selectbox(key=f"diesel_year_{bus_number}")
-    with col1:
-        d_month = st.selectbox("Month", options=list(range(1, 13)),
-                               index=date.today().month - 1,
-                               format_func=lambda x: date(2000, x, 1).strftime("%B"),
-                               key=f"diesel_month_{bus_number}")
-    with col2:
-        d_period = st.radio("Period", ["1-15", "16-31", "01-31"],
-                            index=2, horizontal=True,
-                            key=f"diesel_period_{bus_number}")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        load = st.button("🔄 Load", key=f"diesel_load_{bus_number}", width='stretch')
-
-    # ✅ DB se rate + payment load karo (bus + month + period wise)
-    # ⚠️ NOTE: diesel_details table sirf (bus_number, month, period) se keyed
-    # hai — koi 'year' column nahi hai. Matlab neeche wala "Default rate"
-    # aur "Payment Status" har saal ke isi month+period ke liye SAME record
-    # dikhayega/save karega (fuel_fills ki actual entries neeche year ke
-    # hisaab se sahi filter hoti hain, sirf yeh rate/payment config alag hai).
-    state_key = f"diesel_state_{bus_number}_{d_month}_{d_period}"
-    if state_key not in st.session_state or load:
-        st.session_state[state_key] = get_diesel_rate_payment(bus_number, d_month, d_period)
-
-    saved = st.session_state[state_key]
-
-    universal_rate = st.number_input(
-        f"⛽ Default rate ({fuel})",
-        min_value=0.0, step=0.01, format="%.2f",
-        value=saved["rate"],
-        key=f"diesel_rate_input_{bus_number}_{d_month}_{d_period}"
-    )
-
-    start, end = _get_date_range(d_year, d_month, d_period)
-
-    # ── ✅ Naya fill add karo — ek din mein jitni baar chaho fill kar sakte ho ──
-    st.markdown(f"#### ➕ Add {fuel} Fill")
-    # reset counter — Add ke baad Amount/Qty inputs khali ho jaate hain (warna purana Amount
-    # agle fill ki quantity ko override kar deta)
-    _rk_key = f"fill_rk_{bus_number}"
-    _rk     = st.session_state.get(_rk_key, 0)
-
-    fc1, fc2, fc3, fc4, fc5 = st.columns([2, 2, 2, 2, 1])
-    with fc1:
-        fill_date = st.date_input("Date", value=date.today(), key=f"fill_date_{bus_number}")
-    with fc2:
-        fill_amount = st.number_input("Amount (₹)", min_value=0.0, step=100.0, format="%.2f",
-                                       help=f"Rupye bharoge to {fuel} apne aap = Amount ÷ Rate se nikal jayega",
-                                       key=f"fill_amt_{bus_number}_{_rk}")
-    with fc3:
-        fill_qty = st.number_input(f"{fuel} (L)", min_value=0.0, step=0.01, format="%.2f",
-                                    key=f"fill_qty_{bus_number}_{_rk}")
-    with fc4:
-        fill_rate = st.number_input("Rate (₹/L)", min_value=0.0, step=0.01, format="%.2f",
-                                     value=universal_rate, key=f"fill_rate_{bus_number}")
-
-    # ✅ Amount (₹) bhara ho to quantity = Amount ÷ Rate (Amount ko priority, {fuel} (L) wali value ignore).
-    # Amount hi nahi bhara to {fuel} (L) jaisa pehle tha waisa.
-    save_qty = None
-    if fill_amount > 0:
-        if fill_rate > 0:
-            save_qty = round(fill_amount / fill_rate, 4)
-            st.caption(
-                f"💰 ₹{fill_amount:,.2f} ÷ ₹{fill_rate:.2f} = **{save_qty:.2f} {fuel}** — Add dabate hi yahi "
-                f"quantity lagegi ({fuel} (L) wali value ignore hogi)."
-            )
-        else:
-            st.caption("⚠️ Amount se quantity nikalne ke liye Rate 0 se zyada daalo.")
-    elif fill_qty > 0:
-        save_qty = fill_qty
-
-    with fc5:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("Add", key=f"fill_add_{bus_number}", width='stretch'):
-            if save_qty and save_qty > 0:
-                save_fuel_fill(bus_number, str(fill_date), save_qty, fill_rate)
-                st.session_state[_rk_key] = _rk + 1   # inputs reset
-                st.session_state.pop(f"fills_df_{bus_number}", None)
-                st.success("✅ Entry added!")
-                st.rerun()
-            elif fill_amount > 0:
-                st.warning("⚠️ Rate 0 se zyada daalo, tabhi Amount se quantity nikal sakti hai.")
-            else:
-                st.warning(f"⚠️ {fuel} quantity ya Amount 0 se zyada honi chahiye.")
-
-    fetch_key = f"fills_df_{bus_number}"
-    if load or fetch_key not in st.session_state:
-        st.session_state[fetch_key] = get_fuel_fills(
-            bus_number, str(start.date()), str(end.date())
-        )
-    df = st.session_state.get(fetch_key, pd.DataFrame())
-
-    # ── Migration nudge — sirf df empty hone par nahi, balki JAB BHI
-    # kahin bhi (kisi bhi period me) legacy vehicle_records.diesel data
-    # ho jo fuel_fills me abhi tak nahi aaya — taaki koi bhi date miss na ho ──
-    unmigrated_dates = get_unmigrated_diesel_dates(bus_number)
-    if unmigrated_dates:
-        st.warning(
-            f"⚠️ Vehicle Records tab me {len(unmigrated_dates)} din ka purana "
-            f"{fuel.lower()} data bhara hua hai jo abhi yahan nahi aaya."
-        )
-        with st.expander("🔍 Kaunsi dates flag ho rahi hain (debug)"):
-            st.write(sorted(unmigrated_dates))
-        if st.button(f"📦 Purana {fuel} data migrate karo ({len(unmigrated_dates)} din)", key=f"migrate_{bus_number}"):
-            count = migrate_diesel_to_fuel_fills(bus_number)
-            st.session_state.pop(fetch_key, None)
-            if count:
-                st.success(f"✅ {count} purani entries migrate ho gayi! Refresh ho raha hai...")
-            else:
-                st.error(
-                    "⚠️ Koi entry migrate nahi hui — matlab in dates ka diesel value 0 ya "
-                    "khaali hai (sirf date column ka mismatch tha), ya fuel_fills me pehle "
-                    "se hi (kisi aur reason se) row maujood hai. Neeche dates check karo."
-                )
-            st.rerun()
-
-    if df.empty:
-        st.info(f"No {fuel.lower()} records found for this period.")
-        return
-
-    st.markdown(f"#### 📋 All {fuel} Entries (individual fills)")
-    st.caption("✏️ Rate/Qty edit karne ke liye cell pe click karo.")
-    ed_key = f"diesel_editor_{bus_number}"
-    st.data_editor(
-        df, width='stretch', hide_index=True, key=ed_key,
-        column_config={
-            "id":       None,
-            "Date":     st.column_config.TextColumn("Date", disabled=True),
-            "Quantity": st.column_config.NumberColumn(f"{fuel} (L)", min_value=0.0, format="%.2f"),
-            "Rate":     st.column_config.NumberColumn("Rate (₹/L)", min_value=0.0, format="%.2f"),
-            "Amount":   st.column_config.NumberColumn("Amount (₹)", disabled=True, format="%.2f"),
-        }
-    )
-    editor_state = st.session_state.get(ed_key, {})
-    if editor_state.get("edited_rows"):
-        changed = False
-        for row_idx, changes in editor_state["edited_rows"].items():
-            if row_idx < len(df):
-                update_fuel_fill(bus_number, df.iloc[row_idx]["id"], changes)
-                changed = True
-        if changed:
-            st.session_state.pop(fetch_key, None)
-            st.session_state.pop(ed_key, None)
-            st.rerun()
-
-    # ── ✅ Explicit Delete section — data_editor ka checkbox-select+Delete-key
-    # tarika hide_index ke saath bharosemand nahi hai, isliye ek guaranteed
-    # dropdown+button diya hai (Vehicle Records tab ke "Delete by date" jaisa) ──
-    with st.expander(f"🗑️ Ek {fuel} entry delete karo"):
-        options = {
-            f"{row['Date']} — {row['Quantity']:.2f} L @ ₹{row['Rate']:.2f} (₹{row['Amount']:.2f})": row["id"]
-            for _, row in df.iterrows()
-        }
-        if options:
-            selected_label = st.selectbox("Entry chuno", options=list(options.keys()), key=f"del_fill_select_{bus_number}")
-            if st.button("Delete this entry", key=f"del_fill_btn_{bus_number}"):
-                delete_fuel_fill(bus_number, options[selected_label])
-                st.success("✅ Entry delete ho gayi!")
-                st.session_state.pop(fetch_key, None)
-                st.session_state.pop(ed_key, None)
-                st.rerun()
-        else:
-            st.caption("Koi entry nahi hai delete karne ke liye.")
-
-    # ── ✅ Date-wise summary — same date ke multiple fills yahan add hoke dikhte hain ──
-    st.markdown(f"#### 📊 Date-wise {fuel} Summary")
-    summary_df = df.groupby("Date").agg(
-        Fills=("id", "count"), Total_Qty=("Quantity", "sum"), Total_Amount=("Amount", "sum")
-    ).reset_index()
-    summary_df.columns = ["Date", "Fills", f"Total {fuel} (L)", "Total Amount (₹)"]
-    _render_html_table(summary_df)
-
-    total_diesel = df["Quantity"].sum()
-    total_amount = df["Amount"].sum()
-
-    # ── Summary cards ──
-    st.markdown(f"""
-    <div style='background:#1e1e3a;border-radius:10px;padding:16px 24px;margin:12px 0;
-                display:flex;gap:40px;flex-wrap:wrap;'>
-        <div>
-            <div style='color:#aaa;font-size:0.85rem;'>Total {fuel}</div>
-            <div style='color:#7B8CFF;font-size:1.3rem;font-weight:bold;'>{total_diesel:.2f} L</div>
-        </div>
-        <div>
-            <div style='color:#aaa;font-size:0.85rem;'>Total Amount</div>
-            <div style='color:#FFB347;font-size:1.3rem;font-weight:bold;'>₹{total_amount:,.2f}</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # ── Payment Status (editable + saved per bus+month+period) ──
-    st.markdown("#### Payment Status")
-
-    edit_mode_key = f"diesel_pay_edit_{bus_number}_{d_month}_{d_period}"
-    if edit_mode_key not in st.session_state:
-        st.session_state[edit_mode_key] = False
-
-    is_locked = saved["payment_done"] and not st.session_state[edit_mode_key]
-
-    pay_col1, pay_col2 = st.columns(2)
-    with pay_col1:
-        paid_amount = st.number_input(
-            "Amount Paid (₹)", min_value=0.0, step=0.01, format="%.2f",
-            value=saved["paid_amount"],
-            disabled=is_locked,
-            key=f"diesel_paid_input_{bus_number}_{d_month}_{d_period}"
-        )
-    with pay_col2:
-        payment_done = st.checkbox(
-            "✅ Payment Done",
-            value=saved["payment_done"],
-            disabled=is_locked,
-            key=f"diesel_pay_chk_{bus_number}_{d_month}_{d_period}"
-        )
-
-    btn_col1, btn_col2 = st.columns([1, 1])
-    with btn_col1:
-        if st.button("💾 Save Rate & Payment", key=f"diesel_save_{bus_number}_{d_month}_{d_period}",
-                     width='stretch'):
-            save_diesel_rate_payment(bus_number, d_month, d_period,
-                                      universal_rate, paid_amount, payment_done)
-            st.session_state[state_key] = {
-                "rate": universal_rate, "paid_amount": paid_amount, "payment_done": payment_done
-            }
-            st.session_state[edit_mode_key] = False
-            st.success("✅ Saved!")
-            st.rerun()
-    with btn_col2:
-        if saved["payment_done"] and not st.session_state[edit_mode_key]:
-            if st.button("✏️ Edit Payment", key=f"diesel_edit_{bus_number}_{d_month}_{d_period}",
-                         width='stretch'):
-                st.session_state[edit_mode_key] = True
-                st.rerun()
-
-    remaining = total_amount - paid_amount
-    if payment_done or remaining <= 0:
-        st.markdown("""
-        <div style='background:#1B5E20;border-radius:10px;padding:14px 24px;margin-top:10px;'>
-            <span style='color:#69F0AE;font-size:1.1rem;font-weight:bold;'>✅ Fully Paid</span>
-        </div>""", unsafe_allow_html=True)
+    # Price per L/kg: period ki fills se, warna pichle 90 din ki last fill ka rate
+    if full["diesel"] > 0:
+        price = full["diesel_cost"] / full["diesel"]
     else:
-        st.markdown(f"""
-        <div style='background:#4a1010;border-radius:10px;padding:14px 24px;margin-top:10px;
-                    display:flex;justify-content:space-between;align-items:center;'>
-            <span style='color:#FF5252;font-size:1.1rem;font-weight:bold;'>⚠️ Payment Pending</span>
-            <span style='color:#FFB347;font-size:1.2rem;font-weight:bold;'>Remaining: ₹{remaining:,.2f}</span>
-        </div>""", unsafe_allow_html=True)
+        recent = get_fuel_fills(bus_number, str((start - pd.Timedelta(days=90)).date()), to_date)
+        rates = pd.to_numeric(recent["Rate"], errors="coerce").dropna() if not recent.empty else []
+        price = float(rates.iloc[-1]) if len(rates) else 0.0
 
+    fuel_type = "cng" if is_cng else "diesel"
 
-# ──────────────────────────────────────────────
-# 5. SALARY CHECK
-# ──────────────────────────────────────────────
-def salary_check_view():
-    if not _guard_bus("", finance=True):
-        return
-    st.markdown("### Salary Check 📊")
-    col1, col2, col3 = st.columns([2, 2, 1])
-    with col1:
-        from_date = st.date_input("From", value=None, key="sc_from", format="YYYY-MM-DD")
-    with col2:
-        to_date = st.date_input("To", value=None, key="sc_to", format="YYYY-MM-DD")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔄 Load", key="sc_load"):
-            st.session_state["salary_check_df"] = get_salary_check(
-                from_date=str(from_date) if from_date else None,
-                to_date=str(to_date) if to_date else None,
-            )
-    if "salary_check_df" in st.session_state:
-        df = st.session_state["salary_check_df"]
-        if not df.empty:
-            _render_html_table(df)
+    # ── ✅ Robust, physically-bounded mileage estimate — computed ALWAYS
+    # (not just when the toggle is on), because the old "Avg (Actual KM
+    # basis)" line used a period-only ratio (this period's actual_km ÷
+    # this period's diesel) which is mathematically broken whenever fill
+    # days don't line up with the period boundary — that's what produced
+    # impossible numbers like 61.58 km/L. This line now always shows the
+    # robust, full-history estimate so it stays realistic and doesn't
+    # jump around when you change the period. ──
+    full_fills = get_all_fuel_fills(bus_number)
+    estimate   = estimate_bus_mileage(full_vr, full_fills, fuel_type=fuel_type)
+
+    if estimate.get("avg_kmpl", 0) > 0:
+        display_avg_actual_km = estimate["avg_kmpl"]
+        avg_actual_sub = f"{estimate['intervals_used']} fill-intervals se · {estimate['trend']}"
+        if estimate.get("intervals_dropped"):
+            avg_actual_sub += f" · {estimate['intervals_dropped']} impossible fill(s) ignored"
+        if estimate.get("range_capped"):
+            avg_actual_sub += " · ⚠️ capped to realistic range"
+    else:
+        display_avg_actual_km = full["avg_actual_km"]
+        avg_actual_sub = "⏳ abhi kaafi data nahi (fallback: is period ka ratio)"
+
+    # ── Expected {fuel} Cost — toggle ON par isi robust estimate se
+    # fuel_avg override hota hai; OFF par manual number hi (transparently)
+    # use hota hai. ──
+    data_note = None
+    if use_data_driven:
+        cost_result = expected_diesel_cost(estimate, full["actual_km"], price, fuel_type=fuel_type)
+        fuel_avg = cost_result["avg_kmpl"]
+        if cost_result["used_fallback"]:
+            data_note = "⏳ abhi kaafi data nahi — manual avg use hua"
         else:
-            st.info("No data found.")
+            data_note = f"📊 {cost_result['intervals_used']} fill-intervals se · {cost_result['trend']}"
+            if cost_result.get("range_capped"):
+                data_note += " · ⚠️ capped to realistic range"
+
+    def _exp_cost(km):
+        return (km / fuel_avg) * price if fuel_avg > 0 else 0.0
+
+    expected_fuel_cost = _exp_cost(full["actual_km"])
+
+    # ── Expenses & Driver Salary ──
+    salary_savings = full["expected_salary"] - full["salary_paid"]
+    final_bachat = full["final_payment"] - full["diesel_cost"] - full["expenses"] - full["expected_salary"]
+
+    month_label = date(2000, br_month, 1).strftime("%B")
+
+    # ── Duty summary ──
+    st.markdown(f"#### 📊 {bus_number} — {month_label} {year} ({br_period}) Summary")
+    s1, s2, s3, s4 = st.columns(4)
+    with s1: _metric_card("📅 Present Days", str(full["present_days"]), sublabel=_sub("", "present_days", fmt_int))
+    with s2: _metric_card("🏖️ On Leave", str(full["leave_days"]), sublabel=_sub("", "leave_days", fmt_int))
+    with s3: _metric_card("🛣️ Actual KM", f"{full['actual_km']:,.0f}")
+    with s4: _metric_card("🎯 Efficiency", f"{full['efficiency']}%", sublabel=_sub("", "efficiency", fmt_pct))
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Diesel/CNG ──
+    def _expected_cost_sub():
+        base = f"@ {fuel_avg} {unit} · ₹{price:.2f}/{price_unit}"
+        if data_note:
+            base += f"<br>{data_note}"
+        if not show_split:
+            return base
+        return (f"{base}<br>{fmt_rs(_exp_cost(p1_metrics['actual_km']))}"
+                f"  ·  {fmt_rs(_exp_cost(p2_metrics['actual_km']))}")
+
+    st.markdown(f"#### ⛽ {fuel}")
+    d1, d2, d3, d4, d5 = st.columns(5)
+    with d1:
+        _metric_card(f"Total {fuel}", f"{full['diesel']:.2f} L",
+                     sublabel=_sub(f"{full['diesel_days']} din", "diesel", fmt_l))
+    with d2:
+        _metric_card("Total Cost", f"₹{full['diesel_cost']:,.0f}", sublabel=_sub("", "diesel_cost", fmt_rs))
+    with d3:
+        _metric_card("Avg (Diesel KM basis)", f"{full['avg_diesel_km']:.2f} km/L",
+                     sublabel=_sub("", "avg_diesel_km", fmt_kml))
+    with d4:
+        _metric_card("Avg (Actual KM basis)", f"{display_avg_actual_km:.2f} km/L", sublabel=avg_actual_sub)
+    with d5:
+        _metric_card(f"Expected {fuel} Cost", f"₹{expected_fuel_cost:,.0f}", sublabel=_expected_cost_sub())
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Payment ──
+    st.markdown("#### 💰 Payment")
+    p1, p2 = st.columns(2)
+    with p1:
+        _metric_card("Income", f"₹{full['income']:,.0f}",
+                     sublabel=_sub("total income", "income", fmt_rs))
+    with p2:
+        _metric_card("Final Payment", f"₹{full['final_payment']:,.0f}",
+                     sublabel=_sub(f"{int(full['tax_pct']*100)}% tax + fixed deduction + KM shortfall minus", "final_payment", fmt_rs))
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Expenses & Driver Salary ──
+    st.markdown("#### 🧾 Expenses & Driver Salary")
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        _metric_card("Vehicle Expenses", f"₹{full['expenses']:,.0f}", sublabel=_sub("", "expenses", fmt_rs))
+    with e2:
+        _metric_card("Driver Salary Paid", f"₹{full['salary_paid']:,.0f}", sublabel=_sub("", "salary_paid", fmt_rs))
+    with e3:
+        _metric_card("Expected Driver Salary", f"₹{full['expected_salary']:,.0f}",
+                     sublabel=_sub("duties × per-duty rate se", "expected_salary", fmt_rs))
+
+    # ↻ recurring kharche (installment/insurance) ka hissa kitna shamil hai
+    rec_part = (float(exp.loc[exp["Category"].astype(str).str.contains("↻", regex=False), "Amount"].sum())
+                if not exp.empty else 0.0)
+    if rec_part > 0:
+        st.caption(f"↻ Vehicle Expenses me ₹{rec_part:,.0f} recurring kharche (installment/insurance) ka is period ka hissa shamil hai. "
+                   f"Rules Expenses page me set hote hain.")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Salary bachat strip + Final Bachat hero box (glossy) ──
+    st.markdown(
+        f"<div class='gl-strip{' bad' if salary_savings < 0 else ''}'>"
+        f"<span>💰 Salary Savings/Bachat (Expected − Paid)</span><b>{fmt_rs(salary_savings)}</b></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"<div class='gl-hero{' neg' if final_bachat < 0 else ''}'>"
+        f"<span>Final Bachat (Final Payment − Diesel − Expenses − Expected Driver Salary)</span>"
+        f"<b>{fmt_rs(final_bachat)}</b></div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # ── Maintenance ──
+    st.markdown("#### 🔧 Maintenance")
+    overdue_shown = False
+    if not maint_all.empty:
+        due_check = maint_all[maint_all["Next Due Date"].notna()].copy()
+        if not due_check.empty:
+            due_check["Next Due Date"] = pd.to_datetime(due_check["Next Due Date"])
+            overdue = due_check[due_check["Next Due Date"] < pd.Timestamp(date.today())]
+            for _, r in overdue.iterrows():
+                st.error(f"⚠️ {r['Service Type']} overdue since {r['Next Due Date'].date()}")
+                overdue_shown = True
+    if not overdue_shown:
+        st.caption("Koi overdue maintenance nahi hai.")
+
+    if not maint.empty:
+        st.caption(f"📅 Is period ({month_label} {year}, {br_period}) ke maintenance records:")
+        _render_html_table(maint.drop(columns=["id"], errors="ignore").head(10))
+    else:
+        st.info("Is period ke liye koi maintenance record nahi mila.")
+
+    # ── Driver Salary detail (is period ke liye) ──
+    if not sal.empty:
+        st.markdown("#### 👤 Driver Salary Records (is period)")
+        show_sal = sal.drop(columns=["id", "Updated By"], errors="ignore").copy()
+        show_sal["Date"] = show_sal["Date"].dt.strftime("%Y-%m-%d")
+        _render_html_table(show_sal)
+
+    # ── 📥 Poora Bus Report ek PDF me download karo — sab kuch (Summary,
+    # Diesel, Payment, Expenses/Salary, Final Bachat, Maintenance, Driver
+    # Salary records) ek hi file mein. ──
+    st.markdown("<br>", unsafe_allow_html=True)
+    report_pdf = _generate_bus_report_pdf(
+        bus_number, year, br_month, br_period, full, fuel, fuel_avg, unit,
+        price, price_unit, expected_fuel_cost, data_note, salary_savings,
+        final_bachat, maint, sal,
+    )
+    st.download_button(
+        "📥 Download Full Report (PDF)", data=report_pdf,
+        file_name=f"bus_report_{bus_number}_{date(2000, br_month, 1).strftime('%B')}_{year}_{br_period.replace('-', '_')}.pdf",
+        mime="application/pdf", key=f"br_pdf_{bus_number}", width='stretch',
+    )
