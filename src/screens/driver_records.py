@@ -588,32 +588,46 @@ def driver_report_view():
         options=all_drivers, key="dr_search_driver",
     )
 
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
+    c_type, c_year, c_a, c_b, c_btn = st.columns([2, 1, 2, 2, 1])
+    with c_type:
+        dr_rtype = st.selectbox("Report type", REPORT_TYPES, index=1, key="dr_rtype")
+    with c_year:
         dr_year = st.selectbox(
             "Year", options=_year_options(),
-            index=_year_options().index(date.today().year),
-            key="dr_year",
+            index=_year_options().index(date.today().year), key="dr_year",
         )
-    with col1:
-        dr_month = st.selectbox(
-            "Month", options=list(range(1, 13)), index=date.today().month - 1,
-            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="dr_month",
-        )
-    with col2:
-        dr_period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="dr_period")
-    with col3:
+
+    dr_month, dr_half, dr_quarter, dr_hy = date.today().month, "1-15", "Q1", "H1"
+    with c_a:
+        if dr_rtype in ("Half-month", "Monthly"):
+            dr_month = st.selectbox(
+                "Month", options=list(range(1, 13)), index=date.today().month - 1,
+                format_func=lambda x: date(2000, x, 1).strftime("%B"), key="dr_month",
+            )
+        elif dr_rtype == "Quarterly":
+            dr_quarter = st.selectbox(
+                "Quarter", ["Q1", "Q2", "Q3", "Q4"],
+                index=(date.today().month - 1) // 3, key="dr_quarter",
+            )
+        elif dr_rtype == "Half-yearly":
+            dr_hy = st.selectbox(
+                "Half", ["H1", "H2"], index=0 if date.today().month <= 6 else 1,
+                format_func=lambda x: "H1 (Jan–Jun)" if x == "H1" else "H2 (Jul–Dec)",
+                key="dr_hy",
+            )
+    with c_b:
+        if dr_rtype == "Half-month":
+            dr_half = st.radio(
+                "Period", ["1-15", "16-31"],
+                index=0 if date.today().day <= 15 else 1,
+                horizontal=True, key="dr_half",
+            )
+    with c_btn:
         st.markdown("<br>", unsafe_allow_html=True)
         load = st.button("🔄 Load Report", key="dr_load", type='primary', use_container_width=True)
 
-    if dr_period == "1-15":
-        from_date, to_date = f"{dr_year}-{dr_month:02d}-01", f"{dr_year}-{dr_month:02d}-15"
-    elif dr_period == "16-31":
-        last_day = calendar.monthrange(dr_year, dr_month)[1]
-        from_date, to_date = f"{dr_year}-{dr_month:02d}-16", f"{dr_year}-{dr_month:02d}-{last_day}"
-    else:
-        last_day = calendar.monthrange(dr_year, dr_month)[1]
-        from_date, to_date = f"{dr_year}-{dr_month:02d}-01", f"{dr_year}-{dr_month:02d}-{last_day}"
+    from_date, to_date, label = _report_range(dr_rtype, dr_year, dr_month, dr_half, dr_quarter, dr_hy)
+    st.caption(f"📅 {label} · {from_date} → {to_date}")
 
     report_key = f"dr_report_{driver_name}_{from_date}_{to_date}"
     if load or report_key not in st.session_state:
@@ -651,7 +665,7 @@ def driver_report_view():
     st.markdown("---")
 
     # ── Summary cards ──
-    st.markdown(f"#### 📊 {driver_name} — Monthly Summary")
+    st.markdown(f"#### 📊 {driver_name} — {dr_rtype} Summary · {label}")
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("🚌 Vehicles Chalayi", len(report["buses"]))
     s2.metric("📅 Total Duties", report["total_duties"])
@@ -705,3 +719,5 @@ def driver_report_view():
                 st.rerun()
             else:
                 st.warning("⚠️ Naya naam khaali ya same nahi hona chahiye.")
+
+
