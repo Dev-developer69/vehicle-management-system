@@ -1,4 +1,5 @@
 import io
+import re
 import time
 import streamlit as st
 import pandas as pd
@@ -39,6 +40,11 @@ def _retry(fn, *args, tries=3, **kwargs):
             if attempt == tries - 1:
                 raise
             time.sleep(0.5 * (attempt + 1))
+
+
+def _slug(s) -> str:
+    """File name ke liye safe text."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(s)).strip("_")
 
 
 # ══════════════════════════════════════════════
@@ -290,6 +296,7 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
         "avg_diesel_km": avg_via_diesel_km, "avg_actual_km": avg_via_actual_km,
         "raw_payment": raw_payment, "final_payment": final_payment, "tax_pct": tax_pct,
         "expenses": total_expenses, "salary_paid": total_salary, "expected_salary": expected_salary,
+        "diesel_km_total": float(total_diesel_km), "diesel_for_km": float(diesel_for_km_calc),   # ✅ multi-month avg ke liye
     }
 
 
@@ -403,7 +410,7 @@ def _get_vehicle_records_for_period(bus_number: str, year: int, month: int, peri
 
 def _period_frames(bus_number: str, year: int, month: int, period: str, from_date: str, to_date: str):
     """Ek bus ke period-filtered vr / fills / expenses / salary frames —
-    single-bus report jaisa hi filtering (All Buses view ke liye reuse)."""
+    single-bus report jaisa hi filtering."""
     vr = _get_vehicle_records_for_period(bus_number, year, month, period)
     fills = get_fuel_fills(bus_number, from_date, to_date)
 
@@ -414,6 +421,126 @@ def _period_frames(bus_number: str, year: int, month: int, period: str, from_dat
         sal["Date"] = pd.to_datetime(sal["Date"])
         sal = sal[(sal["Date"] >= pd.Timestamp(from_date)) & (sal["Date"] <= pd.Timestamp(to_date))]
     return vr, fills, exp, sal
+
+
+# ══════════════════════════════════════════════
+# 🗓️ REPORT TYPE — Half-month / Monthly / Quarterly / Half-yearly / Yearly
+# (Fleet Dashboard jaisa). Single Bus aur All Buses dono me same selector.
+# Har selection ko "segments" [(year, month, period), ...] me todte hain:
+#   Half-month = 1 segment (1-15 ya 16-31), Monthly = 1 segment (01-31),
+#   Quarterly = 3, Half-yearly = 6, Yearly = 12 (har mahina '01-31').
+# Har segment ka payment (tax / 80%-85% shortfall / slab) Vehicle Records jaisa
+# alag nikalta hai, phir sab jod diye jaate hain.
+# ══════════════════════════════════════════════
+REPORT_TYPES = ["Half-month", "Monthly", "Quarterly", "Half-yearly", "Yearly"]
+_ADD_KEYS = ["present_days", "leave_days", "actual_km", "sched_km", "income", "diesel", "diesel_cost",
+             "diesel_days", "raw_payment", "final_payment", "expenses", "salary_paid", "expected_salary",
+             "diesel_km_total", "diesel_for_km"]
+
+
+def _report_selector(prefix: str, load_label: str, load_key: str) -> dict:
+    """Report type + Year + Month/Quarter/Half/Period + Load button dikhata hai aur
+    selection ko segments, label aur date-range me badal ke return karta hai."""
+    today = date.today()
+    mabbr = lambda m: date(2000, m, 1).strftime("%b")
+    mfull = lambda m: date(2000, m, 1).strftime("%B")
+
+    c_type, c_year, c_a, c_b, c_btn = st.columns([2, 1, 2, 2, 1])
+    with c_type:
+        rtype = st.selectbox("Report type", REPORT_TYPES, index=1, key=f"{prefix}_rtype")
+    with c_year:
+        year = year_selectbox(key=f"{prefix}_year")
+
+    month, half, quarter, hy = today.month, "1-15", "Q1", "H1"
+    with c_a:
+        if rtype in ("Half-month", "Monthly"):
+            month = st.selectbox("Month", options=list(range(1, 13)), index=today.month - 1,
+                                 format_func=mfull, key=f"{prefix}_month")
+        elif rtype == "Quarterly":
+            quarter = st.selectbox("Quarter", ["Q1", "Q2", "Q3", "Q4"],
+                                   index=(today.month - 1) // 3, key=f"{prefix}_quarter")
+        elif rtype == "Half-yearly":
+            hy = st.selectbox("Half", ["H1", "H2"], index=0 if today.month <= 6 else 1,
+                              format_func=lambda x: "H1 (Jan-Jun)" if x == "H1" else "H2 (Jul-Dec)",
+                              key=f"{prefix}_hy")
+    with c_b:
+        if rtype == "Half-month":
+            half = st.radio("Period", ["1-15", "16-31"], index=0 if today.day <= 15 else 1,
+                            horizontal=True, key=f"{prefix}_half")
+    with c_btn:
+        st.markdown("<br>", unsafe_allow_html=True)
+        load = st.button(load_label, key=load_key, type="primary", width="stretch")
+
+    if rtype == "Half-month":
+        segs, label = [(year, month, half)], f"{mfull(month)} {year} ({half})"
+    elif rtype == "Monthly":
+        segs, label = [(year, month, "01-31")], f"{mfull(month)} {year} (01-31)"
+    else:
+        if rtype == "Quarterly":
+            sm = {"Q1": 1, "Q2": 4, "Q3": 7, "Q4": 10}[quarter]
+            months = list(range(sm, sm + 3))
+            label = f"{quarter} {year} ({mabbr(months[0])}-{mabbr(months[-1])})"
+        elif rtype == "Half-yearly":
+            months = list(range(1, 7)) if hy == "H1" else list(range(7, 13))
+            label = f"{hy} {year} ({mabbr(months[0])}-{mabbr(months[-1])})"
+        else:
+            months, label = list(range(1, 13)), f"Year {year}"
+        segs = [(year, m, "01-31") for m in months]
+
+    start = _get_date_range(*segs[0])[0]
+    end = _get_date_range(*segs[-1])[1]
+    return {"rtype": rtype, "year": year, "month": segs[0][1], "period": segs[0][2], "segs": segs,
+            "label": label, "start": start, "end": end,
+            "from_date": str(start.date()), "to_date": str(end.date()), "load": load}
+
+
+def _vr_for_segments(all_vr: pd.DataFrame, segs: list) -> pd.DataFrame:
+    """Segments ke vehicle records (Next-flag aware) ka union."""
+    if all_vr is None or all_vr.empty:
+        return pd.DataFrame() if all_vr is None else all_vr
+    v = all_vr.copy()
+    v["Date"] = pd.to_datetime(v["Date"])
+    if "Next" not in v.columns:
+        v["Next"] = False
+    parts = [v[_period_mask(v, y, m, p)] for (y, m, p) in segs]
+    out = pd.concat(parts) if parts else v.iloc[0:0]
+    return out[~out.index.duplicated(keep="first")]
+
+
+def _metrics_for_segments(bus, segs, all_vr, fills, exp, sal, sched_per_day=None, rate_cache=None):
+    """Har segment ke metrics alag nikalta hai (apna tax / shortfall / slab).
+    Jis segment me vehicle record nahi, wo skip. Returns [((y, m, p), metrics), ...]"""
+    if sched_per_day is None:
+        sched_per_day = _retry(get_scheduled_km, bus)
+    if rate_cache is None:
+        rate_cache = {}
+    if all_vr is None or all_vr.empty:
+        return []
+    v = all_vr.copy()
+    v["Date"] = pd.to_datetime(v["Date"])
+    if "Next" not in v.columns:
+        v["Next"] = False
+    out = []
+    for (y, m, p) in segs:
+        vr_s = v[_period_mask(v, y, m, p)]
+        if vr_s.empty:
+            continue
+        s, e = _get_date_range(y, m, p)
+        met = _compute_period_metrics(
+            vr_s, _filter_by_range(fills, s, e), _filter_by_range(exp, s, e), _filter_by_range(sal, s, e),
+            bus, sched_per_day, rate_cache, year=y, month=m, period=p, all_vr=all_vr)
+        out.append(((y, m, p), met))
+    return out
+
+
+def _sum_metrics(ms: list) -> dict:
+    """Segments ke metrics ko jod ke ek dict banata hai (efficiency / avg dobara nikalte hain)."""
+    out = {k: sum(m[k] for m in ms) for k in _ADD_KEYS}
+    out["efficiency"] = round(out["actual_km"] / out["sched_km"] * 100, 1) if out["sched_km"] > 0 else 0.0
+    out["avg_diesel_km"] = round(out["diesel_km_total"] / out["diesel_for_km"], 2) if out["diesel_for_km"] > 0 else 0.0
+    out["avg_actual_km"] = round(out["actual_km"] / out["diesel"], 2) if out["diesel"] > 0 else 0.0
+    out["tax_pct"] = ms[0]["tax_pct"] if ms else 0
+    return out
 
 
 # ══════════════════════════════════════════════
@@ -475,7 +602,7 @@ def _pdf_data_table(pdf: FPDF, df: pd.DataFrame, max_rows: int = 15):
     pdf.ln(3)
 
 
-def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str,
+def _generate_bus_report_pdf(bus_number: str, label: str,
                               full: dict, fuel: str, fuel_avg: float, unit: str,
                               price: float, price_unit: str, expected_fuel_cost: float,
                               data_note, salary_savings: float, final_bachat: float,
@@ -486,11 +613,10 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=12)
 
-    month_name = date(2000, month, 1).strftime("%B")
     pdf.set_font("Helvetica", "B", 15)
-    pdf.cell(0, 10, _safe_pdf_text(f"Bus Report — {bus_number}"), ln=True, align="C")
+    pdf.cell(0, 10, _safe_pdf_text(f"Bus Report - {bus_number}"), ln=True, align="C")
     pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 7, _safe_pdf_text(f"{month_name} {year}  ({period})"), ln=True, align="C")
+    pdf.cell(0, 7, _safe_pdf_text(label), ln=True, align="C")
     pdf.ln(4)
 
     _pdf_kv_section(pdf, "Summary", [
@@ -557,7 +683,9 @@ def _generate_bus_report_pdf(bus_number: str, year: int, month: int, period: str
 # Fuel: "Expected" (Actual KM ÷ Avg × price) ya "Actual" (asli fills) — radio se chuno.
 # Driver Salary: "Expected" ya "Paid" — alag radio se chuno.
 # Kharche wale columns editable hain (what-if / adjustment) — edits sirf
-# is page ke table, charts aur PDF me lagte hain, DB me save nahi hote.
+# is page ke table, charts aur PDF me lagte hain, DB me save nahi hote
+# (jab tak 💾 Save edits na dabao — wo bhi sirf Half-month / Monthly me).
+# Buses multiselect se chuno — hati hui bus ka data kahin nahi dikhta.
 # ══════════════════════════════════════════════
 # DB column (bus_report_adjustments) -> table column
 _ADJ_MAP = {
@@ -597,6 +725,34 @@ def _expected_fuel_for_bus(bus, m, from_date, to_date, use_dd=False):
         est = estimate_bus_mileage(_retry(get_vehicle_records, bus), _retry(get_all_fuel_fills, bus), fuel_type=ftype)
         avg = expected_diesel_cost(est, m["actual_km"], price, fuel_type=ftype)["avg_kmpl"]
     return (m["actual_km"] / avg) * price if avg > 0 else 0.0
+
+
+def _all_bus_row(bus, segs, from_date, to_date, use_dd, rate_cache):
+    """All Buses table ki ek bus ki row (selected report type ke saare segments jod ke).
+    None = is range me is bus ka record nahi."""
+    all_vr = _retry(get_vehicle_records, bus)
+    if all_vr.empty:
+        return None
+    fills = _retry(get_fuel_fills, bus, from_date, to_date)
+    exp = _retry(_expenses_for_range, bus, from_date, to_date)
+    sal = _retry(get_driver_salary, bus_number=bus)
+    per_seg = _metrics_for_segments(bus, segs, all_vr, fills, exp, sal, None, rate_cache)
+    if not per_seg:
+        return None
+    m = _sum_metrics([x for _, x in per_seg])
+    return {
+        "Bus": bus,
+        "Present Days": m["present_days"],
+        "Actual KM": round(m["actual_km"]),
+        "Income": round(m["income"]),
+        "Final Payment": round(m["final_payment"]),
+        "Fuel Cost": round(m["diesel_cost"]),
+        "Fuel Cost (Expected)": round(_expected_fuel_for_bus(bus, m, from_date, to_date, use_dd)),
+        "Vehicle Expenses": round(m["expenses"]),
+        "Other Expense": 0,
+        "Driver Salary (Expected)": round(m["expected_salary"]),
+        "Driver Salary (Paid)": round(m["salary_paid"]),
+    }
 
 
 def _with_total_row(df: pd.DataFrame) -> pd.DataFrame:
@@ -1165,7 +1321,7 @@ def _build_chart_images(ch: pd.DataFrame, sal_col: str, salary_basis: str, tot: 
     return imgs
 
 
-def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period: str,
+def _generate_all_buses_pdf(show_df: pd.DataFrame, label: str,
                             tot: pd.Series, salary_basis: str, chart_imgs: list = None, insights: list = None,
                             fuel_basis: str = "Actual") -> bytes:
     """All Buses ka summary + final table + saare charts ek landscape PDF me."""
@@ -1176,7 +1332,7 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
     pdf.set_font("Helvetica", "B", 15)
     pdf.cell(0, 9, _safe_pdf_text("All Buses Report"), ln=True, align="C")
     pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 7, _safe_pdf_text(f"{date(2000, month, 1).strftime('%B')} {year}  ({period})"), ln=True, align="C")
+    pdf.cell(0, 7, _safe_pdf_text(label), ln=True, align="C")
     pdf.ln(3)
 
     _pdf_kv_section(pdf, "Summary", [
@@ -1252,19 +1408,21 @@ def _generate_all_buses_pdf(show_df: pd.DataFrame, month: int, year: int, period
 
 
 def _all_buses_view(accessible):
-    c1, c2, c3, c4 = st.columns([1, 2, 2, 1])
-    with c1:
-        year = year_selectbox(key="brall_year")
-    with c2:
-        month = st.selectbox(
-            "Month", options=list(range(1, 13)), index=date.today().month - 1,
-            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="brall_month",
-        )
-    with c3:
-        period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="brall_period")
-    with c4:
-        st.markdown("<br>", unsafe_allow_html=True)
-        load = st.button("🔄 Load All", key="brall_load", type="primary", width='stretch')
+    sel = _report_selector("brall", "🔄 Load All", "brall_load")
+    year, month, period = sel["year"], sel["month"], sel["period"]
+    rtype, segs, label = sel["rtype"], sel["segs"], sel["label"]
+    from_date, to_date, load = sel["from_date"], sel["to_date"], sel["load"]
+    can_save = rtype in ("Half-month", "Monthly")   # saved edits DB me year/month/period se bante hain
+    st.caption(f"📅 {label} · {from_date} → {to_date}")
+
+    # ✅ Bus select / unselect — hati hui bus ka data table, cards, charts, PDF kahin nahi dikhega
+    selected = st.multiselect(
+        "🚌 Kaunsi buses dikhani hain? (jise hatana ho uska ✕ dabao)",
+        options=list(accessible), default=list(accessible), key="brall_buses",
+    )
+    if not selected:
+        st.info("Kam se kam ek bus chuno.")
+        return
 
     # ✅ Expected fuel ke liye data-driven average (Single Bus page wale checkbox jaisa)
     use_dd = st.checkbox("📊 Expected fuel ke liye data-driven average use karo", value=False, key="brall_dd")
@@ -1274,56 +1432,41 @@ def _all_buses_view(accessible):
         st.session_state["brall_ver"] = st.session_state.get("brall_ver", 0) + 1
     ver = st.session_state.get("brall_ver", 0)
 
-    start, end = _get_date_range(year, month, period)
-    from_date, to_date = str(start.date()), str(end.date())
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    # ✅ br_all4: payment ab Vehicle Records jaisa (daily-split tax + shortfall). date.today() key me hai
-    # kyunki chal rahe period ka tax roz badalta hai.
-    ckey = f"br_all4_{from_date}_{to_date}_{'|'.join(accessible)}_{rules_sig}_{use_dd}_{date.today()}"
+    # dkey = bus-wise data cache. date.today() key me hai kyunki chal rahe period ka tax roz badalta hai.
+    dkey = f"br_all5_{from_date}_{to_date}_{rules_sig}_{use_dd}_{date.today()}"
+    ckey = f"{dkey}_{'|'.join(selected)}"          # editor key — selection badle to edits reset
 
-    # ── Data fetch (cached) — sirf "Load All" dabane par ya pehli baar refresh hota hai ──
-    if load or ckey not in st.session_state:
-        rows, skipped = [], []
+    # ── Data fetch (bus-wise cache) — "Load All" par sab dobara, warna sirf nayi chuni hui buses ──
+    if load or dkey not in st.session_state:
+        st.session_state[dkey] = {}
+    bus_cache = st.session_state[dkey]
+    missing = [b for b in selected if b not in bus_cache]
+    if missing:
         rate_cache = {}
-        with st.spinner("Saari buses ka data load ho raha hai..."):
-            for bus in accessible:
-                vr, fills, exp, sal = _retry(_period_frames, bus, year, month, period, from_date, to_date)
-                if vr.empty:
-                    # Record hi nahi hai to skip — warna fixed tax/deduction minus karke galat loss dikha deta
-                    skipped.append(bus)
-                    continue
-                all_vr = _retry(get_vehicle_records, bus)   # ✅ 80%/85% shortfall poore month ke records se
-                m = _compute_period_metrics(vr, fills, exp, sal, bus, None, rate_cache,
-                                            year=year, month=month, period=period, all_vr=all_vr)
-                rows.append({
-                    "Bus": bus,
-                    "Present Days": m["present_days"],
-                    "Actual KM": round(m["actual_km"]),
-                    "Income": round(m["income"]),
-                    "Final Payment": round(m["final_payment"]),
-                    "Fuel Cost": round(m["diesel_cost"]),
-                    "Fuel Cost (Expected)": round(_expected_fuel_for_bus(bus, m, from_date, to_date, use_dd)),
-                    "Vehicle Expenses": round(m["expenses"]),
-                    "Other Expense": 0,
-                    "Driver Salary (Expected)": round(m["expected_salary"]),
-                    "Driver Salary (Paid)": round(m["salary_paid"]),
-                })
-        st.session_state[ckey] = (pd.DataFrame(rows), skipped)
+        with st.spinner("Buses ka data load ho raha hai..."):
+            for bus in missing:
+                bus_cache[bus] = _all_bus_row(bus, segs, from_date, to_date, use_dd, rate_cache)
 
-    computed, skipped = st.session_state[ckey]
+    rows = [bus_cache[b] for b in selected if bus_cache[b] is not None]
+    skipped = [b for b in selected if bus_cache[b] is None]
+    computed = pd.DataFrame(rows)
     if computed.empty:
-        st.info("📭 Is period me kisi bhi bus ka record nahi mila.")
+        st.info("📭 Is period me chuni hui kisi bhi bus ka record nahi mila.")
         return
 
-    # ── 💾 DB me saved edits (bus_report_adjustments) — calculated values ke upar override ──
-    skey = f"{ckey}_saved"
-    if load or skey not in st.session_state:
-        try:
-            st.session_state[skey] = _retry(get_bus_report_adjustments, year, month, period)
-        except Exception as e:
-            st.session_state[skey] = {}
-            st.warning(f"Saved edits load nahi hue (table / RLS policy check karo): {e}")
-    saved = st.session_state[skey]
+    # ── 💾 DB me saved edits (bus_report_adjustments) — sirf Half-month / Monthly me ──
+    skey = f"{dkey}_saved"
+    if not can_save:
+        saved = {}
+    else:
+        if load or skey not in st.session_state:
+            try:
+                st.session_state[skey] = _retry(get_bus_report_adjustments, year, month, period)
+            except Exception as e:
+                st.session_state[skey] = {}
+                st.warning(f"Saved edits load nahi hue (table / RLS policy check karo): {e}")
+        saved = st.session_state[skey]
 
     base = computed.copy()
     base[_EDIT_COLS + ["Fuel Cost (Expected)"]] = base[_EDIT_COLS + ["Fuel Cost (Expected)"]].astype(float)
@@ -1347,7 +1490,7 @@ def _all_buses_view(accessible):
                                 horizontal=True, key="brall_salbasis")
     sal_col = f"Driver Salary ({salary_basis})"
 
-    st.markdown(f"#### 📊 All Buses — {date(2000, month, 1).strftime('%B')} {year} ({period})")
+    st.markdown(f"#### 📊 All Buses — {label}")
     cards = st.container()   # cards neeche edit hone ke baad fill honge
 
     # ── ✏️ Editable kharche ──
@@ -1357,6 +1500,9 @@ def _all_buses_view(accessible):
                "(Vehicle Expenses me installment/insurance jaise recurring kharche apne periods me baante hue hain.) "
                "Fuel (Exp) sirf dekhne ke liye hai — fuel radio 'Expected' ho to bachat me wahi count hota hai, "
                "'Actual' ho to editable Fuel cell count hota hai.")
+    if not can_save:
+        st.caption("ℹ️ Quarterly / Half-yearly / Yearly me edits sirf is page pe lagte hain (what-if). "
+                   "DB me Save sirf Half-month ya Monthly report me hota hai.")
     if saved:
         st.caption(
             f"💾 Saved edits lage hue hain: {', '.join(saved.keys())}. Saved row ki values calculated values ko "
@@ -1401,11 +1547,13 @@ def _all_buses_view(accessible):
 
     with btn_row:
         bb1, bb2, bb3, bb4 = st.columns(4)
-        save_clicked = bb1.button("💾 Save edits", key="brall_save", type="primary", width='stretch')
+        save_clicked = bb1.button("💾 Save edits", key="brall_save", type="primary", width='stretch',
+                                  disabled=not can_save)
         undo_clicked = bb2.button("↩️ Undo (unsaved)", key="brall_undo", width='stretch')
         reset_clicked = bb3.button("↩️ Tick kiye rows reset", key="brall_reset_rows", width='stretch',
-                                   disabled=not reset_buses)
-        del_clicked = bb4.button("🗑️ Saare saved edits hatao", key="brall_del", width='stretch', disabled=not saved)
+                                   disabled=(not reset_buses) or (not can_save))
+        del_clicked = bb4.button("🗑️ Saare saved edits hatao", key="brall_del", width='stretch',
+                                 disabled=(not saved) or (not can_save))
 
     if undo_clicked:
         st.session_state["brall_ver"] = ver + 1
@@ -1432,23 +1580,26 @@ def _all_buses_view(accessible):
         ed_i["Fuel Cost"] = fuel_actual          # Expected mode me expected value galti se save na ho
         changed = ((ed_i - comp_i).abs() > 0.5).any(axis=1).values
         changed_buses = list(ed_i.index[changed])
-        rows = [{"bus_number": bus, **{dbc: float(ed_i.loc[bus, col]) for dbc, col in _ADJ_MAP.items()}}
-                for bus in changed_buses]
-        stale = [b for b in saved if b not in changed_buses]   # wapas calculated jaisa kar diya -> saved row hatao
+        table_buses = list(ed_i.index)           # ✅ sirf abhi dikh rahi (selected) buses — baaki ke saved edits ko chhedna nahi
+        rows_to_save = [{"bus_number": bus, **{dbc: float(ed_i.loc[bus, col]) for dbc, col in _ADJ_MAP.items()}}
+                        for bus in changed_buses]
+        stale = [b for b in saved if b in table_buses and b not in changed_buses]   # wapas calculated jaisa kar diya -> saved row hatao
         try:
-            if rows:
-                _retry(save_bus_report_adjustments, year, month, period, rows)
+            if rows_to_save:
+                _retry(save_bus_report_adjustments, year, month, period, rows_to_save)
             if stale:
                 _retry(delete_bus_report_adjustments, year, month, period, stale)
         except Exception as e:
             st.error(f"❌ Save nahi hua: {e}")
         else:
-            st.session_state[skey] = {
-                r["bus_number"]: {k: v for k, v in r.items() if k != "bus_number"} for r in rows
-            }
+            new_saved = {b: v for b, v in saved.items() if b not in table_buses}
+            new_saved.update({
+                r["bus_number"]: {k: v for k, v in r.items() if k != "bus_number"} for r in rows_to_save
+            })
+            st.session_state[skey] = new_saved
             st.session_state["brall_ver"] = ver + 1
             st.session_state["brall_msg"] = (
-                f"✅ {len(rows)} bus ke edits save ho gaye." if rows
+                f"✅ {len(rows_to_save)} bus ke edits save ho gaye." if rows_to_save
                 else "ℹ️ Calculated values se koi change nahi hai (saved edits hata diye)."
             )
             st.rerun()
@@ -1555,7 +1706,7 @@ def _all_buses_view(accessible):
 
     # ── 📥 Downloads (sabse last me) ──
     st.markdown("<br>", unsafe_allow_html=True)
-    fname = f"all_buses_{date(2000, month, 1).strftime('%B')}_{year}_{period.replace('-', '_')}"
+    fname = f"all_buses_{_slug(label)}"
     chart_imgs = _build_chart_images(ch, sal_col, salary_basis, tot)
     if not chart_imgs:
         st.caption("⚠️ PDF me charts ke liye requirements.txt me `matplotlib` add karo.")
@@ -1563,7 +1714,7 @@ def _all_buses_view(accessible):
     with dl1:
         st.download_button(
             "📥 Download PDF (summary + table + charts)",
-            data=_generate_all_buses_pdf(show, month, year, period, tot, salary_basis, chart_imgs, insights, fuel_basis),
+            data=_generate_all_buses_pdf(show, label, tot, salary_basis, chart_imgs, insights, fuel_basis),
             file_name=f"{fname}.pdf", mime="application/pdf", key="brall_pdf", width='stretch',
         )
     with dl2:
@@ -1638,22 +1789,12 @@ def bus_report_view():
         help="Manual number ki jagah, actual KM aur fill-history se nikala hua outlier-robust average use karega.",
     )
 
-    col_year, col1, col2, col3 = st.columns([1, 2, 2, 1])
-    with col_year:
-        year = year_selectbox(key="br_year")
-    with col1:
-        br_month = st.selectbox(
-            "Month", options=list(range(1, 13)), index=date.today().month - 1,
-            format_func=lambda x: date(2000, x, 1).strftime("%B"), key="br_month",
-        )
-    with col2:
-        br_period = st.radio("Period", ["1-15", "16-31", "01-31"], index=2, horizontal=True, key="br_period")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        load = st.button("🔄 Load Report", key="br_load", type='primary', width='stretch')
-
-    start, end = _get_date_range(year, br_month, br_period)
-    from_date, to_date = str(start.date()), str(end.date())
+    # ── ✅ Report type (Half-month / Monthly / Quarterly / Half-yearly / Yearly) ──
+    sel = _report_selector("br", "🔄 Load Report", "br_load")
+    rtype, segs, label = sel["rtype"], sel["segs"], sel["label"]
+    year, br_month = sel["year"], sel["month"]
+    start, from_date, to_date, load = sel["start"], sel["from_date"], sel["to_date"], sel["load"]
+    st.caption(f"📅 {label} · {from_date} → {to_date}")
 
     st.markdown("---")
 
@@ -1719,9 +1860,10 @@ def bus_report_view():
 
     # ── Period ka data fetch (cached) ──
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    report_key = f"br_report_v5_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v5: expenses se fuel category hata di — purana cache na dikhe
+    report_key = f"br_report_v6_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v6: report type (multi-month) support
     if load or report_key not in st.session_state:
-        vr = _get_vehicle_records_for_period(bus_number, year, br_month, br_period)
+        all_vr = get_vehicle_records(bus_number)
+        vr = _vr_for_segments(all_vr, segs)      # ✅ Next-flag aware, segments ka union
 
         fills = get_fuel_fills(bus_number, from_date, to_date)
 
@@ -1734,9 +1876,7 @@ def bus_report_view():
 
         # ── Maintenance: overdue-check poori history se (safety ke liye —
         # koi bhi purana overdue record miss na ho), display TABLE sirf is
-        # period ke records tak scoped. Pehle 'maint' poore history ka tha
-        # (period-blind), isliye Sept ke report mein bhi July/Aug ke
-        # records dikh rahe the. ──
+        # period ke records tak scoped. ──
         maint_all = get_maintenance_records(bus_number)
         maint = maint_all.copy()
         if not maint.empty:
@@ -1744,28 +1884,32 @@ def bus_report_view():
             maint = maint[(maint["Date"] >= pd.Timestamp(from_date)) & (maint["Date"] <= pd.Timestamp(to_date))]
             maint["Date"] = maint["Date"].dt.strftime("%Y-%m-%d")
 
-        st.session_state[report_key] = {"vr": vr, "fills": fills, "exp": exp, "sal": sal, "maint": maint, "maint_all": maint_all}
+        st.session_state[report_key] = {"all_vr": all_vr, "vr": vr, "fills": fills, "exp": exp, "sal": sal,
+                                        "maint": maint, "maint_all": maint_all}
 
     data = st.session_state[report_key]
     vr, fills, exp, sal = data["vr"], data["fills"], data["exp"], data["sal"]
+    full_vr = data["all_vr"]                                  # ✅ poora history — 80%/85% shortfall + mileage estimate dono me kaam aata hai
     maint = data.get("maint", pd.DataFrame())
     maint_all = data.get("maint_all", maint)
 
     if vr.empty:
-        st.info(f"📭 {bus_number} ke liye {date(2000, br_month, 1).strftime('%B')} {year} ({br_period}) me koi record nahi mila.")
+        st.info(f"📭 {bus_number} ke liye {label} me koi record nahi mila.")
         return
 
-    # ── Poore period (full/half, jo bhi selected hai) ke metrics ──
+    # ── Poore period ke metrics: har segment (half / month) alag nikal ke jod diye ──
     sched_per_day = _retry(get_scheduled_km, bus_number)   # ek hi baar DB se
     rate_cache = {}                                        # driver rates ka per-run cache
-    full_vr    = get_vehicle_records(bus_number)           # ✅ poora history — 80%/85% shortfall + mileage estimate dono me kaam aata hai
-    full = _compute_period_metrics(vr, fills, exp, sal, bus_number, sched_per_day, rate_cache,
-                                   year=year, month=br_month, period=br_period, all_vr=full_vr)   # ✅ Vehicle Records jaisa payment
+    per_seg = _metrics_for_segments(bus_number, segs, full_vr, fills, exp, sal, sched_per_day, rate_cache)
+    if not per_seg:
+        st.info(f"📭 {bus_number} ke liye {label} me koi record nahi mila.")
+        return
+    full = _sum_metrics([m for _, m in per_seg])           # ✅ Vehicle Records jaisa payment
 
-    # ── Agar poora month (01-31) selected hai, to 1-15 aur 16-31 ke
+    # ── Agar poora month (Monthly = 01-31) selected hai, to 1-15 aur 16-31 ke
     # metrics alag se nikalo — har ledger line ke sub-text me dono
     # halves ka breakdown dikhane ke liye ──
-    show_split = (br_period == "01-31")
+    show_split = (rtype == "Monthly")
     p1_metrics = p2_metrics = None
     if show_split:
         p1_start, p1_end = _get_date_range(year, br_month, "1-15")
@@ -1789,7 +1933,7 @@ def bus_report_view():
 
     def _sub(base_sublabel, key, fmt):
         """Existing sublabel (jaise '17 din') ke saath 1-15/16-31 breakdown
-        jodta hai — sirf jab 01-31 selected ho."""
+        jodta hai — sirf jab Monthly (01-31) selected ho."""
         if not show_split:
             return base_sublabel
         split_txt = _p_suffix(p1_metrics[key], p2_metrics[key], fmt)
@@ -1865,15 +2009,33 @@ def bus_report_view():
     salary_savings = full["expected_salary"] - full["salary_paid"]
     final_bachat = full["final_payment"] - full["diesel_cost"] - full["expenses"] - full["expected_salary"]
 
-    month_label = date(2000, br_month, 1).strftime("%B")
-
     # ── Duty summary ──
-    st.markdown(f"#### 📊 {bus_number} — {month_label} {year} ({br_period}) Summary")
+    st.markdown(f"#### 📊 {bus_number} — {label} Summary")
     s1, s2, s3, s4 = st.columns(4)
     with s1: _metric_card("📅 Present Days", str(full["present_days"]), sublabel=_sub("", "present_days", fmt_int))
     with s2: _metric_card("🏖️ On Leave", str(full["leave_days"]), sublabel=_sub("", "leave_days", fmt_int))
     with s3: _metric_card("🛣️ Actual KM", f"{full['actual_km']:,.0f}")
     with s4: _metric_card("🎯 Efficiency", f"{full['efficiency']}%", sublabel=_sub("", "efficiency", fmt_pct))
+
+    # ── 📆 Multi-month report (Quarterly / Half-yearly / Yearly) me mahine-wise breakdown ──
+    if len(segs) > 1:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("#### 📆 Month-wise breakdown")
+        mrows = []
+        for (y_, m_, p_), mt in per_seg:
+            mrows.append({
+                "Month": f"{date(2000, m_, 1).strftime('%b')} {y_}",
+                "Days": f"{mt['present_days']}",
+                "KM": f"{mt['actual_km']:,.0f}",
+                "Income": f"{mt['income']:,.0f}",
+                "Final Pay": f"{mt['final_payment']:,.0f}",
+                "Fuel": f"{mt['diesel_cost']:,.0f}",
+                "Veh Exp": f"{mt['expenses']:,.0f}",
+                "Salary (Exp)": f"{mt['expected_salary']:,.0f}",
+                "Bachat": f"{mt['final_payment'] - mt['diesel_cost'] - mt['expenses'] - mt['expected_salary']:,.0f}",
+            })
+        mdf = pd.DataFrame(mrows)
+        _render_html_table(mdf)
 
     st.markdown("<br>", unsafe_allow_html=True)
 
@@ -1911,8 +2073,10 @@ def bus_report_view():
         _metric_card("Income", f"₹{full['income']:,.0f}",
                      sublabel=_sub("total income", "income", fmt_rs))
     with p2:
+        pay_note = (f"{int(full['tax_pct']*100)}% tax + fixed deduction + KM shortfall minus"
+                    if len(segs) == 1 else "har mahine ka tax + fixed deduction + KM shortfall minus, phir jod")
         _metric_card("Final Payment", f"₹{full['final_payment']:,.0f}",
-                     sublabel=_sub(f"{int(full['tax_pct']*100)}% tax + fixed deduction + KM shortfall minus", "final_payment", fmt_rs))
+                     sublabel=_sub(pay_note, "final_payment", fmt_rs))
 
     st.markdown("<br>", unsafe_allow_html=True)
 
@@ -1966,7 +2130,7 @@ def bus_report_view():
         st.caption("Koi overdue maintenance nahi hai.")
 
     if not maint.empty:
-        st.caption(f"📅 Is period ({month_label} {year}, {br_period}) ke maintenance records:")
+        st.caption(f"📅 Is period ({label}) ke maintenance records:")
         _render_html_table(maint.drop(columns=["id"], errors="ignore").head(10))
     else:
         st.info("Is period ke liye koi maintenance record nahi mila.")
@@ -1983,12 +2147,12 @@ def bus_report_view():
     # Salary records) ek hi file mein. ──
     st.markdown("<br>", unsafe_allow_html=True)
     report_pdf = _generate_bus_report_pdf(
-        bus_number, year, br_month, br_period, full, fuel, fuel_avg, unit,
+        bus_number, label, full, fuel, fuel_avg, unit,
         price, price_unit, expected_fuel_cost, data_note, salary_savings,
         final_bachat, maint, sal,
     )
     st.download_button(
         "📥 Download Full Report (PDF)", data=report_pdf,
-        file_name=f"bus_report_{bus_number}_{date(2000, br_month, 1).strftime('%B')}_{year}_{br_period.replace('-', '_')}.pdf",
+        file_name=f"bus_report_{bus_number}_{_slug(label)}.pdf",
         mime="application/pdf", key=f"br_pdf_{bus_number}", width='stretch',
     )
