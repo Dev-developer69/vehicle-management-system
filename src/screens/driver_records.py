@@ -302,8 +302,42 @@ def salary_check_view():
 # Har bus ke drivers ko kitni salary di gayi — Cash/Online split ke saath.
 # Report type: Half-month / Monthly / Quarterly / Half-yearly / Yearly
 # ──────────────────────────────────────────────
+def _build_bus_salary_table(paid_df, due_df):
+    """Bus + Driver ke hisaab se Due, Cash, Online, Paid, Unpaid ek table me."""
+    if paid_df is not None and not paid_df.empty:
+        p = paid_df.assign(**{
+            "Bus Number": paid_df["Bus Number"].astype(str),
+            "Driver Name": paid_df["Driver Name"].astype(str).str.strip(),
+            "Txn": paid_df["Transaction"].astype(str).str.lower(),
+        })
+        p = (p.pivot_table(index=["Bus Number", "Driver Name"], columns="Txn",
+                           values="Salary", aggfunc="sum", fill_value=0)
+               .reindex(columns=["cash", "online"], fill_value=0)
+               .reset_index()
+               .rename(columns={"cash": "Cash", "online": "Online"}))
+    else:
+        p = pd.DataFrame(columns=["Bus Number", "Driver Name", "Cash", "Online"])
+
+    if due_df is not None and not due_df.empty:
+        d = (due_df.assign(**{
+                "Bus Number": due_df["Bus Number"].astype(str),
+                "Driver Name": due_df["Driver Name"].astype(str).str.strip(),
+            })
+            .groupby(["Bus Number", "Driver Name"], as_index=False)
+            .agg(Duties=("Duties", "sum"), Due=("Salary Due", "sum")))
+    else:
+        d = pd.DataFrame(columns=["Bus Number", "Driver Name", "Duties", "Due"])
+
+    m = p.merge(d, on=["Bus Number", "Driver Name"], how="outer")
+    for c in ["Cash", "Online", "Duties", "Due"]:
+        m[c] = pd.to_numeric(m[c], errors="coerce").fillna(0)
+    m["Paid"] = m["Cash"] + m["Online"]
+    m["Unpaid"] = m["Due"] - m["Paid"]
+    return m
+
+
 def bus_wise_salary_view():
-    st.markdown("### Bus-wise Salary Diya Gaya 🚌")
+    st.markdown("### Bus-wise Salary — Paid / Unpaid 🚌")
 
     c_type, c_year, c_a, c_b, c_btn = st.columns([2, 1, 2, 2, 1])
     with c_type:
@@ -346,12 +380,14 @@ def bus_wise_salary_view():
     from_date, to_date, label = _report_range(rtype, year, month, half, quarter, hy)
     st.caption(f"📅 {label} · {from_date} → {to_date}")
 
+    only_unpaid = st.checkbox("⏳ Sirf unpaid wale drivers/buses dikhao", key="bw_only_unpaid")
+
     accessible = get_accessible_vehicles()
     if not accessible:
         st.info("Koi accessible vehicle nahi mila.")
         return
 
-    # Auto-fetch: button dabane par, ya selection badalne par
+    # Auto-fetch: Refresh dabane par ya selection badalne par
     fetch_key = (rtype, year, month, half, quarter, hy, tuple(accessible))
     if refresh or st.session_state.get("bw_key") != fetch_key:
         frames = []
@@ -371,60 +407,65 @@ def bus_wise_salary_view():
             ]
             paid_df["Salary"] = pd.to_numeric(paid_df["Salary"], errors="coerce").fillna(0)
 
-        due_map = {}
         try:
             due_df = get_salary_check(from_date=from_date, to_date=to_date, bus_numbers=accessible)
-            if not due_df.empty:
-                due_map = (
-                    due_df.assign(**{"Bus Number": due_df["Bus Number"].astype(str)})
-                    .groupby("Bus Number")["Salary Due"].sum().to_dict()
-                )
         except Exception:
-            due_map = {}
+            due_df = pd.DataFrame()
 
         st.session_state["bw_paid"] = paid_df
-        st.session_state["bw_due"] = due_map
+        st.session_state["bw_due_df"] = due_df
         st.session_state["bw_key"] = fetch_key
 
-    paid_df = st.session_state.get("bw_paid")
-    due_map = st.session_state.get("bw_due", {})
-
-    if paid_df is None or paid_df.empty:
-        st.info("Is period me koi salary payment nahi mili.")
+    table = _build_bus_salary_table(
+        st.session_state.get("bw_paid"), st.session_state.get("bw_due_df")
+    )
+    if table.empty:
+        st.info("Is period me koi salary ya payment nahi mili.")
         return
 
     # ── Summary metrics ──
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Total diya gaya", f"₹{paid_df['Salary'].sum():,.0f}")
-    m2.metric("Vehicles", paid_df["Bus Number"].nunique())
-    m3.metric("Drivers", paid_df["Driver Name"].nunique())
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Total Due", f"₹{table['Due'].sum():,.0f}")
+    m2.metric("✅ Paid", f"₹{table['Paid'].sum():,.0f}")
+    m3.metric("⏳ Unpaid", f"₹{table['Unpaid'].sum():,.0f}")
+    m4.metric("Vehicles", table["Bus Number"].nunique())
+    m5.metric("Drivers", table["Driver Name"].nunique())
+
+    if only_unpaid:
+        table = table[table["Unpaid"] > 0]
+        if table.empty:
+            st.success("🎉 Sabka salary clear hai, koi unpaid nahi.")
+            return
 
     # ── Per-bus expander cards ──
-    for bus, g in paid_df.groupby("Bus Number"):
-        total = g["Salary"].sum()
-        due = due_map.get(bus, 0)
-        with st.expander(f"🚌 Bus {bus}  ·  Total ₹{total:,.0f}  ·  Due ₹{due:,.0f}", expanded=False):
-            pv = (
-                g.assign(Txn=g["Transaction"].astype(str).str.lower())
-                 .pivot_table(index="Driver Name", columns="Txn", values="Salary",
-                              aggfunc="sum", fill_value=0)
-                 .reindex(columns=["cash", "online"], fill_value=0)
-                 .reset_index()
-            )
-            pv["Total"] = pv["cash"] + pv["online"]
-            pv = pv.rename(columns={"cash": "Cash", "online": "Online"})
-
-            show = pv.copy()
-            for c in ["Cash", "Online", "Total"]:
-                show[c] = show[c].map("{:,.0f}".format)
-
+    for bus, g in table.groupby("Bus Number"):
+        due, paid, unpaid = g["Due"].sum(), g["Paid"].sum(), g["Unpaid"].sum()
+        icon = "✅" if unpaid <= 0 else "⏳"
+        header = (f"{icon} Bus {bus}  ·  Due ₹{due:,.0f}  ·  Paid ₹{paid:,.0f}  ·  "
+                  f"Unpaid ₹{unpaid:,.0f}")
+        with st.expander(header, expanded=bool(unpaid > 0 and only_unpaid)):
+            g = g.sort_values("Unpaid", ascending=False)
+            show = pd.DataFrame({
+                "Driver Name": g["Driver Name"].values,
+                "Duties":      g["Duties"].map("{:,.0f}".format).values,
+                "Due":         g["Due"].map("{:,.0f}".format).values,
+                "Cash":        g["Cash"].map("{:,.0f}".format).values,
+                "Online":      g["Online"].map("{:,.0f}".format).values,
+                "Paid":        g["Paid"].map("{:,.0f}".format).values,
+                "Unpaid": [
+                    f"<span style='color:{'#FF6B6B' if u > 0 else '#5CE08A'};font-weight:700;'>{u:,.0f}</span>"
+                    for u in g["Unpaid"]
+                ],
+            })
             _render_html_table(show, total_row={
                 "Driver Name": "TOTAL",
-                "Cash":   f"{pv['Cash'].sum():,.0f}",
-                "Online": f"{pv['Online'].sum():,.0f}",
-                "Total":  f"{pv['Total'].sum():,.0f}",
+                "Duties": f"{g['Duties'].sum():,.0f}",
+                "Due":    f"{due:,.0f}",
+                "Cash":   f"{g['Cash'].sum():,.0f}",
+                "Online": f"{g['Online'].sum():,.0f}",
+                "Paid":   f"{paid:,.0f}",
+                "Unpaid": f"{unpaid:,.0f}",
             })
-
 
 # ──────────────────────────────────────────────
 # SET DRIVER SALARY RATE
