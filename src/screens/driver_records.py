@@ -11,13 +11,11 @@ from src.database.db import (
     get_driver_license, save_driver_license, get_driver_report, rename_driver,
 )
 
+REPORT_TYPES = ["Half-month", "Monthly", "Quarterly", "Half-yearly", "Yearly"]
+
 
 # ──────────────────────────────────────────────
-# HELPER: Vibrant, eye-catching HTML table — teal→purple gradient header
-# (matches app theme), soft glow border, subtle hover-pop on rows, aur ek
-# glowing gradient TOTAL row. TOTAL row isi <table> ke andar hoti hai (alag
-# floating widget nahi), isliye neeche wale fixed-position footer
-# ("Created with ❤️...") se visually overlap nahi hoti.
+# HELPER: Vibrant HTML table (teal→purple header, glowing TOTAL row)
 # ──────────────────────────────────────────────
 def _render_html_table(df: pd.DataFrame, total_row: dict = None):
     cols = list(df.columns)
@@ -38,7 +36,7 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None):
 
     for i, r in enumerate(df.to_dict("records")):
         row_bg = "#182838" if i % 2 == 0 else "#1E2B3D"
-        html.append(f"<tr style='transition:background 0.2s;'>")
+        html.append("<tr style='transition:background 0.2s;'>")
         for c in cols:
             val = r.get(c, "")
             val = "" if pd.isna(val) else val
@@ -66,12 +64,37 @@ def _render_html_table(df: pd.DataFrame, total_row: dict = None):
 
 
 # ──────────────────────────────────────────────
-# HELPER: Year options — current year ± 2, taaki purane/aane wale saal
-# ka data bhi dekha ja sake (sirf hardcoded date.today().year nahi)
+# HELPER: Year options — current year ± 2
 # ──────────────────────────────────────────────
 def _year_options() -> list:
     this_year = date.today().year
     return list(range(this_year - 2, this_year + 1))
+
+
+# ──────────────────────────────────────────────
+# HELPER: Report type → (from_date, to_date, label)
+# ──────────────────────────────────────────────
+def _report_range(rtype, year, month=1, half="1-15", quarter="Q1", hy="H1"):
+    mname = lambda m: date(2000, m, 1).strftime("%B")
+    last = lambda y, m: calendar.monthrange(y, m)[1]
+
+    if rtype == "Half-month":
+        if half == "1-15":
+            return f"{year}-{month:02d}-01", f"{year}-{month:02d}-15", f"{mname(month)} {year} (1-15)"
+        return (f"{year}-{month:02d}-16", f"{year}-{month:02d}-{last(year, month)}",
+                f"{mname(month)} {year} (16-{last(year, month)})")
+    if rtype == "Monthly":
+        return f"{year}-{month:02d}-01", f"{year}-{month:02d}-{last(year, month)}", f"{mname(month)} {year}"
+    if rtype == "Quarterly":
+        sm = {"Q1": 1, "Q2": 4, "Q3": 7, "Q4": 10}[quarter]
+        em = sm + 2
+        return (f"{year}-{sm:02d}-01", f"{year}-{em:02d}-{last(year, em)}",
+                f"{quarter} {year} ({mname(sm)}–{mname(em)})")
+    if rtype == "Half-yearly":
+        sm, em = (1, 6) if hy == "H1" else (7, 12)
+        return (f"{year}-{sm:02d}-01", f"{year}-{em:02d}-{last(year, em)}",
+                f"{hy} {year} ({mname(sm)}–{mname(em)})")
+    return f"{year}-01-01", f"{year}-12-31", f"Year {year}"
 
 
 def driver_records():
@@ -84,45 +107,55 @@ def driver_records():
     if "driver_records_view" not in st.session_state:
         st.session_state["driver_records_view"] = "salary_check"
 
-    col1, col2, col3, col4 = st.columns(4)
+    cur = st.session_state["driver_records_view"]
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
-        if st.button("📊 Salary Check", type='primary' if st.session_state["driver_records_view"] == "salary_check" else 'secondary',
+        if st.button("📊 Salary Check", type='primary' if cur == "salary_check" else 'secondary',
                      use_container_width=True, key="btn_salary_check"):
             st.session_state["driver_records_view"] = "salary_check"
             st.rerun()
     with col2:
-        if st.button("💵 Add Salary", type='primary' if st.session_state["driver_records_view"] == "add_salary" else 'secondary',
+        if st.button("💵 Add Salary", type='primary' if cur == "add_salary" else 'secondary',
                      use_container_width=True, key="btn_add_salary"):
             st.session_state["driver_records_view"] = "add_salary"
             st.rerun()
     with col3:
-        if st.button("⚙️ Set Rate", type='primary' if st.session_state["driver_records_view"] == "set_rate" else 'secondary',
+        if st.button("🚌 Bus Salary", type='primary' if cur == "bus_salary" else 'secondary',
+                     use_container_width=True, key="btn_bus_salary"):
+            st.session_state["driver_records_view"] = "bus_salary"
+            st.rerun()
+    with col4:
+        if st.button("⚙️ Set Rate", type='primary' if cur == "set_rate" else 'secondary',
                      use_container_width=True, key="btn_set_rate"):
             st.session_state["driver_records_view"] = "set_rate"
             st.rerun()
-    with col4:
-        if st.button("🔍 Driver Report", type='primary' if st.session_state["driver_records_view"] == "driver_report" else 'secondary',
+    with col5:
+        if st.button("🔍 Driver Report", type='primary' if cur == "driver_report" else 'secondary',
                      use_container_width=True, key="btn_driver_report"):
             st.session_state["driver_records_view"] = "driver_report"
             st.rerun()
 
     st.markdown("---")
 
-    if st.session_state["driver_records_view"] == "salary_check":
+    if cur == "salary_check":
         salary_check_view()
-    elif st.session_state["driver_records_view"] == "add_salary":
+    elif cur == "add_salary":
         add_driver_salary_view()
-    elif st.session_state["driver_records_view"] == "driver_report":
+    elif cur == "bus_salary":
+        bus_wise_salary_view()
+    elif cur == "driver_report":
         driver_report_view()
     else:
         set_driver_rate_view()
 
+    # Footer ab fixed nahi hai, isliye table ke upar overlap nahi hoga
     st.markdown("""
-    <div style='position:fixed;bottom:20px;width:100%;text-align:center;color:white;font-size:0.9rem;'>
+    <div style='text-align:center;color:white;font-size:0.9rem;margin:48px 0 24px;'>
         <p>Created with ❤️ by Dev-developer69</p>
     </div>""", unsafe_allow_html=True)
 
-#---------------------------------------------
+
+# ---------------------------------------------
 # SALARY CHECK VIEW
 # ---------------------------------------------
 def salary_check_view():
@@ -163,7 +196,6 @@ def salary_check_view():
                 from_date = f"{year}-{month:02d}-16"
                 to_date   = f"{year}-{month:02d}-{last_day}"
 
-            # Subordinate ke liye sirf assigned buses
             accessible = get_accessible_vehicles()
             st.session_state["salary_check_df"] = get_salary_check(
                 from_date=from_date,
@@ -229,7 +261,6 @@ def salary_check_view():
                 sal_from = f"{sal_year}-{sal_month:02d}-16"
                 sal_to   = f"{sal_year}-{sal_month:02d}-{last_day}"
 
-            # ✅ sabhi accessible vehicles ke drivers dikhao (loop over each bus)
             accessible = get_accessible_vehicles()
 
             if accessible:
@@ -239,7 +270,7 @@ def salary_check_view():
                     columns=["id", "Date", "Driver Name", "Salary", "Transaction", "Updated By"]
                 )
             else:
-                df_sal = get_driver_salary(bus_number="")  # admin/manager — sab dikhao
+                df_sal = get_driver_salary(bus_number="")
 
             if not df_sal.empty:
                 df_sal["Date"] = pd.to_datetime(df_sal["Date"])
@@ -266,6 +297,134 @@ def salary_check_view():
             st.info("No salary records found for this period.")
 
 
+# ──────────────────────────────────────────────
+# BUS-WISE SALARY VIEW (naya)
+# Har bus ke drivers ko kitni salary di gayi — Cash/Online split ke saath.
+# Report type: Half-month / Monthly / Quarterly / Half-yearly / Yearly
+# ──────────────────────────────────────────────
+def bus_wise_salary_view():
+    st.markdown("### Bus-wise Salary Diya Gaya 🚌")
+
+    c_type, c_year, c_a, c_b, c_btn = st.columns([2, 1, 2, 2, 1])
+    with c_type:
+        rtype = st.selectbox("Report type", REPORT_TYPES, key="bw_rtype")
+    with c_year:
+        year = st.selectbox(
+            "Year", _year_options(),
+            index=_year_options().index(date.today().year), key="bw_year",
+        )
+
+    month, half, quarter, hy = date.today().month, "1-15", "Q1", "H1"
+    with c_a:
+        if rtype in ("Half-month", "Monthly"):
+            month = st.selectbox(
+                "Month", list(range(1, 13)), index=date.today().month - 1,
+                format_func=lambda x: date(2000, x, 1).strftime("%B"), key="bw_month",
+            )
+        elif rtype == "Quarterly":
+            quarter = st.selectbox(
+                "Quarter", ["Q1", "Q2", "Q3", "Q4"],
+                index=(date.today().month - 1) // 3, key="bw_quarter",
+            )
+        elif rtype == "Half-yearly":
+            hy = st.selectbox(
+                "Half", ["H1", "H2"], index=0 if date.today().month <= 6 else 1,
+                format_func=lambda x: "H1 (Jan–Jun)" if x == "H1" else "H2 (Jul–Dec)",
+                key="bw_hy",
+            )
+    with c_b:
+        if rtype == "Half-month":
+            half = st.radio(
+                "Period", ["1-15", "16-31"],
+                index=0 if date.today().day <= 15 else 1,
+                horizontal=True, key="bw_half",
+            )
+    with c_btn:
+        st.markdown("<br>", unsafe_allow_html=True)
+        refresh = st.button("🔄 Refresh", key="bw_load", type="primary", use_container_width=True)
+
+    from_date, to_date, label = _report_range(rtype, year, month, half, quarter, hy)
+    st.caption(f"📅 {label} · {from_date} → {to_date}")
+
+    accessible = get_accessible_vehicles()
+    if not accessible:
+        st.info("Koi accessible vehicle nahi mila.")
+        return
+
+    # Auto-fetch: button dabane par, ya selection badalne par
+    fetch_key = (rtype, year, month, half, quarter, hy, tuple(accessible))
+    if refresh or st.session_state.get("bw_key") != fetch_key:
+        frames = []
+        for bus in accessible:
+            d = get_driver_salary(bus_number=bus)
+            if not d.empty:
+                d = d.copy()
+                d["Bus Number"] = str(bus)
+                frames.append(d)
+        paid_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+        if not paid_df.empty:
+            paid_df["Date"] = pd.to_datetime(paid_df["Date"])
+            paid_df = paid_df[
+                (paid_df["Date"] >= pd.Timestamp(from_date)) &
+                (paid_df["Date"] <= pd.Timestamp(to_date))
+            ]
+            paid_df["Salary"] = pd.to_numeric(paid_df["Salary"], errors="coerce").fillna(0)
+
+        due_map = {}
+        try:
+            due_df = get_salary_check(from_date=from_date, to_date=to_date, bus_numbers=accessible)
+            if not due_df.empty:
+                due_map = (
+                    due_df.assign(**{"Bus Number": due_df["Bus Number"].astype(str)})
+                    .groupby("Bus Number")["Salary Due"].sum().to_dict()
+                )
+        except Exception:
+            due_map = {}
+
+        st.session_state["bw_paid"] = paid_df
+        st.session_state["bw_due"] = due_map
+        st.session_state["bw_key"] = fetch_key
+
+    paid_df = st.session_state.get("bw_paid")
+    due_map = st.session_state.get("bw_due", {})
+
+    if paid_df is None or paid_df.empty:
+        st.info("Is period me koi salary payment nahi mili.")
+        return
+
+    # ── Summary metrics ──
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total diya gaya", f"₹{paid_df['Salary'].sum():,.0f}")
+    m2.metric("Vehicles", paid_df["Bus Number"].nunique())
+    m3.metric("Drivers", paid_df["Driver Name"].nunique())
+
+    # ── Per-bus expander cards ──
+    for bus, g in paid_df.groupby("Bus Number"):
+        total = g["Salary"].sum()
+        due = due_map.get(bus, 0)
+        with st.expander(f"🚌 Bus {bus}  ·  Total ₹{total:,.0f}  ·  Due ₹{due:,.0f}", expanded=False):
+            pv = (
+                g.assign(Txn=g["Transaction"].astype(str).str.lower())
+                 .pivot_table(index="Driver Name", columns="Txn", values="Salary",
+                              aggfunc="sum", fill_value=0)
+                 .reindex(columns=["cash", "online"], fill_value=0)
+                 .reset_index()
+            )
+            pv["Total"] = pv["cash"] + pv["online"]
+            pv = pv.rename(columns={"cash": "Cash", "online": "Online"})
+
+            show = pv.copy()
+            for c in ["Cash", "Online", "Total"]:
+                show[c] = show[c].map("{:,.0f}".format)
+
+            _render_html_table(show, total_row={
+                "Driver Name": "TOTAL",
+                "Cash":   f"{pv['Cash'].sum():,.0f}",
+                "Online": f"{pv['Online'].sum():,.0f}",
+                "Total":  f"{pv['Total'].sum():,.0f}",
+            })
+
 
 # ──────────────────────────────────────────────
 # SET DRIVER SALARY RATE
@@ -278,10 +437,6 @@ def set_driver_rate_view():
         st.info("Koi accessible vehicle nahi mila.")
         return
 
-    # ✅ Agar driver har vehicle ke liye same rate leta hai, to Bus Number
-    # select karne ki zaroorat nahi — ek hi baar "Sabhi vehicles" rate set
-    # ho jaayegi (Salary Check automatically fallback karega agar kisi
-    # particular bus ki alag rate na mili ho).
     same_for_all = st.checkbox(
         "🚌 Sabhi vehicles ke liye same rate (Bus Number select nahi karna)",
         key="rate_same_all",
@@ -328,7 +483,8 @@ def set_driver_rate_view():
         else:
             st.success(f"{driver_name} ka rate ₹{new_rate:,.2f} bus {bus_number} ke liye set ho gaya.")
         st.rerun()
-        
+
+
 # ──────────────────────────────────────────────
 # ADD DRIVER SALARY (payment entry)
 # ──────────────────────────────────────────────
@@ -341,8 +497,6 @@ def add_driver_salary_view():
         return
 
     bus_number = st.selectbox("Bus Number", options=accessible, key="add_sal_bus")
-
-    # ✅ Sirf isi selected bus ke drivers
     drivers = get_drivers_for_buses([bus_number])
 
     if not drivers:
