@@ -391,6 +391,12 @@ def save_diesel_row_rate(bus_number: str, row_date: str, rate: float) -> None:
 # FUEL FILLS (CNG/Diesel — multiple entries per date allowed)
 # ══════════════════════════════════════════════
 
+def _sync_diesel_if_fills(bus_number: str, date_str: str) -> None:
+    rows = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute().data or []
+    if rows:
+        total = sum(float(r["quantity"] or 0) for r in rows)
+        supabase.table("vehicle_records").update({"diesel": total}).eq("bus_number", bus_number).eq("date", date_str).execute()
+
 def _sync_vehicle_record_diesel(bus_number: str, date_str: str) -> None:
     """Us din ka fuel_fills total nikal ke vehicle_records.diesel (agar row exist kare) me sync karta hai."""
     fills = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute()
