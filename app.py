@@ -25,6 +25,7 @@ from src.screens.products_manager import products_page
 from src.screens.chat_assistant import chat_assistant_dialog
 from src.screens.ai_analyst import ai_analyst_page  # ✅ NEW — AI Analyst (digest + agent)
 from src.screens.bus_report import bus_report_view
+from src.screens.bus_ledger import bus_ledger_view  # ✅ NEW — Bus Ledger
 from src.screens.km_loss_analysis import render as km_loss_page  # ✅ NEW — KM Loss Analysis
 from src.screens.profit_per_bus import render as profit_bus_page  # ✅ NEW — Profit per Bus
 from src.screens.mileage_alert import render as mileage_alert_page  # ✅ NEW — Mileage Drop Alert
@@ -127,7 +128,7 @@ ANALYTICS_PAGES = {
 
 # ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
 FINANCE_ONLY_PAGES = {
-    'expenses', 'bus_report', 'access_manager', 'km_loss', 'analytics',
+    'expenses', 'bus_report', 'bus_ledger', 'access_manager', 'km_loss', 'analytics',
     *ANALYTICS_PAGES,  # ✅ profit_bus, mileage_alert, staff_score, fleet_dash
     '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
 }
@@ -243,6 +244,12 @@ def main():
             # bus report access flag bhi check hota hai (subordinate ke liye)
             if get_bus_report_access():
                 bus_report_view()
+            else:
+                st.error("❌ Access denied..")
+        case 'bus_ledger':
+            # ✅ NEW — Bus Ledger: Bus Report jaisa hi access flag
+            if get_bus_report_access():
+                bus_ledger_view()
             else:
                 st.error("❌ Access denied..")
         case 'ai_analyst':
