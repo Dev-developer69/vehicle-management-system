@@ -54,6 +54,10 @@ def home_page():
             if st.button("🚌 Bus Report", type='primary', key='btn_bus_report', width='stretch'):
                 st.session_state['login_state'] = 'bus_report'
                 st.rerun()
+            # ✅ NEW — Bus Ledger (Bus Report jaisa hi access flag)
+            if st.button("📒 Bus Ledger", type='primary', key='btn_bus_ledger', width='stretch'):
+                st.session_state['login_state'] = 'bus_ledger'
+                st.rerun()
 
         # ✅ NEW — Analytics hub (KM Loss, Profit, Mileage, Staff Scorecard) — sirf admin/manager
         if is_admin_or_manager():
