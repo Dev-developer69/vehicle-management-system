@@ -1172,3 +1172,34 @@ def delete_bus_report_adjustments(year: int, month: int, period: str, bus_number
      .eq("year", int(year)).eq("month", int(month)).eq("period", period)
      .in_("bus_number", list(bus_numbers))
      .execute())
+
+
+
+# ══════════════════════════════════════════════
+# BUS LEDGER — extra (manual) entries
+# ══════════════════════════════════════════════
+
+def get_ledger_manual(bus_number: str, from_date: str, to_date: str) -> pd.DataFrame:
+    res = (supabase_admin.table("ledger_manual").select("*").eq("bus_number", bus_number)
+           .gte("entry_date", from_date).lte("entry_date", to_date).order("entry_date").execute())
+    return _to_df(res.data or [], {}, ["id", "entry_date", "category", "description", "income", "expense"])
+
+
+def save_ledger_manual(bus_number: str, entry_date, category: str, description: str,
+                       income: float = 0, expense: float = 0) -> None:
+    user = st.session_state.get("user")
+    try:
+        supabase_admin.table("ledger_manual").insert({
+            "bus_number": bus_number, "entry_date": str(entry_date), "category": category.strip(),
+            "description": (description or "").strip(), "income": float(income or 0),
+            "expense": float(expense or 0), "created_by": user.email if user else "unknown",
+        }).execute()
+    except Exception as e:
+        log_error("save_ledger_manual", str(e), bus_number=bus_number)
+        st.error("⚠️ Save failed — error logged.")
+
+
+def delete_ledger_manual(entry_id) -> None:
+    supabase_admin.table("ledger_manual").delete().eq("id", entry_id).execute()
+
+
