@@ -27,7 +27,7 @@ from src.database.db import (
     get_drivers_for_buses, check_driver_clash,  
 )
 from src.database.auth import is_view_only, can_see_finance, get_accessible_vehicles  # ✅ view-only + access checks
-from src.database.config import supabase  # ✅ 80%/85% rule On/Off ko vehicle_payment_rate table me save/load ke liye
+from src.database.config import supabase  # ✅ 80%/85% rule On/Off + period tax ko vehicle_payment_rate table me save/load ke liye
 
 # ──────────────────────────────────────────────
 # HELPER: Diesel vs CNG label (AT7389 is CNG)
@@ -515,6 +515,37 @@ def save_km_rules(bus_number: str, rule80_on: bool, rule85_on: bool) -> bool:
         return False
 
 
+# ──────────────────────────────────────────────
+# ✅ Period Tax (user-defined) — har bus ka "ek poore half-period (1-15 / 16-31) ka tax".
+# vehicle_payment_rate.period_tax column me save hota hai (SQL:
+#   alter table vehicle_payment_rate add column if not exists period_tax numeric default 11700;)
+# Row/column na ho ya network error ho to PERIOD_TAX (11,700) default.
+# ──────────────────────────────────────────────
+def get_period_tax_cfg(bus_number: str) -> float:
+    try:
+        res = (supabase.table("vehicle_payment_rate").select("period_tax")
+               .eq("bus_number", bus_number).execute())
+        row = (res.data or [None])[0]
+        if row and row.get("period_tax") is not None:
+            return float(row["period_tax"])
+    except Exception:
+        pass   # column abhi bana nahi (SQL nahi chali) ya network issue — default 11,700
+    return float(PERIOD_TAX)
+
+
+def save_period_tax(bus_number: str, amount: float) -> bool:
+    """upsert — sirf period_tax column badalta hai, baaki payment config jaisa tha waisa."""
+    try:
+        supabase.table("vehicle_payment_rate").upsert(
+            {"bus_number": bus_number, "period_tax": float(amount)},
+            on_conflict="bus_number",
+        ).execute()
+        return True
+    except Exception as e:
+        st.error(f"❌ Period tax save nahi hua (SQL chali? column bana?): {e}")
+        return False
+
+
 def _shortfall_deductions(stats: dict, half: str, rate, rule80: bool, rule85: bool) -> dict:
     """stats = _month_half_stats() ka output; half = jo view khula hai ('1-15' / '16-31' / '01-31').
     rate = float (sab halves ke liye same) YA dict {'1-15': r, '16-31': r, '_default': r} (half-wise rate).
@@ -584,7 +615,7 @@ def _km_cards(health, df: pd.DataFrame, bus_number: str):
 # ──────────────────────────────────────────────
 # ✅ HELPER: Ek period ka Payment (Standard / IPKM Slab) — Payment Summary + Bus Report jaisa formula.
 # ──────────────────────────────────────────────
-PERIOD_TAX = 11700  # ✅ ek poore half-period (1-15 / 16-31) ka tax — ab daily split hota hai (period_tax() neeche); ye default hai
+PERIOD_TAX = 11700  # ✅ ek poore half-period (1-15 / 16-31) ka DEFAULT tax — ab per-bus user define karta hai (vehicle_payment_rate.period_tax)
 
 
 def _half_days(d) -> int:
@@ -593,21 +624,21 @@ def _half_days(d) -> int:
     return 15 if d.day <= 15 else last - 15
 
 
-def period_tax(start, end, upto=None) -> float:
+def period_tax(start, end, upto=None, per_period=PERIOD_TAX) -> float:
     """[start, end] (inclusive) ka tax, upto (default: aaj) tak ke dino ke liye.
-    Har half-period ka tax PERIOD_TAX (11,700) hi hai, bas daily split: 11,700 / us half ke din.
-    Poora/purana period = 11,700; chal rahe period me sirf ab tak ke din ka tax katta hai."""
+    Har half-period ka tax `per_period` (default 11,700; ab user-defined) hai, bas daily split: per_period / us half ke din.
+    Poora/purana period = per_period; chal rahe period me sirf ab tak ke din ka tax katta hai."""
     d, last = pd.Timestamp(start).date(), pd.Timestamp(end).date()
     last = min(last, pd.Timestamp(upto).date() if upto else date.today())
     total = 0.0
     while d <= last:
-        total += PERIOD_TAX / _half_days(d)
+        total += per_period / _half_days(d)
         d += timedelta(days=1)
     return round(total, 2)
 
 
 def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX, pre_tax_deduction=0.0):
-    # ✅ tax param — caller period_tax(start, end) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
+    # ✅ tax param — caller period_tax(start, end, per_period=...) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
     # Default PERIOD_TAX rakha hai taaki Bus Report/profit_per_bus jaisi jagah jo bina tax ke call karti hain toot na jayein.
     km_cost, ipkm, slab = 0.0, None, None
     if method == "standard":
@@ -625,7 +656,7 @@ def _calc_payment(method, income, km, rate, threshold, deduction, final_deductio
     # ✅ KM shortfall deduction (80%/85% rule) TAX SE PEHLE minus hota hai; tax us ke baad bache payment par lagta hai.
     # pre_tax_deduction default 0 — Bus Report/profit_per_bus jaise purane callers pehle jaisa hi chalte hain.
     net        = raw - pre_tax_deduction
-    tax_amount = net * tax_pct
+    tax_amount = max(net, 0) * tax_pct   # ✅ loss (negative payment) par tax nahi lagta
     return {"raw": raw, "pre_tax_ded": pre_tax_deduction, "net": net,
             "tax_pct": tax_pct, "tax_amount": tax_amount,
             "final": net - tax_amount - final_deduction,
@@ -1849,8 +1880,21 @@ def editable_grid(bus_number: str):
                 help="Poore month (1-15 + 16-31 combine) ka KM 85% se kam ho to shortfall KM × rate sirf 2nd period (16-31) ke bill se katega. 80% rule me jo KM pehle hi kat chuke, wo dobara nahi ginte. 💾 Save Payment Config se save hota hai.",
             ) == "On"
 
+        # ── ✅ Tax per period — user define karta hai (har bus ka alag), vehicle_payment_rate.period_tax me save hota hai.
+        # Har half-period (1-15 / 16-31) me itna tax katta hai, daily split ke saath (period_tax() dekho). ──
+        _tax_key = f"period_tax_cfg_{bus_number}"
+        if _tax_key not in st.session_state:
+            st.session_state[_tax_key] = get_period_tax_cfg(bus_number)
+        period_tax_amt = st.number_input(
+            "🧾 Tax per period (₹) — 1-15 / 16-31 har period ka", min_value=0.0, step=100.0, format="%.2f",
+            value=float(st.session_state[_tax_key]), key=f"period_tax_input_{bus_number}",
+            help="Har half-period me itna tax katega (daily split — ab tak ke dino ka). 💾 Save Payment Config se save hota hai.",
+        )
+
         if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
             save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
+            if save_period_tax(bus_number, period_tax_amt):   # ✅ period tax bhi usi table me
+                st.session_state[_tax_key] = period_tax_amt
             _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
             st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
             if _ok_rules:
@@ -1864,8 +1908,8 @@ def editable_grid(bus_number: str):
         # ── ✅ Payment periods: 1-15 / 16-31 me ek hi period. 01-31 me har half ka payment alag
         # nikalta hai (apna tax + apna final deduction + apna slab) aur jod deta hai — sirf wahi halves
         # jinme data hai (khali half ka tax nahi lagta).
-        # ✅ Tax ab period_tax() se: har half ka 11,700 daily split hota hai — poora/purana period = 11,700,
-        # chal rahe period me sirf ab tak ke din ka tax (period_tax(), is file me upar). ──
+        # ✅ Tax ab period_tax() se: har half ka `period_tax_amt` (user-defined, default 11,700) daily split hota hai —
+        # poora/purana period = poora amount, chal rahe period me sirf ab tak ke din ka tax. ──
         _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
         _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
         if half == "01-31":
@@ -1874,13 +1918,13 @@ def editable_grid(bus_number: str):
                 _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
                 if _hi > 0 or _hk > 0:
                     _hs, _he = _get_date_range(year, month, _h)
-                    _groups.append((_hi, _hk, period_tax(_hs, _he)))
+                    _groups.append((_hi, _hk, period_tax(_hs, _he, per_period=period_tax_amt)))
                     _group_halves.append(_h)
             if not _groups:
-                _groups = [(total_income, total_actual_km, period_tax(start, end))]
+                _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=period_tax_amt))]
                 _group_halves = ["16-31"]
         else:
-            _groups = [(total_income, total_actual_km, period_tax(start, end))]
+            _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=period_tax_amt))]
             _group_halves = [half]
         _n_periods = len(_groups)
 
@@ -1904,7 +1948,7 @@ def editable_grid(bus_number: str):
         tax_total             = sum(_t for _, _, _t in _groups)
         final_deduction_total = final_deduction * _n_periods
         raw_payment           = sum(r["raw"] for r in _res)
-        tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par
+        tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par (loss par 0)
         final_payment         = sum(r["final"] for r in _res)          # shortfall + tax + fixed deduction sab minus ho chuke
         tax_pct               = _res[0]["tax_pct"]
         _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
@@ -1917,7 +1961,7 @@ def editable_grid(bus_number: str):
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
             mc3.metric("Tax (daily split)", f"₹{tax_total:,.0f}",
-                       help="Har period ka ₹11,700, period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
+                       help=f"Har period ka ₹{period_tax_amt:,.0f}, period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
             pdf_cards = [
@@ -1975,8 +2019,8 @@ def editable_grid(bus_number: str):
         # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
         fp1, fp2, fp3, fp4 = st.columns(4)
         fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}",
-                   help=("(Payment − KM shortfall deduction) par tax — deduction tax se pehle minus hota hai"
-                         if shortfall_total > 0 else None))
+                   help=("(Payment − KM shortfall deduction) par tax — deduction tax se pehle minus hota hai. Loss (negative payment) par tax nahi lagta."
+                         if shortfall_total > 0 else "Payment par tax. Loss (negative payment) par tax nahi lagta."))
         fp2.metric("Final Fixed Deduction", f"₹{final_deduction_total:,.0f}")
         fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
                    help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
