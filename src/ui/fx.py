@@ -32,7 +32,7 @@ _FX_CSS = "".join(l.strip() for l in """<style>
 @keyframes fxSpin{to{transform:rotate(360deg);}}
 @keyframes fxDots{0%{content:"";}25%{content:".";}50%{content:"..";}75%,100%{content:"...";}}
 
-[data-testid="stMain"] .block-container{animation:fxFadeUp .45s var(--fx-smooth) both;}
+[data-testid="stMain"] .block-container{animation:fxFadeUp .45s var(--fx-smooth) backwards;}
 
 .stButton>button,[data-testid="stFormSubmitButton"]>button,.stDownloadButton>button{position:relative;overflow:hidden;transition:transform .28s var(--fx-spring),box-shadow .28s ease,filter .28s ease;}
 .stButton>button:hover,[data-testid="stFormSubmitButton"]>button:hover,.stDownloadButton>button:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(var(--m2,167,139,250),.38);filter:brightness(1.07);}
@@ -42,11 +42,11 @@ _FX_CSS = "".join(l.strip() for l in """<style>
 .stButton>button[kind="primary"],[data-testid="stFormSubmitButton"]>button[kind="primary"],[data-testid="stBaseButton-primary"]{animation:fxPulse 2.8s ease-in-out infinite;}
 .stButton>button[kind="primary"]:hover,[data-testid="stFormSubmitButton"]>button[kind="primary"]:hover,[data-testid="stBaseButton-primary"]:hover{animation:none;}
 
-[data-testid="stProgress"] [role="progressbar"]{border-radius:999px;overflow:hidden;background:rgba(128,128,170,.20);}
-[data-testid="stProgress"] [role="progressbar"]>div{position:relative;border-radius:999px;background:linear-gradient(90deg,rgb(var(--m1,56,189,248)),rgb(var(--m2,167,139,250)),rgb(var(--m3,244,114,182)),rgb(var(--m1,56,189,248)));background-size:300% 100%;animation:fxShimmer 3s linear infinite;transition:width .6s var(--fx-smooth);}
-[data-testid="stProgress"] [role="progressbar"]>div::after{content:"";position:absolute;inset:0;border-radius:inherit;background:repeating-linear-gradient(45deg,rgba(255,255,255,.24) 0 10px,transparent 10px 20px);background-size:28px 100%;animation:fxStripes .8s linear infinite;}
+[data-testid="stProgressBarTrack"],[data-testid="stProgress"] [role="progressbar"]:not(:has([data-testid="stProgressBarTrack"])){border-radius:999px;overflow:hidden;background:rgba(128,128,170,.20) !important;}
+[data-testid="stProgressBarTrack"]>div,[data-testid="stProgress"] [role="progressbar"]>div:not([data-testid="stProgressBarTrack"]){position:relative;border-radius:999px;background:linear-gradient(90deg,rgb(var(--m1,56,189,248)),rgb(var(--m2,167,139,250)),rgb(var(--m3,244,114,182)),rgb(var(--m1,56,189,248))) !important;background-size:300% 100% !important;animation:fxShimmer 3s linear infinite;}
+[data-testid="stProgressBarTrack"]>div::after,[data-testid="stProgress"] [role="progressbar"]>div:not([data-testid="stProgressBarTrack"])::after{content:"";position:absolute;inset:0;border-radius:inherit;background:repeating-linear-gradient(45deg,rgba(255,255,255,.24) 0 10px,transparent 10px 20px);background-size:28px 100%;animation:fxStripes .8s linear infinite;}
 
-[data-testid="stSpinner"]{animation:fxPop .35s var(--fx-spring) both;}
+[data-testid="stSpinner"]{animation:fxPop .35s var(--fx-spring) backwards;}
 [data-testid="stSpinner"] p{background:linear-gradient(90deg,currentColor 35%,rgb(var(--m3,244,114,182)) 50%,currentColor 65%);background-size:250% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:fxShimmer 1.8s linear infinite;}
 [data-testid="stSpinner"] p::after{content:"...";animation:fxDots 1.2s steps(1) infinite;}
 
@@ -54,6 +54,10 @@ _FX_CSS = "".join(l.strip() for l in """<style>
 [data-testid="stToggle"] label:hover{filter:brightness(1.12);}
 [data-testid="stToggle"] label div,[data-testid="stToggle"] label span{transition:background-color .3s ease,transform .38s var(--fx-spring),box-shadow .3s ease;}
 [data-testid="stToggle"] label:active div:first-of-type{transform:scaleX(1.09);}
+label[data-baseweb="checkbox"]{cursor:pointer;transition:filter .25s ease;}
+label[data-baseweb="checkbox"]:hover{filter:brightness(1.12);}
+label[data-baseweb="checkbox"]>div,label[data-baseweb="checkbox"]>span{transition:background-color .3s ease,transform .38s var(--fx-spring),box-shadow .3s ease !important;}
+label[data-baseweb="checkbox"]:active>div:first-of-type{transform:scale(1.1);}
 [data-testid="stRadio"] label{transition:transform .25s var(--fx-spring),filter .2s ease;}
 [data-testid="stRadio"] label:hover{transform:translateX(2px);filter:brightness(1.1);}
 [data-testid="stRadio"] label:active{transform:scale(.95);}
@@ -61,22 +65,25 @@ _FX_CSS = "".join(l.strip() for l in """<style>
 [data-testid="stCheckbox"] label{transition:transform .25s var(--fx-spring);}
 [data-testid="stCheckbox"] label:active{transform:scale(.95);}
 
-[data-testid="stMetric"]{animation:fxFadeUp .5s var(--fx-smooth) both;transition:transform .32s var(--fx-spring),box-shadow .3s ease;}
-[data-testid="stMetric"]:hover{transform:translateY(-4px) scale(1.012);box-shadow:0 14px 34px rgba(var(--m2,167,139,250),.26);}
-[data-testid="stMetricValue"]{animation:fxPop .55s var(--fx-spring) both;}
+[data-testid="stMetric"]{position:relative;overflow:hidden;animation:fxFadeUp .5s var(--fx-smooth) backwards;transition:transform .32s var(--fx-spring),box-shadow .3s ease,border-color .3s ease !important;}
+[data-testid="stMetric"]:hover{transform:translateY(-6px) scale(1.02) !important;box-shadow:0 16px 38px rgba(var(--m2,167,139,250),.42) !important;border-color:rgba(var(--m2,167,139,250),.70) !important;z-index:2;}
+[data-testid="stMetric"]:active{transform:translateY(-2px) scale(.975) !important;transition-duration:.08s !important;}
+[data-testid="stMetric"]::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.16) 50%,transparent 70%);transform:translateX(-130%);transition:transform .7s var(--fx-smooth);}
+[data-testid="stMetric"]:hover::after{transform:translateX(130%);}
+[data-testid="stMetricValue"]{animation:fxPop .55s var(--fx-spring) backwards;}
 [data-testid="stColumn"]:nth-child(2) [data-testid="stMetric"]{animation-delay:.06s;}
 [data-testid="stColumn"]:nth-child(3) [data-testid="stMetric"]{animation-delay:.12s;}
 [data-testid="stColumn"]:nth-child(4) [data-testid="stMetric"]{animation-delay:.18s;}
 
-[data-testid="stAlert"]{animation:fxSlideIn .42s var(--fx-spring) both;}
-[data-testid="stToast"]{animation:fxPop .4s var(--fx-spring) both;}
+[data-testid="stAlert"]{animation:fxSlideIn .42s var(--fx-spring) backwards;}
+[data-testid="stToast"]{animation:fxPop .4s var(--fx-spring) backwards;}
 
 [data-baseweb="tab-highlight"]{transition:all .38s var(--fx-spring) !important;}
 button[role="tab"]{transition:color .2s ease,transform .25s var(--fx-spring);}
 button[role="tab"]:hover{transform:translateY(-1px);}
 button[role="tab"]:active{transform:scale(.96);}
 
-[data-testid="stExpander"] details[open]>div{animation:fxFadeUp .35s var(--fx-smooth) both;}
+[data-testid="stExpander"] details[open]>div{animation:fxFadeUp .35s var(--fx-smooth) backwards;}
 [data-testid="stExpander"] summary{transition:filter .2s ease,transform .2s var(--fx-spring);}
 [data-testid="stExpander"] summary:hover{filter:brightness(1.15);transform:translateX(2px);}
 
@@ -92,16 +99,33 @@ button[role="tab"]:active{transform:scale(.96);}
 .fx-bar-wrap{margin:6px 0 10px;}
 .fx-bar-lbl{display:flex;justify-content:space-between;font-size:.82rem;opacity:.85;margin-bottom:5px;}
 .fx-bar{height:12px;border-radius:999px;overflow:hidden;background:rgba(128,128,170,.20);}
-.fx-bar-fill{position:relative;height:100%;border-radius:999px;background:linear-gradient(90deg,rgb(var(--m1,56,189,248)),rgb(var(--m2,167,139,250)),rgb(var(--m3,244,114,182)),rgb(var(--m1,56,189,248)));background-size:300% 100%;animation:fxGrow .9s var(--fx-smooth) both,fxShimmer 3s linear infinite;}
+.fx-bar-fill{position:relative;height:100%;border-radius:999px;background:linear-gradient(90deg,rgb(var(--m1,56,189,248)),rgb(var(--m2,167,139,250)),rgb(var(--m3,244,114,182)),rgb(var(--m1,56,189,248)));background-size:300% 100%;animation:fxGrow .9s var(--fx-smooth) backwards,fxShimmer 3s linear infinite;}
 .fx-bar-fill::after{content:"";position:absolute;inset:0;border-radius:inherit;background:repeating-linear-gradient(45deg,rgba(255,255,255,.24) 0 10px,transparent 10px 20px);background-size:28px 100%;animation:fxStripes .8s linear infinite;}
 
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important;}}
 </style>""".splitlines())
 
 
+# True: OS/browser me "reduce motion" on ho to animations band (accessibility). False: hamesha animate.
+FX_RESPECT_REDUCED_MOTION = True
+_REDUCED_RULE = "".join(l.strip() for l in """@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important;}}""".splitlines())
+
+_DIAG_CSS = "".join(l.strip() for l in """<style>
+.fx-diag::before{content:"✅ fx CSS loaded";font-size:.8rem;opacity:.85;}
+@media (prefers-reduced-motion: reduce){.fx-diag::after{content:"  ·  ⚠️ device me 'reduce motion / remove animations' ON hai";color:#FFB347;font-size:.8rem;}}
+</style>""".splitlines())
+
+
 def inject_fx() -> None:
-    """Saari CSS animations inject karo. main() me bento_layout() ke baad call karo."""
-    st.markdown(_FX_CSS, unsafe_allow_html=True)
+    """Saari CSS animations inject karo. main() me restore_session_from_cookie() ke baad call karo."""
+    css = _FX_CSS if FX_RESPECT_REDUCED_MOTION else _FX_CSS.replace(_REDUCED_RULE, "")
+    st.markdown(css, unsafe_allow_html=True)
+
+
+def fx_diagnose() -> None:
+    """Test ke liye: kahin bhi ek line dikhata hai — '✅ fx CSS loaded' (CSS lag gayi) aur agar device me
+    reduce-motion on hai to '⚠️ ...' bhi. Kuch na dikhe to fx.py deploy nahi hui / CSS block ho gayi."""
+    st.markdown(_DIAG_CSS + "<div class='fx-diag'></div>", unsafe_allow_html=True)
 
 
 def fx_loader(text: str = "Loading") -> None:
