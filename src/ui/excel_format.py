@@ -630,15 +630,18 @@ def _km_cards(health, df: pd.DataFrame, bus_number: str):
     avgs  = pd.to_numeric(df["Avg"], errors="coerce").dropna()
 
     k1, k2, k3 = st.columns(3)   # row me sirf 3 cards, poori width me
-    k1.metric("🛣️ Actual KM", f"{act:,.0f}", help=f"Is period ka total Actual KM (Scheduled KM: {sched:,.0f})")
+    _days_run = int((pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0) > 0).sum())
+    k1.metric("🛣️ Actual KM", f"{act:,.0f}",
+              help=f"Is period ki saari rows ke Actual KM ka total ({_days_run} din bus chali)\n\n= **{act:,.0f} KM**\n\nScheduled KM total = {sched:,.0f}")
     if health:
         icon = "🔴" if health["bad"] else "🟢"
         k2.metric(f"{icon} Efficiency ({'<' if health['bad'] else '≥'}{health['thr']}%)", f"{health['pct']:.1f}%",
-                  help=f"Actual {act:,.0f} ÷ Scheduled {sched:,.0f}. {health['thr']}% se kam ho to 🔴, warna 🟢.")
+                  help=f"Actual KM ÷ Scheduled KM × 100\n\n= {act:,.0f} ÷ {sched:,.0f} × 100 = **{health['pct']:.1f}%**\n\nTarget {health['thr']}% — usse kam ho to 🔴, warna 🟢")
     else:
         k2.metric("🎯 Efficiency", "—", help="Is period me Scheduled KM nahi hai")
     k3.metric(f"⛽ {fuel}", f"{qty:,.1f} {unit}" if qty > 0 else "—",
-              help=(f"Avg {avgs.mean():.2f} km/{unit}" if not avgs.empty else f"Is period ka {fuel} data nahi"))
+              help=(f"Is period ke saare {fuel} ka total = **{qty:,.1f} {unit}**\n\nAvg = har row ke Avg (km/{unit}) ka average = **{avgs.mean():.2f} km/{unit}**"
+                    if not avgs.empty else f"Is period ka {fuel} data nahi"))
 
 
 # ──────────────────────────────────────────────
@@ -664,6 +667,31 @@ def period_tax(start, end, upto=None, per_period=PERIOD_TAX) -> float:
         total += per_period / _half_days(d)
         d += timedelta(days=1)
     return round(total, 2)
+
+
+def _tax_calc_lines(spans, upto=None) -> str:
+    """period_tax() ka hisaab text me (per-period amount ÷ din = per-din × kitne din) — tooltip ke liye."""
+    last_ok = pd.Timestamp(upto).date() if upto else date.today()
+    lines, total = [], 0.0
+    for s_, e_, amt in spans:
+        d, last = pd.Timestamp(s_).date(), min(pd.Timestamp(e_).date(), last_ok)
+        buckets = {}
+        while d <= last:
+            b = buckets.setdefault((d.year, d.month, d.day <= 15), {"hd": _half_days(d), "n": 0, "first": d, "last": d})
+            b["n"] += 1
+            b["last"] = d
+            d += timedelta(days=1)
+        for b in buckets.values():
+            per_day = amt / b["hd"]
+            t = per_day * b["n"]
+            total += t
+            rng = b["first"].strftime("%d %b") if b["n"] == 1 else f"{b['first'].strftime('%d')}–{b['last'].strftime('%d %b')}"
+            lines.append(f"₹{amt:,.0f} ÷ {b['hd']} din = ₹{per_day:,.2f}/din × {b['n']} din ({rng}) = ₹{t:,.0f}")
+    if not lines:
+        return "Is period ke abhi koi din nahi hue — tax ₹0"
+    if len(lines) > 1:
+        lines.append(f"**Total = ₹{total:,.0f}**")
+    return "\n\n".join(lines)
 
 
 def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX, pre_tax_deduction=0.0):
@@ -1946,6 +1974,7 @@ def editable_grid(bus_number: str):
         # poora/purana period = poora amount, chal rahe period me sirf ab tak ke din ka tax. ──
         _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
         _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
+        _tax_spans = []   # tooltip me tax ka hisaab dikhane ke liye: (start, end, per-period amount)
         if half == "01-31":
             _groups, _group_halves = [], []
             for _h in ("1-15", "16-31"):
@@ -1954,19 +1983,23 @@ def editable_grid(bus_number: str):
                     _hs, _he = _get_date_range(year, month, _h)
                     _groups.append((_hi, _hk, period_tax(_hs, _he, per_period=_amt_for(_hs))))
                     _group_halves.append(_h)
+                    _tax_spans.append((_hs, _he, _amt_for(_hs)))
             if not _groups:
                 _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
                 _group_halves = ["16-31"]
+                _tax_spans = [(start, end, _amt_for(start))]
         else:
             _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
             _group_halves = [half]
+            _tax_spans = [(start, end, _amt_for(start))]
         _n_periods = len(_groups)
 
         # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me).
         # Order: Payment − shortfall deduction (TAX SE PEHLE) → bache hue par tax% → Final Fixed Deduction → Final Payment.
         # Shortfall KM round-off hota hai, phir rate se multiply: Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)". ──
         _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
-        _sf = _shortfall_deductions(_month_half_stats(fetched_df, year, month), half, _ded_rate, rule80_on, rule85_on)
+        _stats = _month_half_stats(fetched_df, year, month)
+        _sf = _shortfall_deductions(_stats, half, _ded_rate, rule80_on, rule85_on)
         shortfall_total = _sf["ded80"] + _sf["ded85"]
         _view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
         _half_pre = {h: _sf["km80"].get(h, 0) * _ded_rate for h in _view_halves}          # 80% — apne period ke payment se
@@ -1993,9 +2026,10 @@ def editable_grid(bus_number: str):
             km_cost = sum(r["km_cost"] for r in _res)
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
-            mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
+            mc2.metric("KM Cost", f"₹{km_cost:,.0f}",
+                       help=f"Actual KM × Rate per KM\n\n= {total_actual_km:,.0f} × ₹{payment_rate:.2f} = **₹{km_cost:,.0f}**")
             mc3.metric("Tax (daily split)", f"₹{tax_total:,.0f}",
-                       help=f"Period ka tax (₹{_amt_for(start):,.0f}), period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
+                       help="Period ka tax ÷ period ke din = per-din tax, × ab tak ke din\n\n" + _tax_calc_lines(_tax_spans))
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
             pdf_cards = [
@@ -2009,7 +2043,9 @@ def editable_grid(bus_number: str):
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("IPKM", f"₹{ipkm:.2f}",
-                       help="(Total Income − Tax) / Total Actual KM" + (" — 01-31 me har half ka slab alag lagta hai" if _n_periods > 1 else ""))
+                       help=(f"(Total Income − Tax) ÷ Total Actual KM\n\n= (₹{total_income:,.0f} − ₹{tax_total:,.0f}) ÷ {total_actual_km:,.0f} = **₹{ipkm:.2f}**"
+                             + (f"\n\nTax ka hisaab:\n\n{_tax_calc_lines(_tax_spans)}")
+                             + ("\n\n01-31 me har half ka slab alag lagta hai" if _n_periods > 1 else "")))
             mc3.metric("Slab Used", slab_used)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             pdf_cards = [
@@ -2052,16 +2088,22 @@ def editable_grid(bus_number: str):
         # ── Cards: Row 2 = kaat-chhaant (tax/deduction) + fuel + expenses (4 cards),
         # Row 3 = Final Payment HERO (sabse bada, highlighted) + per-KM chips ──
         fp1, fp2, fp3, fp4 = st.columns(4)
-        fp1.metric(f"{int(tax_pct*100)}% Tax", f"₹{tax_amount:,.0f}",
-                   help=("(Payment − KM shortfall deduction) par tax — deduction tax se pehle minus hota hai. Loss (negative payment) par tax nahi lagta."
-                         if shortfall_total > 0 else "Payment par tax. Loss (negative payment) par tax nahi lagta."))
+        _pp = int(round(tax_pct * 100))
+        _tax_pct_help = "(Payment − KM shortfall deduction) × " + f"{_pp}%" + " — loss (negative) par tax nahi\n\n" + "\n\n".join(
+            f"{('**' + _gh + ':** ') if _n_periods > 1 else ''}(₹{r['raw']:,.0f} − ₹{r['pre_tax_ded']:,.0f}) = ₹{r['net']:,.0f}"
+            + (f" × {_pp}% = **₹{r['tax_amount']:,.0f}**" if r["net"] > 0 else " → negative, tax ₹0")
+            for _gh, r in zip(_group_halves, _res)
+        ) + (f"\n\n**Total = ₹{tax_amount:,.0f}**" if _n_periods > 1 else "")
+        fp1.metric(f"{_pp}% Tax", f"₹{tax_amount:,.0f}", help=_tax_pct_help)
         fp2.metric("Final Fixed Deduction", f"₹{final_deduction_total:,.0f}")
         fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
-                   help=f"Is period ke {fuel_label(bus_number)} fills ka total" if diesel_cost > 0
+                   help=(f"Is period ke {len(_fills)} fills ke Amount (Qty × Rate) ka total\n\n"
+                         f"Total Qty = {float(pd.to_numeric(_fills['Quantity'], errors='coerce').fillna(0).sum()):,.2f}\n\n"
+                         f"= **₹{diesel_cost:,.0f}**") if diesel_cost > 0
                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
         fp4.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
-                   help=(f"Is me ₹{recurring_part:,.0f} recurring (installment/insurance) kharche ka is period ka hissa hai"
-                         if recurring_part > 0 else "Is period ke Vehicle Expenses (recurring rules ke saath)"))
+                   help=(f"Normal kharche + recurring (installment/insurance) ka is period ka hissa\n\n"
+                         f"= ₹{expense_total - recurring_part:,.0f} + ₹{recurring_part:,.0f} = **₹{expense_total:,.0f}**"))
 
         # ── ✅ KM shortfall deduction cards (80% / 85% rules) — sirf jab koi rule On ho ──
         if rule80_on or rule85_on:
@@ -2071,11 +2113,22 @@ def editable_grid(bus_number: str):
             if not rule80_on:
                 _help80 = "80% rule Off hai"
             else:
-                _help80 = "Har period alag (target 80%): " + " | ".join(
-                    f"{h}: {_pf(h)}" + (f" → {_sf['km80'][h]:,.0f} KM kam × ₹{_sf['rate80'].get(h, 0):.2f}" if h in _sf["km80"] else " ✓")
-                    for h in _vh
-                )
+                _l80 = []
+                for h in _vh:
+                    s_, a_ = _stats.get(h, (0.0, 0.0))
+                    if s_ <= 0:
+                        _l80.append(f"**{h}:** Scheduled KM nahi hai")
+                    elif h in _sf["km80"]:
+                        _l80.append(
+                            f"**{h}:** {a_:,.0f} ÷ {s_:,.0f} = {_sf['pct'][h]:.1f}% (< 80%)\n\n"
+                            f"Shortfall = 80% × {s_:,.0f} − {a_:,.0f} = {_sf['km80'][h]:,.0f} KM (round-off)\n\n"
+                            f"= {_sf['km80'][h]:,.0f} × ₹{_sf['rate80'].get(h, 0):.2f} = **₹{_sf['km80'][h] * _sf['rate80'].get(h, 0):,.0f}**")
+                    else:
+                        _l80.append(f"**{h}:** {a_:,.0f} ÷ {s_:,.0f} = {_sf['pct'][h]:.1f}% (≥ 80%) ✓ — deduction nahi")
+                _help80 = "\n\n".join(_l80) + (f"\n\n**Total 80% = ₹{_sf['ded80']:,.0f}**" if len(_vh) > 1 else "")
 
+            _s_m = sum(v[0] for v in _stats.values())
+            _a_m = sum(v[1] for v in _stats.values())
             if not rule85_on:
                 _help85 = "85% rule Off hai"
             elif half == "1-15":
@@ -2083,20 +2136,23 @@ def editable_grid(bus_number: str):
             elif _sf["month_pct"] is None:
                 _help85 = "Is month me Scheduled KM nahi hai"
             else:
-                _help85 = f"Poora month combine: {_sf['month_pct']:.1f}% (target 85%)"
+                _help85 = f"Poora month (1-15 + 16-31): {_a_m:,.0f} ÷ {_s_m:,.0f} = {_sf['month_pct']:.1f}%"
                 if _sf["km85"] > 0:
-                    _help85 += f" → {_sf['km85']:,.0f} KM kam × ₹{_sf['rate85']:.2f} (80% rule me jo KM pehle hi kate, wo nikaal ke)"
+                    _cov = sum(_sf["km80"].values())
+                    _help85 += (f" (< 85%)\n\nShortfall = 85% × {_s_m:,.0f} − {_a_m:,.0f} = {_round_km(0.85 * _s_m - _a_m):,.0f} KM"
+                                f"\n\n− 80% rule me kate hue {_cov:,.0f} KM = {_sf['km85']:,.0f} KM"
+                                f"\n\n= {_sf['km85']:,.0f} × ₹{_sf['rate85']:.2f} = **₹{_sf['ded85']:,.0f}**")
                 elif _sf["month_pct"] < 85:
-                    _help85 += " — shortfall 80% rule me hi cover ho chuka, extra deduction nahi"
+                    _help85 += " (< 85%) — shortfall 80% rule me hi cover ho chuka, extra deduction nahi"
                 else:
-                    _help85 += " ✓ — deduction nahi"
+                    _help85 += " (≥ 85%) ✓ — deduction nahi"
 
             sd1, sd2, sd3 = st.columns(3)
             sd1.metric("📉 80% Shortfall Deduction", f"₹{_sf['ded80']:,.0f}" if rule80_on else "Off", help=_help80)
             sd2.metric("📉 85% Shortfall Deduction",
                        "Off" if not rule85_on else ("—" if half == "1-15" else f"₹{_sf['ded85']:,.0f}"), help=_help85)
             sd3.metric("📉 Total KM Shortfall Deduction", f"₹{shortfall_total:,.0f}",
-                       help="80% + 85% rule ka total (shortfall KM round-off × rate) — Payment me se TAX SE PEHLE minus hota hai, tax bache hue par lagta hai")
+                       help=f"80% + 85% = ₹{_sf['ded80']:,.0f} + ₹{_sf['ded85']:,.0f} = **₹{shortfall_total:,.0f}**\n\nPayment me se TAX SE PEHLE minus hota hai, tax bache hue par lagta hai")
             if (_sf["km80"] or _sf["km85"] > 0) and _ded_rate <= 0:
                 st.warning("⚠️ Shortfall deduction rate 0 hai ("
                            + ("Rate per Actual KM" if method == "standard" else "Deduction (amount2)")
