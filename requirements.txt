@@ -12,3 +12,4 @@ Pillow
 holidays
 extra-streamlit-components
 matplotlib
+streamlit-local-storage
