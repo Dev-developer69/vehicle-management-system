@@ -3,22 +3,23 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
-from streamlit_local_storage import LocalStorage
+import json
+import streamlit.components.v1 as components
 
 from src.database.config import supabase, supabase_admin
 from src.ui.home_base_layout import image_backgroung
 
 
 # ──────────────────────────────────────────────
-# PERSISTENT LOGIN SESSION (browser localStorage + DB)
-# localStorage me sirf random token; DB ('user_sessions') me us token ke saath
-# Supabase refresh_token. Restart/redeploy ke baad token padh ke Supabase session
-# wapas bana lete hain, taaki RLS queries sahi chalein.
+# PERSISTENT LOGIN SESSION (cookie + localStorage backup + DB)
+# Browser me sirf random token; DB ('user_sessions') me us token ke saath Supabase refresh_token.
+# Restart/redeploy ke baad token se Supabase session wapas bana lete hain (RLS queries ke liye).
 #
-# ✅ Cookie ki jagah localStorage: mobile browsers (Samsung Internet / WebView) cookie component ko
-# kabhi-kabhi block/clear kar dete the, localStorage zyada tikta hai.
-# ✅ Sliding expiry: har baar app khulne (session restore) par expires_at aage badh jata hai —
-# jab tak SESSION_VALID_DAYS ke andar ek baar bhi app khologe, login chalta rahega.
+# ✅ READ  = server side, seedha st.context.cookies se (synchronous — koi wait/race nahi).
+# ✅ WRITE = chhota JS (_browser_sync) token ko cookie + localStorage dono me rakhta hai.
+#    Cookie browser ne uda di ho aur localStorage me token ho to JS cookie dobara bana ke page
+#    ek baar reload kar deta hai (loop-guard ke saath) -> login bacha rehta hai.
+# ✅ Sliding expiry: app khulte hi DB expires_at + cookie aage badh jata hai (SESSION_VALID_DAYS).
 #
 # SQL (ek baar, agar pehle nahi chali):
 #   alter table user_sessions add column refresh_token text;
@@ -30,7 +31,6 @@ from src.ui.home_base_layout import image_backgroung
 # ──────────────────────────────────────────────
 SESSION_STORAGE_KEY = "vms_session_token"
 SESSION_VALID_DAYS = 30
-MAX_STORAGE_WAIT_RETRIES = 2
 # ✅ Security: role / view-only / session ka cache itni der baad DB se dobara check hota hai.
 # Isse admin ne kisi ka role/access badla ya "Force logout" kiya to live session par bhi ~1 min me asar padta hai.
 ROLE_CACHE_SECONDS = 60
@@ -42,31 +42,87 @@ _PERMANENT_AUTH_ERRORS = ("invalid", "already used", "not found", "expired", "re
 
 
 # ──────────────────────────────────────────────
-# localStorage helpers
+# Browser sync (cookie + localStorage)
 # ──────────────────────────────────────────────
-def _ls() -> LocalStorage:
-    """Har baar naya wrapper (browser se aaya latest data session_state me rehta hai)."""
-    return LocalStorage()
+_SYNC_JS = """
+<script>
+(function () {
+  var K = %KEY%, ACTION = %ACTION%, DAYS = %DAYS%, P = window.parent;
+  function getCookie() {
+    var m = P.document.cookie.match(new RegExp('(?:^|; )' + K + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  function setCookie(v) {
+    var secure = P.location.protocol === 'https:' ? '; Secure' : '';
+    P.document.cookie = K + '=' + encodeURIComponent(v) + '; path=/; max-age=' + (DAYS * 86400) + '; SameSite=Lax' + secure;
+  }
+  function delCookie() { P.document.cookie = K + '=; path=/; max-age=0; SameSite=Lax'; }
+  function ssRemove() { try { P.sessionStorage.removeItem('vms_reloaded'); } catch (e) {} }
+  try {
+    var ls = null;
+    try { ls = P.localStorage.getItem(K); } catch (e) {}
+    if (ACTION.indexOf('set:') === 0) {
+      var t = ACTION.slice(4);
+      setCookie(t);
+      try { P.localStorage.setItem(K, t); } catch (e) {}
+      ssRemove();
+    } else if (ACTION === 'clear') {
+      delCookie();
+      try { P.localStorage.removeItem(K); } catch (e) {}
+      ssRemove();
+    } else {
+      var ck = getCookie();
+      if (!ck && ls) {
+        var done = null;
+        try { done = P.sessionStorage.getItem('vms_reloaded'); } catch (e) {}
+        if (!done) {
+          setCookie(ls);
+          try { P.sessionStorage.setItem('vms_reloaded', '1'); } catch (e) {}
+          P.location.reload();
+        }
+      } else if (ck) {
+        ssRemove();
+        if (!ls) { try { P.localStorage.setItem(K, ck); } catch (e) {} }
+      }
+    }
+  } catch (e) {}
+})();
+</script>
+"""
 
 
-def _stored_token():
+def _browser_sync() -> None:
+    """Har run me (restore ke baad) render hota hai. Content tabhi badalta hai jab action badle,
+    isliye JS page-load par ek hi baar chalta hai (aur action badalne par dobara)."""
+    action = st.session_state.get("_ls_action", "none")
+    js = (_SYNC_JS.replace("%KEY%", json.dumps(SESSION_STORAGE_KEY))
+                  .replace("%ACTION%", json.dumps(action))
+                  .replace("%DAYS%", str(SESSION_VALID_DAYS))).strip()
     try:
-        tok = _ls().getItem(SESSION_STORAGE_KEY)
-    except Exception:
-        return None
-    if not tok:
-        return None
-    tok = str(tok).strip().strip('"')
-    return tok or None
-
-
-def _erase_stored_token(key: str) -> None:
-    try:
-        ls = _ls()
-        ls.eraseItem(SESSION_STORAGE_KEY, key=key)
-        ls.storedItems.pop(SESSION_STORAGE_KEY, None)
+        if hasattr(st, "iframe"):
+            st.iframe(js, height=1)          # naye Streamlit me components.html deprecated hai
+        else:
+            components.html(js, height=0)
     except Exception:
         pass
+
+
+def _browser_set_token(token: str) -> None:
+    st.session_state["_ls_action"] = f"set:{token}"
+
+
+def _browser_clear_token() -> None:
+    st.session_state["_ls_action"] = "clear"
+
+
+def _cookie_token():
+    """Server side cookie read (page load ke time ka) — synchronous."""
+    try:
+        tok = st.context.cookies.get(SESSION_STORAGE_KEY)
+    except Exception:
+        return None
+    tok = str(tok).strip() if tok else None
+    return tok or None
 
 
 def _create_session_token(user_id: str, user_email: str, refresh_token: str) -> str:
@@ -146,54 +202,55 @@ def _cleanup_expired_sessions() -> None:
         pass
 
 
-def restore_session_from_cookie() -> None:
-    """main() ke bilkul shuru me call karo (login-check se pehle). (Naam purana hi rakha hai — ab localStorage use hota hai.)"""
+def _restore_impl() -> None:
     if st.session_state.get("user"):
         _persist_rotated_refresh_token()   # ✅ rotate hua token DB me bhi rakho
         _enforce_session_still_valid()     # ✅ Force logout / revoked session
         return
 
-    token = _stored_token()
-    print(f"[auth] stored token present: {bool(token)}")
+    if st.session_state.get("_logged_out"):
+        return   # is session me abhi logout hua hai — purani cookie (page-load wali) se wapas login nahi
 
+    token = _cookie_token()
+    print(f"[auth] cookie token present: {bool(token)}")
     if not token:
-        # localStorage ka data browser se aane me thoda time lagta hai (pehli run me khali dikhta hai)
-        # -> chhota wait + rerun, phir bhi na mile to login page
-        retries = st.session_state.get("_storage_wait_retries", 0)
-        if retries < MAX_STORAGE_WAIT_RETRIES:
-            st.session_state["_storage_wait_retries"] = retries + 1
-            time.sleep(0.5)
-            st.rerun()
+        st.session_state["_auth_debug"] = ("Browser me saved login nahi mila — agar localStorage me token ho "
+                                           "to page ek baar apne aap reload hoga.")
         return
 
     try:
         res = supabase_admin.table("user_sessions").select("*").eq("token", token).execute()
     except Exception as e:
         print(f"[auth] user_sessions query failed: {e}")
+        st.session_state["_auth_debug"] = f"Session check fail (DB/network): {e}"
         return
     if not res.data:
         print("[auth] token DB me nahi mila")
-        _erase_stored_token("erase_missing_session")
+        st.session_state["_auth_debug"] = "Saved session DB me nahi mila (logout / force-logout / expire) — dobara login karo."
+        _browser_clear_token()
         return
 
     session = res.data[0]
     try:
         expires_at = datetime.fromisoformat(session["expires_at"])
     except (TypeError, ValueError):
+        st.session_state["_auth_debug"] = "Session ki expiry date padhi nahi gayi."
         return
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if expires_at < datetime.now(timezone.utc):
         print("[auth] session expire ho chuka")
+        st.session_state["_auth_debug"] = "Saved session expire ho chuka — dobara login karo."
         _delete_session_token(token)
-        _erase_stored_token("erase_expired_session")
+        _browser_clear_token()
         return
 
     refresh_token = session.get("refresh_token")
     if not refresh_token:
         # purani row (column add hone se pehle ki) -> dobara login karna padega
+        st.session_state["_auth_debug"] = "Purana session (refresh token nahi) — dobara login karo."
         _delete_session_token(token)
-        _erase_stored_token("erase_old_session")
+        _browser_clear_token()
         return
 
     # ✅ Asli Supabase session restore (isi se RLS queries kaam karti hain)
@@ -202,10 +259,11 @@ def restore_session_from_cookie() -> None:
     except Exception as e:
         print(f"[auth] refresh_session failed: {e}")
         msg = str(e).lower()
+        st.session_state["_auth_debug"] = f"Session refresh fail: {e}"
         if any(k in msg for k in _PERMANENT_AUTH_ERRORS):
             # token hamesha ke liye bekaar -> session hatao, user ko dobara login karna padega
             _delete_session_token(token)
-            _erase_stored_token("erase_invalid_session")
+            _browser_clear_token()
         # warna (network/temporary) -> session rehne do, agli refresh pe dobara try hoga
         return
 
@@ -234,22 +292,30 @@ def restore_session_from_cookie() -> None:
         st.session_state.pop("_saved_refresh_token", None)
     st.session_state.pop("role", None)
     st.session_state.pop("view_only", None)
-    st.session_state.pop("_storage_wait_retries", None)
+    st.session_state.pop("_auth_debug", None)
+    _browser_set_token(token)   # ✅ cookie + localStorage ki expiry bhi aage badhao
+
+
+def restore_session_from_cookie() -> None:
+    """main() ke bilkul shuru me call karo (login-check se pehle). Ye koi UI nahi dikhata,
+    sirf ek 1px ka hidden sync-frame render karta hai."""
+    _restore_impl()
+    _browser_sync()
 
 
 def perform_logout() -> None:
-    token = st.session_state.get("_session_token") or _stored_token()
+    token = st.session_state.get("_session_token") or _cookie_token()
     _delete_session_token(token)
-    _erase_stored_token("erase_logout_session")
+    _browser_clear_token()
     try:
         supabase.auth.sign_out()   # ab sirf is user ka client (per-user)
     except Exception:
         pass
     for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client",
                 "_session_token", "_saved_refresh_token", "_role_checked_at", "_view_only_checked_at",
-                "_session_checked_at"]:
+                "_session_checked_at", "_auth_debug"]:
         st.session_state.pop(key, None)
-    st.session_state["_storage_wait_retries"] = MAX_STORAGE_WAIT_RETRIES   # logout ke baad extra wait nahi
+    st.session_state["_logged_out"] = True
     st.rerun()
 
 
@@ -457,9 +523,10 @@ def login_page():
                     )
                     st.session_state["_session_token"] = token
                     st.session_state["_saved_refresh_token"] = res.session.refresh_token
-                    _ls().setItem(SESSION_STORAGE_KEY, token, key="set_session_token")
-                    # ✅ token browser tak pahunchne ka time do — turant rerun karne se save hi nahi hota tha
-                    time.sleep(1.0)
+                    # ✅ cookie + localStorage me token _browser_sync() likhega (agli run me, har run render hota rehta hai)
+                    st.session_state.pop("_logged_out", None)
+                    st.session_state.pop("_auth_debug", None)
+                    _browser_set_token(token)
                     st.rerun()
                 except Exception as e:
                     err = str(e).lower()
@@ -469,6 +536,10 @@ def login_page():
                         st.error("❌ Email confirm nahi hua — inbox check karo.")
                     else:
                         st.error(f"❌ Error: {e}")
+
+        _dbg = st.session_state.get("_auth_debug")
+        if _dbg:
+            st.caption(f"🔍 {_dbg}")
 
         st.markdown("""
             <div style='text-align:center; margin-top: 20px; color: gray; font-size: 0.85rem;'>
