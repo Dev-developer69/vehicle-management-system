@@ -3,32 +3,34 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
-import extra_streamlit_components as stx
+from streamlit_local_storage import LocalStorage
 
 from src.database.config import supabase, supabase_admin
 from src.ui.home_base_layout import image_backgroung
 
 
 # ──────────────────────────────────────────────
-# PERSISTENT LOGIN SESSION (cookie + DB)
-# Cookie me sirf random token; DB ('user_sessions') me us token ke saath
-# Supabase refresh_token. Restart/redeploy ke baad cookie se token padh ke
-# Supabase session wapas bana lete hain, taaki RLS queries sahi chalein.
+# PERSISTENT LOGIN SESSION (browser localStorage + DB)
+# localStorage me sirf random token; DB ('user_sessions') me us token ke saath
+# Supabase refresh_token. Restart/redeploy ke baad token padh ke Supabase session
+# wapas bana lete hain, taaki RLS queries sahi chalein.
 #
-# SQL (ek baar):
+# ✅ Cookie ki jagah localStorage: mobile browsers (Samsung Internet / WebView) cookie component ko
+# kabhi-kabhi block/clear kar dete the, localStorage zyada tikta hai.
+# ✅ Sliding expiry: har baar app khulne (session restore) par expires_at aage badh jata hai —
+# jab tak SESSION_VALID_DAYS ke andar ek baar bhi app khologe, login chalta rahega.
+#
+# SQL (ek baar, agar pehle nahi chali):
 #   alter table user_sessions add column refresh_token text;
 #   alter table user_sessions enable row level security;   -- koi policy nahi
 # user_sessions ko sirf supabase_admin (service key) se access karte hain.
 #
-# ✅ FIX (logout ho jaata tha): Supabase refresh token har refresh pe BADAL jaata hai (rotate) aur
-# purana token dobara use karna allowed nahi. Live session me client ~1 ghante baad apne aap
-# token refresh karta hai, lekin DB me purana token reh jaata tha — to restart/page-refresh ke baad
-# cookie wala (stale) token fail hota, session delete hota aur user logout. Ab har run pe check hota
-# hai ki client ka refresh token badla ya nahi, aur badla ho to DB me update kar dete hain.
+# ✅ Supabase refresh token har refresh pe BADAL jaata hai (rotate) — har run pe check hota hai ki
+# client ka refresh token badla ya nahi, badla ho to DB me update kar dete hain.
 # ──────────────────────────────────────────────
-SESSION_COOKIE_NAME = "vms_session_token"
-SESSION_VALID_DAYS = 7
-MAX_COOKIE_WAIT_RETRIES = 3
+SESSION_STORAGE_KEY = "vms_session_token"
+SESSION_VALID_DAYS = 30
+MAX_STORAGE_WAIT_RETRIES = 2
 # ✅ Security: role / view-only / session ka cache itni der baad DB se dobara check hota hai.
 # Isse admin ne kisi ka role/access badla ya "Force logout" kiya to live session par bhi ~1 min me asar padta hai.
 ROLE_CACHE_SECONDS = 60
@@ -39,11 +41,32 @@ SESSION_CHECK_SECONDS = 60
 _PERMANENT_AUTH_ERRORS = ("invalid", "already used", "not found", "expired", "revoked", "refresh_token")
 
 
-def get_cookie_manager():
-    """Ek hi CookieManager instance poore session ke liye."""
-    if "cookie_manager" not in st.session_state:
-        st.session_state["cookie_manager"] = stx.CookieManager(key="vms_cookie_manager")
-    return st.session_state["cookie_manager"]
+# ──────────────────────────────────────────────
+# localStorage helpers
+# ──────────────────────────────────────────────
+def _ls() -> LocalStorage:
+    """Har baar naya wrapper (browser se aaya latest data session_state me rehta hai)."""
+    return LocalStorage()
+
+
+def _stored_token():
+    try:
+        tok = _ls().getItem(SESSION_STORAGE_KEY)
+    except Exception:
+        return None
+    if not tok:
+        return None
+    tok = str(tok).strip().strip('"')
+    return tok or None
+
+
+def _erase_stored_token(key: str) -> None:
+    try:
+        ls = _ls()
+        ls.eraseItem(SESSION_STORAGE_KEY, key=key)
+        ls.storedItems.pop(SESSION_STORAGE_KEY, None)
+    except Exception:
+        pass
 
 
 def _create_session_token(user_id: str, user_email: str, refresh_token: str) -> str:
@@ -70,7 +93,7 @@ def _delete_session_token(token: str) -> None:
 
 def _persist_rotated_refresh_token() -> None:
     """Live Supabase client ne refresh token rotate kiya ho to naya token DB me save karo,
-    warna cookie wala session restart ke baad stale token se fail hota hai. Har run pe sasta
+    warna session restart ke baad stale token se fail hota hai. Har run pe sasta
     check (local get_session) — DB update sirf tab jab token sach me badla ho."""
     token = st.session_state.get("_session_token")
     if not token:
@@ -87,6 +110,12 @@ def _persist_rotated_refresh_token() -> None:
         st.session_state["_saved_refresh_token"] = current
     except Exception:
         pass  # agli run me dobara try hoga (saved token abhi bhi purana hai)
+
+
+def persist_session_end_of_run() -> None:
+    """Main file me sabse AAKHIR me call karo — run ke end me bhi rotated refresh token DB me save ho jaye."""
+    if st.session_state.get("user"):
+        _persist_rotated_refresh_token()
 
 
 def _enforce_session_still_valid() -> None:
@@ -118,34 +147,33 @@ def _cleanup_expired_sessions() -> None:
 
 
 def restore_session_from_cookie() -> None:
-    """main() ke bilkul shuru me call karo (login-check se pehle)."""
+    """main() ke bilkul shuru me call karo (login-check se pehle). (Naam purana hi rakha hai — ab localStorage use hota hai.)"""
     if st.session_state.get("user"):
         _persist_rotated_refresh_token()   # ✅ rotate hua token DB me bhi rakho
         _enforce_session_still_valid()     # ✅ Force logout / revoked session
         return
 
-    cookie_manager = get_cookie_manager()
-    cookies = cookie_manager.get_all()
+    token = _stored_token()
+    print(f"[auth] stored token present: {bool(token)}")
 
-    # CookieManager pehle render pe None deta hai -> chhota wait + rerun
-    if cookies is None:
-        retries = st.session_state.get("_cookie_wait_retries", 0)
-        if retries < MAX_COOKIE_WAIT_RETRIES:
-            st.session_state["_cookie_wait_retries"] = retries + 1
-            time.sleep(0.4)
-            st.rerun()
-        return
-
-    token = cookies.get(SESSION_COOKIE_NAME)
     if not token:
+        # localStorage ka data browser se aane me thoda time lagta hai (pehli run me khali dikhta hai)
+        # -> chhota wait + rerun, phir bhi na mile to login page
+        retries = st.session_state.get("_storage_wait_retries", 0)
+        if retries < MAX_STORAGE_WAIT_RETRIES:
+            st.session_state["_storage_wait_retries"] = retries + 1
+            time.sleep(0.5)
+            st.rerun()
         return
 
     try:
         res = supabase_admin.table("user_sessions").select("*").eq("token", token).execute()
-    except Exception:
+    except Exception as e:
+        print(f"[auth] user_sessions query failed: {e}")
         return
     if not res.data:
-        cookie_manager.delete(SESSION_COOKIE_NAME, key="missing_session_cookie")
+        print("[auth] token DB me nahi mila")
+        _erase_stored_token("erase_missing_session")
         return
 
     session = res.data[0]
@@ -156,33 +184,39 @@ def restore_session_from_cookie() -> None:
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if expires_at < datetime.now(timezone.utc):
+        print("[auth] session expire ho chuka")
         _delete_session_token(token)
-        cookie_manager.delete(SESSION_COOKIE_NAME, key="expire_session_cookie")
+        _erase_stored_token("erase_expired_session")
         return
 
     refresh_token = session.get("refresh_token")
     if not refresh_token:
         # purani row (column add hone se pehle ki) -> dobara login karna padega
         _delete_session_token(token)
-        cookie_manager.delete(SESSION_COOKIE_NAME, key="old_session_cookie")
+        _erase_stored_token("erase_old_session")
         return
 
     # ✅ Asli Supabase session restore (isi se RLS queries kaam karti hain)
     try:
         r = supabase.auth.refresh_session(refresh_token)
     except Exception as e:
+        print(f"[auth] refresh_session failed: {e}")
         msg = str(e).lower()
         if any(k in msg for k in _PERMANENT_AUTH_ERRORS):
             # token hamesha ke liye bekaar -> session hatao, user ko dobara login karna padega
             _delete_session_token(token)
-            cookie_manager.delete(SESSION_COOKIE_NAME, key="invalid_session_cookie")
+            _erase_stored_token("erase_invalid_session")
         # warna (network/temporary) -> session rehne do, agli refresh pe dobara try hoga
         return
 
     new_refresh = r.session.refresh_token   # refresh token rotate hota hai
     saved_ok = False
     try:
-        supabase_admin.table("user_sessions").update({"refresh_token": new_refresh}).eq("token", token).execute()
+        # ✅ Sliding expiry: har restore par expires_at aage badhao
+        new_exp = datetime.now(timezone.utc) + timedelta(days=SESSION_VALID_DAYS)
+        supabase_admin.table("user_sessions").update(
+            {"refresh_token": new_refresh, "expires_at": new_exp.isoformat()}
+        ).eq("token", token).execute()
         saved_ok = True
     except Exception:
         pass   # _saved_refresh_token set nahi karte -> _persist_rotated_refresh_token agli run me dobara try karega
@@ -200,14 +234,13 @@ def restore_session_from_cookie() -> None:
         st.session_state.pop("_saved_refresh_token", None)
     st.session_state.pop("role", None)
     st.session_state.pop("view_only", None)
-    st.session_state.pop("_cookie_wait_retries", None)
+    st.session_state.pop("_storage_wait_retries", None)
 
 
 def perform_logout() -> None:
-    cookie_manager = get_cookie_manager()
-    token = cookie_manager.get(SESSION_COOKIE_NAME) or st.session_state.get("_session_token")
+    token = st.session_state.get("_session_token") or _stored_token()
     _delete_session_token(token)
-    cookie_manager.delete(SESSION_COOKIE_NAME, key="delete_session_cookie")
+    _erase_stored_token("erase_logout_session")
     try:
         supabase.auth.sign_out()   # ab sirf is user ka client (per-user)
     except Exception:
@@ -216,6 +249,7 @@ def perform_logout() -> None:
                 "_session_token", "_saved_refresh_token", "_role_checked_at", "_view_only_checked_at",
                 "_session_checked_at"]:
         st.session_state.pop(key, None)
+    st.session_state["_storage_wait_retries"] = MAX_STORAGE_WAIT_RETRIES   # logout ke baad extra wait nahi
     st.rerun()
 
 
@@ -416,20 +450,16 @@ def login_page():
                     st.session_state.pop("role", None)
                     st.session_state.pop("view_only", None)
 
-                    # ✅ Persistent cookie session (refresh_token DB me, cookie me sirf random token)
+                    # ✅ Persistent session (refresh_token DB me, browser localStorage me sirf random token)
                     _cleanup_expired_sessions()
                     token = _create_session_token(
                         res.user.id, res.user.email, res.session.refresh_token
                     )
                     st.session_state["_session_token"] = token
                     st.session_state["_saved_refresh_token"] = res.session.refresh_token
-                    get_cookie_manager().set(
-                        SESSION_COOKIE_NAME, token,
-                        expires_at=datetime.now(timezone.utc) + timedelta(days=SESSION_VALID_DAYS),
-                        key="set_session_cookie",
-                    )
-                    # ✅ cookie browser tak pahunchne ka time do — turant rerun karne se cookie set hi nahi hoti thi
-                    time.sleep(0.7)
+                    _ls().setItem(SESSION_STORAGE_KEY, token, key="set_session_token")
+                    # ✅ token browser tak pahunchne ka time do — turant rerun karne se save hi nahi hota tha
+                    time.sleep(1.0)
                     st.rerun()
                 except Exception as e:
                     err = str(e).lower()
