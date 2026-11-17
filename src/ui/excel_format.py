@@ -521,28 +521,57 @@ def save_km_rules(bus_number: str, rule80_on: bool, rule85_on: bool) -> bool:
 #   alter table vehicle_payment_rate add column if not exists period_tax numeric default 11700;)
 # Row/column na ho ya network error ho to PERIOD_TAX (11,700) default.
 # ──────────────────────────────────────────────
-def get_period_tax_cfg(bus_number: str) -> float:
+def get_period_tax_cfg(bus_number: str) -> dict:
+    """{'current': float, 'history': [{'from': 'YYYY-MM-DD', 'amount': float}, ...]} (from ke hisaab se sorted).
+    history = us period ki start date jisse naya amount lagu hua. Row/column na ho to default 11,700."""
+    out = {"current": float(PERIOD_TAX), "history": []}
     try:
-        res = (supabase.table("vehicle_payment_rate").select("period_tax")
+        res = (supabase.table("vehicle_payment_rate").select("period_tax, period_tax_history")
                .eq("bus_number", bus_number).execute())
         row = (res.data or [None])[0]
-        if row and row.get("period_tax") is not None:
-            return float(row["period_tax"])
+        if row:
+            if row.get("period_tax") is not None:
+                out["current"] = float(row["period_tax"])
+            out["history"] = sorted(
+                [{"from": str(h["from"]), "amount": float(h["amount"])}
+                 for h in (row.get("period_tax_history") or [])
+                 if h.get("from") is not None and h.get("amount") is not None],
+                key=lambda h: h["from"],
+            )
     except Exception:
-        pass   # column abhi bana nahi (SQL nahi chali) ya network issue — default 11,700
-    return float(PERIOD_TAX)
+        pass   # columns abhi bane nahi (SQL nahi chali) ya network issue — default 11,700
+    return out
 
 
-def save_period_tax(bus_number: str, amount: float) -> bool:
-    """upsert — sirf period_tax column badalta hai, baaki payment config jaisa tha waisa."""
+def tax_for_period(cfg: dict, period_start) -> float:
+    """Is period (start date) pe jo tax amount lagu tha — history me se latest entry jiska 'from' <= period_start."""
+    ps = pd.Timestamp(period_start).strftime("%Y-%m-%d")
+    applicable = [h for h in cfg["history"] if h["from"] <= ps]
+    if applicable:
+        return float(applicable[-1]["amount"])
+    if cfg["history"]:
+        return float(cfg["history"][0]["amount"])
+    return float(cfg["current"])
+
+
+def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> bool:
+    """Naya amount from_date (period ki start date) se lagu — usse pehle ke periods purane amount pe hi rahenge.
+    Pehli baar save ho to purana amount (cfg['current']) base entry ban jata hai."""
+    hist = [dict(h) for h in cfg["history"]]
+    if not hist:
+        hist = [{"from": "1900-01-01", "amount": float(cfg["current"])}]
+    fd = pd.Timestamp(from_date).strftime("%Y-%m-%d")
+    hist = [h for h in hist if h["from"] != fd]
+    hist.append({"from": fd, "amount": float(amount)})
+    hist.sort(key=lambda h: h["from"])
     try:
         supabase.table("vehicle_payment_rate").upsert(
-            {"bus_number": bus_number, "period_tax": float(amount)},
+            {"bus_number": bus_number, "period_tax": float(hist[-1]["amount"]), "period_tax_history": hist},
             on_conflict="bus_number",
         ).execute()
         return True
     except Exception as e:
-        st.error(f"❌ Period tax save nahi hua (SQL chali? column bana?): {e}")
+        st.error(f"❌ Period tax save nahi hua (SQL chali? columns bane?): {e}")
         return False
 
 
@@ -1885,16 +1914,21 @@ def editable_grid(bus_number: str):
         _tax_key = f"period_tax_cfg_{bus_number}"
         if _tax_key not in st.session_state:
             st.session_state[_tax_key] = get_period_tax_cfg(bus_number)
+        _tax_cfg = st.session_state[_tax_key]
+        _tax_eff = tax_for_period(_tax_cfg, start)   # is period pe abhi jo amount lagu hai
         period_tax_amt = st.number_input(
-            "🧾 Tax per period (₹) — 1-15 / 16-31 har period ka", min_value=0.0, step=100.0, format="%.2f",
-            value=float(st.session_state[_tax_key]), key=f"period_tax_input_{bus_number}",
-            help="Har half-period me itna tax katega (daily split — ab tak ke dino ka). 💾 Save Payment Config se save hota hai.",
+            f"🧾 Tax per period (₹) — {start.strftime('%d %b %Y')} wale period se lagu",
+            min_value=0.0, step=100.0, format="%.2f",
+            value=float(_tax_eff), key=f"period_tax_input_{bus_number}_{year}_{month}_{half}",
+            help="Badloge aur 💾 Save Payment Config dabaoge to naya amount isi period se lagu hoga (daily split). Isse pehle ke periods purane amount pe hi rahenge.",
         )
+        _tax_edited = abs(period_tax_amt - _tax_eff) > 0.005
+        _amt_for = lambda ps: period_tax_amt if _tax_edited else tax_for_period(_tax_cfg, ps)   # har half ka amount (01-31 me alag ho sakta hai)
 
         if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
             save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
-            if save_period_tax(bus_number, period_tax_amt):   # ✅ period tax bhi usi table me
-                st.session_state[_tax_key] = period_tax_amt
+            if _tax_edited and save_period_tax(bus_number, _tax_cfg, period_tax_amt, start):   # ✅ is period se lagu, history usi table me
+                st.session_state[_tax_key] = get_period_tax_cfg(bus_number)
             _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
             st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
             if _ok_rules:
@@ -1918,13 +1952,13 @@ def editable_grid(bus_number: str):
                 _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
                 if _hi > 0 or _hk > 0:
                     _hs, _he = _get_date_range(year, month, _h)
-                    _groups.append((_hi, _hk, period_tax(_hs, _he, per_period=period_tax_amt)))
+                    _groups.append((_hi, _hk, period_tax(_hs, _he, per_period=_amt_for(_hs))))
                     _group_halves.append(_h)
             if not _groups:
-                _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=period_tax_amt))]
+                _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
                 _group_halves = ["16-31"]
         else:
-            _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=period_tax_amt))]
+            _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
             _group_halves = [half]
         _n_periods = len(_groups)
 
@@ -1961,7 +1995,7 @@ def editable_grid(bus_number: str):
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("KM Cost", f"₹{km_cost:,.0f}", help=f"{total_actual_km:,.0f} km × ₹{payment_rate:.2f}")
             mc3.metric("Tax (daily split)", f"₹{tax_total:,.0f}",
-                       help=f"Har period ka ₹{period_tax_amt:,.0f}, period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
+                       help=f"Period ka tax (₹{_amt_for(start):,.0f}), period ke dino me daily split — ab tak ke dino ka tax" + _per_note)
             mc4.metric("Payment (before final cut)", f"₹{raw_payment:,.0f}")
             # ✅ PDF cards (Helvetica me ₹ nahi chalta, isliye "Rs")
             pdf_cards = [
