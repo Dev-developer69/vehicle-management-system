@@ -39,9 +39,11 @@ from src.database.auth import (
     get_bus_report_access,  # ✅ NEW — Bus Report access flag (user_roles)
     is_view_only,  # ✅ NEW — view-only user (paisa wale parts + edit band)
     restore_session_from_cookie, perform_logout,  # ✅ NEW — persistent login
+    persist_session_end_of_run,  # ✅ NEW — run ke end me rotated refresh token DB me save
 )
 from src.database.config import supabase
 from src.screens.home_page import home_page
+from src.ui.fx import inject_fx  # ✅ NEW — CSS animations (buttons, progress, loader, toggle, metrics...)
 
 def inject_sidebar_shortcut():
     st.markdown("""
@@ -142,6 +144,10 @@ def main():
     # is_logged_in() check se PEHLE hi session_state["user"] restore ho
     # jaata hai, taaki page reload par login screen na dikhe.
     restore_session_from_cookie()
+
+    # ✅ NEW — CSS animations (login page par bhi lagte hain). Pages ka apna theme CSS (bento_ui) baad me
+    # inject hota hai, isliye fx sirf animation/transition deta hai — colors/layout ko nahi chhedta.
+    inject_fx()
 
     if not is_logged_in():
         login_page()
@@ -279,3 +285,4 @@ def main():
             home_page()
 
 main()
+persist_session_end_of_run()   # ✅ NEW — main() ke har exit (return) ke baad bhi chalta hai
