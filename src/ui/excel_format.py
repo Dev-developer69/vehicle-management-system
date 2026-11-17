@@ -2057,6 +2057,12 @@ def editable_grid(bus_number: str):
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
         _fills = get_fuel_fills(bus_number, str(start.date()), str(end.date()))
         diesel_cost = float(pd.to_numeric(_fills["Amount"], errors="coerce").fillna(0).sum()) if not _fills.empty else 0.0
+        # ✅ IPKM Slab method: is period ka fuel (diesel/CNG) total bhi Final Payment me se minus hota hai
+        # (Standard method me nahi). Is se neeche ka Final Payment, Payment/KM aur hero card sab isi se chalte hain.
+        fuel_deducted = diesel_cost if method == "ipkm_slab" else 0.0
+        payment_before_fuel = final_payment
+        final_payment = final_payment - fuel_deducted
+        _fuel_note = ("\n\n**IPKM method: ye Final Payment me se minus hota hai**" if method == "ipkm_slab" and diesel_cost > 0 else "")
         pay_per_km  = final_payment / total_actual_km if total_actual_km > 0 else 0
         fuel_per_km = diesel_cost / total_actual_km if (total_actual_km > 0 and diesel_cost > 0) else None
 
@@ -2099,7 +2105,7 @@ def editable_grid(bus_number: str):
         fp3.metric(f"⛽ {fuel_label(bus_number)} Total", f"₹{diesel_cost:,.0f}" if diesel_cost > 0 else "—",
                    help=(f"Is period ke {len(_fills)} fills ke Amount (Qty × Rate) ka total\n\n"
                          f"Total Qty = {float(pd.to_numeric(_fills['Quantity'], errors='coerce').fillna(0).sum()):,.2f}\n\n"
-                         f"= **₹{diesel_cost:,.0f}**") if diesel_cost > 0
+                         f"= **₹{diesel_cost:,.0f}**" + _fuel_note) if diesel_cost > 0
                         else f"Is period ka {fuel_label(bus_number)} fill abhi nahi hua")
         fp4.metric("🧾 Expenses (is period ka)", f"₹{expense_total:,.0f}",
                    help=(f"Normal kharche + recurring (installment/insurance) ka is period ka hissa\n\n"
@@ -2165,6 +2171,8 @@ def editable_grid(bus_number: str):
                    + _chip("🧾 Expense / KM", _money2(expense_per_km)))
         _neg    = " neg" if final_payment < 0 else ""
         _sub    = f"Bus {bus_number} · {date(2000, month, 1).strftime('%B')} ({half}) · {total_actual_km:,.0f} KM"
+        if fuel_deducted > 0:
+            _sub += f" · ₹{payment_before_fuel:,.0f} − {fuel_label(bus_number)} ₹{fuel_deducted:,.0f}"
         st.markdown(
             _HERO_CSS + "".join(l.strip() for l in (
                 f"<div class='fp-hero'>"
@@ -2184,6 +2192,8 @@ def editable_grid(bus_number: str):
             pdf_cards.append(("80% Shortfall Deduction", f"Rs {_sf['ded80']:,.0f}"))
         if rule85_on and half != "1-15":
             pdf_cards.append(("85% Shortfall Deduction", f"Rs {_sf['ded85']:,.0f}"))
+        if fuel_deducted > 0:
+            pdf_cards.append((f"{fuel_label(bus_number)} deducted", f"Rs {fuel_deducted:,.0f}"))
         pdf_cards += [
             ("Final Payment", f"Rs {final_payment:,.0f}"),
             ("Final Payment / KM", f"Rs {pay_per_km:,.2f}"),
