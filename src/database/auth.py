@@ -87,6 +87,20 @@ def _cookie_token():
     return tok or None
 
 
+def _stop_auto_refresh() -> None:
+    """✅ ASLI FIX ('Invalid Refresh Token: Already Used'): supabase-py har login/refresh ke baad server me ek
+    background Timer lagata hai jo ~1 ghante baad apne aap refresh token ROTATE kar deta hai — DB me save kiye
+    token ko bekhabar chhodke. Browser band hone ke baad bhi wo Timer chalta rehta hai, isliye agle din DB wala
+    token 'already used' nikalta hai. Yahan us Timer ko band karte hain: ab token sirf hamari run ke andar
+    (get_session) badalta hai aur wahin turant DB me save ho jata hai (_persist_rotated_refresh_token)."""
+    try:
+        a = supabase.auth
+        a._auto_refresh_token = False
+        a._start_auto_refresh_token(0)    # chal raha timer cancel
+    except Exception:
+        pass
+
+
 def _create_session_token(user_id: str, user_email: str, refresh_token: str) -> str:
     token = str(uuid.uuid4())
     expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_VALID_DAYS)).isoformat()
@@ -234,18 +248,40 @@ def _restore_impl(bs_state) -> None:
         return
 
     # ✅ Asli Supabase session restore (isi se RLS queries kaam karti hain)
-    try:
-        r = supabase.auth.refresh_session(refresh_token)
-    except Exception as e:
+    r, last_err = None, None
+    for attempt in range(2):
+        try:
+            r = supabase.auth.refresh_session(refresh_token)
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0 and "already used" in str(e).lower():
+                # doosre tab/run ne abhi token badla ho sakta hai — DB se latest token dobara lo aur ek baar aur try
+                try:
+                    fresh = supabase_admin.table("user_sessions").select("refresh_token").eq("token", token).execute()
+                    new_rt = (fresh.data or [{}])[0].get("refresh_token")
+                except Exception:
+                    new_rt = None
+                if new_rt and new_rt != refresh_token:
+                    refresh_token = new_rt
+                    continue
+            break
+    if r is None:
+        e = last_err
         print(f"[auth] refresh_session failed: {e}")
         msg = str(e).lower()
-        st.session_state["_auth_debug"] = f"Session refresh fail: {e}"
+        if "already used" in msg:
+            st.session_state["_auth_debug"] = ("Purana saved session kharab ho chuka tha (refresh token already used) — "
+                                               "ek baar dobara login karo, naye session me ye problem ab nahi aayegi.")
+        else:
+            st.session_state["_auth_debug"] = f"Session refresh fail: {e}"
         if any(k in msg for k in _PERMANENT_AUTH_ERRORS):
             # token hamesha ke liye bekaar -> session hatao, user ko dobara login karna padega
             _delete_session_token(token)
             _browser_clear_token()
         # warna (network/temporary) -> session rehne do, agli refresh pe dobara try hoga
         return
+    _stop_auto_refresh()    # ✅ background token-rotation band
 
     new_refresh = r.session.refresh_token   # refresh token rotate hota hai
     saved_ok = False
@@ -492,6 +528,7 @@ def login_page():
                         "email": email,
                         "password": password,
                     })
+                    _stop_auto_refresh()    # ✅ background token-rotation band (upar _stop_auto_refresh dekho)
                     st.session_state["user"] = res.user
                     st.session_state["access_token"] = res.session.access_token
                     st.session_state["login_state"] = None
