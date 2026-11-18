@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;background:transparent;">
+<script>
+/* Login-token ko browser me cookie + localStorage dono me rakhta hai, aur dono me se jo mile wo Python ko batata hai.
+   Ye apna Streamlit component hai (same-origin) — document.cookie / localStorage seedha chalte hain. */
+(function () {
+  var K = "vms_session_token";
+  var lastAction = null;
+
+  function post(msg) {
+    msg.isStreamlitMessage = true;
+    window.parent.postMessage(msg, "*");
+  }
+  function report(v) { post({ type: "streamlit:setComponentValue", value: v, dataType: "json" }); }
+
+  function getCookie() {
+    var m = document.cookie.match(new RegExp("(?:^|; )" + K + "=([^;]*)"));
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  function setCookie(v, days) {
+    var secure = location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = K + "=" + encodeURIComponent(v) + "; path=/; max-age=" + (days * 86400) + "; SameSite=Lax" + secure;
+  }
+  function delCookie() { document.cookie = K + "=; path=/; max-age=0; SameSite=Lax"; }
+  function lsGet() { try { return window.localStorage.getItem(K); } catch (e) { return null; } }
+  function lsSet(v) { try { window.localStorage.setItem(K, v); return true; } catch (e) { return false; } }
+  function lsDel() { try { window.localStorage.removeItem(K); } catch (e) {} }
+
+  function handle(args) {
+    var action = (args && args.action) || "none";
+    var days = (args && args.days) || 30;
+    if (action === lastAction) return;      // same action dobara execute nahi hota (remount ke bina)
+    lastAction = action;
+    var err = null, ck = null, ls = null, did = "read";
+    try {
+      if (action.indexOf("set:") === 0) {
+        var t = action.slice(4);
+        setCookie(t, days);
+        lsSet(t);
+        ck = getCookie(); ls = lsGet(); did = "set";
+      } else if (action === "clear") {
+        delCookie(); lsDel();
+        ck = getCookie(); ls = lsGet(); did = "clear";
+      } else {
+        ck = getCookie(); ls = lsGet();
+        // dono me se ek gayab ho to dusre se wapas bana do (agli baar server ko cookie header me mile)
+        if (!ck && ls) { setCookie(ls, days); }
+        else if (ck && !ls) { lsSet(ck); }
+      }
+    } catch (e) { err = String(e); }
+    report({ cookie: ck, ls: ls, did: did, err: err });
+  }
+
+  window.addEventListener("message", function (ev) {
+    if (!ev.data || ev.data.type !== "streamlit:render") return;
+    handle(ev.data.args || {});
+  });
+  post({ type: "streamlit:componentReady", apiVersion: 1 });
+  post({ type: "streamlit:setFrameHeight", height: 1 });
+})();
+</script>
+</body>
+</html>
