@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
-import json
+import os
 import streamlit.components.v1 as components
 
 from src.database.config import supabase, supabase_admin
@@ -11,15 +11,16 @@ from src.ui.home_base_layout import image_backgroung
 
 
 # ──────────────────────────────────────────────
-# PERSISTENT LOGIN SESSION (cookie + localStorage backup + DB)
+# PERSISTENT LOGIN SESSION (cookie + localStorage + DB) — 3 layer, ek doosre ka backup
 # Browser me sirf random token; DB ('user_sessions') me us token ke saath Supabase refresh_token.
-# Restart/redeploy ke baad token se Supabase session wapas bana lete hain (RLS queries ke liye).
 #
-# ✅ READ  = server side, seedha st.context.cookies se (synchronous — koi wait/race nahi).
-# ✅ WRITE = chhota JS (_browser_sync) token ko cookie + localStorage dono me rakhta hai.
-#    Cookie browser ne uda di ho aur localStorage me token ho to JS cookie dobara bana ke page
-#    ek baar reload kar deta hai (loop-guard ke saath) -> login bacha rehta hai.
-# ✅ Sliding expiry: app khulte hi DB expires_at + cookie aage badh jata hai (SESSION_VALID_DAYS).
+# Token ye 3 jagah se padha jata hai (jo pehle mile):
+#   1) server-side cookie header (st.context.cookies) — turant, koi wait nahi
+#   2) browser component ka cookie (document.cookie)   — header me na aaye to
+#   3) browser component ka localStorage               — cookie uda di gayi ho to
+# Likhna: apna chhota component (src/database/browser_sync/index.html) token ko cookie + localStorage
+# dono me likhta hai; action har run me bheja jata hai, isliye rerun se kabhi kata nahi (pehle ki race nahi).
+# Sliding expiry: app khulte hi DB expires_at + cookie dono SESSION_VALID_DAYS aage.
 #
 # SQL (ek baar, agar pehle nahi chali):
 #   alter table user_sessions add column refresh_token text;
@@ -31,6 +32,7 @@ from src.ui.home_base_layout import image_backgroung
 # ──────────────────────────────────────────────
 SESSION_STORAGE_KEY = "vms_session_token"
 SESSION_VALID_DAYS = 30
+MAX_BROWSER_WAIT_RETRIES = 8       # component ke jawab ka wait: 8 x 0.35s ~ 3s
 # ✅ Security: role / view-only / session ka cache itni der baad DB se dobara check hota hai.
 # Isse admin ne kisi ka role/access badla ya "Force logout" kiya to live session par bhi ~1 min me asar padta hai.
 ROLE_CACHE_SECONDS = 60
@@ -42,69 +44,29 @@ _PERMANENT_AUTH_ERRORS = ("invalid", "already used", "not found", "expired", "re
 
 
 # ──────────────────────────────────────────────
-# Browser sync (cookie + localStorage)
+# Browser sync component (cookie + localStorage)
 # ──────────────────────────────────────────────
-_SYNC_JS = """
-<script>
-(function () {
-  var K = %KEY%, ACTION = %ACTION%, DAYS = %DAYS%, P = window.parent;
-  function getCookie() {
-    var m = P.document.cookie.match(new RegExp('(?:^|; )' + K + '=([^;]*)'));
-    return m ? decodeURIComponent(m[1]) : null;
-  }
-  function setCookie(v) {
-    var secure = P.location.protocol === 'https:' ? '; Secure' : '';
-    P.document.cookie = K + '=' + encodeURIComponent(v) + '; path=/; max-age=' + (DAYS * 86400) + '; SameSite=Lax' + secure;
-  }
-  function delCookie() { P.document.cookie = K + '=; path=/; max-age=0; SameSite=Lax'; }
-  function ssRemove() { try { P.sessionStorage.removeItem('vms_reloaded'); } catch (e) {} }
-  try {
-    var ls = null;
-    try { ls = P.localStorage.getItem(K); } catch (e) {}
-    if (ACTION.indexOf('set:') === 0) {
-      var t = ACTION.slice(4);
-      setCookie(t);
-      try { P.localStorage.setItem(K, t); } catch (e) {}
-      ssRemove();
-    } else if (ACTION === 'clear') {
-      delCookie();
-      try { P.localStorage.removeItem(K); } catch (e) {}
-      ssRemove();
-    } else {
-      var ck = getCookie();
-      if (!ck && ls) {
-        var done = null;
-        try { done = P.sessionStorage.getItem('vms_reloaded'); } catch (e) {}
-        if (!done) {
-          setCookie(ls);
-          try { P.sessionStorage.setItem('vms_reloaded', '1'); } catch (e) {}
-          P.location.reload();
-        }
-      } else if (ck) {
-        ssRemove();
-        if (!ls) { try { P.localStorage.setItem(K, ck); } catch (e) {} }
-      }
-    }
-  } catch (e) {}
-})();
-</script>
-"""
+_BS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_sync")
+try:
+    _BROWSER_SYNC = components.declare_component("vms_browser_sync", path=_BS_DIR) if os.path.isdir(_BS_DIR) else None
+except Exception:
+    _BROWSER_SYNC = None
 
 
-def _browser_sync() -> None:
-    """Har run me (restore ke baad) render hota hai. Content tabhi badalta hai jab action badle,
-    isliye JS page-load par ek hi baar chalta hai (aur action badalne par dobara)."""
-    action = st.session_state.get("_ls_action", "none")
-    js = (_SYNC_JS.replace("%KEY%", json.dumps(SESSION_STORAGE_KEY))
-                  .replace("%ACTION%", json.dumps(action))
-                  .replace("%DAYS%", str(SESSION_VALID_DAYS))).strip()
+def _browser_sync_call():
+    """Har run me (sabse pehle) call hota hai — same key, isliye component mounted rehta hai.
+    Return: None (abhi browser ne jawab nahi diya / component nahi mila) ya dict {cookie, ls, did, err}."""
+    if _BROWSER_SYNC is None:
+        return None
     try:
-        if hasattr(st, "iframe"):
-            st.iframe(js, height=1)          # naye Streamlit me components.html deprecated hai
-        else:
-            components.html(js, height=0)
+        return _BROWSER_SYNC(
+            action=st.session_state.get("_ls_action", "none"),
+            days=SESSION_VALID_DAYS,
+            key="vms_browser_sync",
+            default=None,
+        )
     except Exception:
-        pass
+        return None
 
 
 def _browser_set_token(token: str) -> None:
@@ -202,7 +164,7 @@ def _cleanup_expired_sessions() -> None:
         pass
 
 
-def _restore_impl() -> None:
+def _restore_impl(bs_state) -> None:
     if st.session_state.get("user"):
         _persist_rotated_refresh_token()   # ✅ rotate hua token DB me bhi rakho
         _enforce_session_still_valid()     # ✅ Force logout / revoked session
@@ -211,11 +173,29 @@ def _restore_impl() -> None:
     if st.session_state.get("_logged_out"):
         return   # is session me abhi logout hua hai — purani cookie (page-load wali) se wapas login nahi
 
-    token = _cookie_token()
-    print(f"[auth] cookie token present: {bool(token)}")
+    hdr = _cookie_token()
+    js_ck = bs_state.get("cookie") if isinstance(bs_state, dict) else None
+    js_ls = bs_state.get("ls") if isinstance(bs_state, dict) else None
+    token = hdr or js_ck or js_ls
+    src = "server-cookie" if hdr else ("js-cookie" if js_ck else ("localStorage" if js_ls else None))
+    print(f"[auth] token source: {src} | component state: {bs_state}")
+
     if not token:
-        st.session_state["_auth_debug"] = ("Browser me saved login nahi mila — agar localStorage me token ho "
-                                           "to page ek baar apne aap reload hoga.")
+        if bs_state is None and _BROWSER_SYNC is not None:
+            # browser component ka jawab aane me thoda time lagta hai -> chhota wait + rerun
+            waits = st.session_state.get("_bs_waits", 0)
+            if waits < MAX_BROWSER_WAIT_RETRIES:
+                st.session_state["_bs_waits"] = waits + 1
+                time.sleep(0.35)
+                st.rerun()
+            st.session_state["_auth_debug"] = "Browser sync component ne jawab nahi diya (browser block kar raha ho sakta hai)."
+        elif _BROWSER_SYNC is None:
+            st.session_state["_auth_debug"] = "browser_sync/index.html nahi mila (src/database/browser_sync/ folder push karo)."
+        else:
+            st.session_state["_auth_debug"] = (
+                "Saved login nahi mila — cookie(server)=❌, cookie(js)=❌, localStorage=❌"
+                + (f" · err: {bs_state.get('err')}" if bs_state.get("err") else "")
+            )
         return
 
     try:
@@ -297,10 +277,12 @@ def _restore_impl() -> None:
 
 
 def restore_session_from_cookie() -> None:
-    """main() ke bilkul shuru me call karo (login-check se pehle). Ye koi UI nahi dikhata,
-    sirf ek 1px ka hidden sync-frame render karta hai."""
-    _restore_impl()
-    _browser_sync()
+    """main() ke bilkul shuru me call karo (login-check se pehle). Koi UI nahi dikhata —
+    sirf ek 1px ka hidden browser-sync component render karta hai."""
+    bs_state = _browser_sync_call()    # ✅ pehle component render (har run, same position), phir restore
+    _restore_impl(bs_state)
+    if st.session_state.get("user"):
+        st.session_state.pop("_bs_waits", None)
 
 
 def perform_logout() -> None:
