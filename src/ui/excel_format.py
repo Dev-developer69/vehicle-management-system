@@ -590,42 +590,112 @@ def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> boo
 
 
 # ──────────────────────────────────────────────
-# ✅ Divyanjan amount (−) — har period ka alag, vehicle_payment_rate.divyanjan (jsonb) me save:
-#   {"2026-11-1-15": 10209, "2026-11-16-31": 0, ...}. Optional hai: abhi nahi pata to 0 chhodo, baad me kabhi bhi
-#   us period ko kholke amount daalo + 💾 Save Payment Config — payment apne aap dobara nikal jayega.
+# ✅ PERIOD ADJUSTMENTS — vehicle_payment_rate me 2 jsonb columns (har period ka alag, key = "YYYY-MM-<half>"):
+#   divyanjan     : {"2026-11-1-15": 10209}
+#   period_adjust : {"2026-11-1-15": {"inc_refund": 4795, "refund80": 69667, "leave_return": 3000,
+#                                      "due_recovery": 56668, "leave_ded": 600, "lf_excess_pct": 50}}
+#   • Divyanjan            : Net Income = Income − Divyanjan (Standard me LF / 75% rule, IPKM me IPKM isi par)
+#   • IPKM statement items : Gross Payment = Payment + Income refund + Refund of 80% + Leave return − Last month due recovery;
+#                            TDS isi gross par; Leave deduction TDS ke baad (OTHER DEDUCTION)
+#   • lf_excess_pct        : 75% LF se upar ke income par kitna % payment milta hai (0 = nahi, 50 = aadha) — us period ke liye
 #   SQL (ek baar):  alter table vehicle_payment_rate add column if not exists divyanjan jsonb default '{}'::jsonb;
+#                   alter table vehicle_payment_rate add column if not exists period_adjust jsonb default '{}'::jsonb;
 #                   notify pgrst, 'reload schema';
+# ✅ Save hamesha DB se TAAZA data padh ke uspe badlav karta hai (purane cache pe nahi) — pehle ek tab/device ka save
+#    doosre ke save ko mita sakta tha. Taaza data na padh paye to save rok diya jata hai (kuch mitta nahi).
 # ──────────────────────────────────────────────
+ADJ_FIELDS = [
+    ("inc_refund",   "Income refund (+)"),
+    ("refund80",     "Refund of 80% (+)"),
+    ("leave_return", "Leave return amount (+)"),
+    ("due_recovery", "Last month due recovery (−)"),
+    ("leave_ded",    "Leave deduction (−)"),
+]
+
+
 def _div_key(year, month, half) -> str:
     return f"{int(year)}-{int(month):02d}-{half}"
 
 
-def get_divyanjan_cfg(bus_number: str) -> dict:
+def _fmt_pk(k: str) -> str:
+    """'2026-11-1-15' -> '1-15 Nov 2026'"""
     try:
-        res = (supabase.table("vehicle_payment_rate").select("divyanjan")
-               .eq("bus_number", bus_number).execute())
-        row = (res.data or [None])[0]
-        d = (row or {}).get("divyanjan") or {}
-        return {str(k): float(v) for k, v in d.items() if v is not None}
+        y, m, h = k.split("-", 2)
+        return f"{h} {date(2000, int(m), 1).strftime('%b')} {y}"
     except Exception:
-        return {}   # column abhi bana nahi (SQL nahi chali) ya network issue — koi divyanjan nahi
+        return k
 
 
-def save_divyanjan(bus_number: str, cfg: dict, updates: dict) -> bool:
-    """updates = {key: amount}. amount 0 ho to us period ki entry hat jati hai."""
-    new = dict(cfg)
+def _read_period_row(bus_number: str, strict: bool = False) -> dict:
+    try:
+        res = (supabase.table("vehicle_payment_rate").select("divyanjan, period_adjust")
+               .eq("bus_number", bus_number).execute())
+        return (res.data or [{}])[0] or {}
+    except Exception:
+        if strict:
+            raise
+        return {}   # column abhi bana nahi (SQL nahi chali) ya network issue
+
+
+def _parse_div(row: dict) -> dict:
+    d = (row or {}).get("divyanjan") or {}
+    return {str(k): float(v) for k, v in d.items() if v is not None}
+
+
+def _parse_adj(row: dict) -> dict:
+    d = (row or {}).get("period_adjust") or {}
+    return {str(k): {str(f): float(v) for f, v in (vals or {}).items() if v is not None} for k, vals in d.items()}
+
+
+def get_divyanjan_cfg(bus_number: str) -> dict:
+    return _parse_div(_read_period_row(bus_number))
+
+
+def get_adjust_cfg(bus_number: str) -> dict:
+    return _parse_adj(_read_period_row(bus_number))
+
+
+def save_divyanjan(bus_number: str, updates: dict) -> bool:
+    """updates = {period_key: amount}. amount 0 ho to us period ki entry hat jati hai."""
+    try:
+        cur = _parse_div(_read_period_row(bus_number, strict=True))
+    except Exception as e:
+        st.error(f"❌ Divyanjan save nahi hua — taaza data padh nahi paya (SQL chali? column bana?): {e}")
+        return False
     for k, v in updates.items():
         if float(v) > 0:
-            new[k] = float(v)
+            cur[k] = float(v)
         else:
-            new.pop(k, None)
+            cur.pop(k, None)
     try:
-        supabase.table("vehicle_payment_rate").upsert(
-            {"bus_number": bus_number, "divyanjan": new}, on_conflict="bus_number",
-        ).execute()
+        supabase.table("vehicle_payment_rate").upsert({"bus_number": bus_number, "divyanjan": cur}, on_conflict="bus_number").execute()
         return True
     except Exception as e:
-        st.error(f"❌ Divyanjan save nahi hua (SQL chali? column bana?): {e}")
+        st.error(f"❌ Divyanjan save nahi hua: {e}")
+        return False
+
+
+def save_adjust(bus_number: str, updates: dict) -> bool:
+    """updates = {period_key: {field: amount}}. amount 0 ho to wo field hat jata hai (saari fields 0 -> period hat jata hai)."""
+    try:
+        cur = _parse_adj(_read_period_row(bus_number, strict=True))
+    except Exception as e:
+        st.error(f"❌ Adjustments save nahi hue — taaza data padh nahi paya (SQL chali? column bana?): {e}")
+        return False
+    for k, fields in updates.items():
+        d = cur.setdefault(k, {})
+        for f, v in fields.items():
+            if float(v) > 0:
+                d[f] = float(v)
+            else:
+                d.pop(f, None)
+        if not d:
+            cur.pop(k, None)
+    try:
+        supabase.table("vehicle_payment_rate").upsert({"bus_number": bus_number, "period_adjust": cur}, on_conflict="bus_number").execute()
+        return True
+    except Exception as e:
+        st.error(f"❌ Adjustments save nahi hue: {e}")
         return False
 
 
@@ -2017,66 +2087,174 @@ def _editable_grid_impl(bus_number: str):
         _tax_edited = abs(period_tax_amt - _tax_eff) > 0.005
         _amt_for = lambda ps: period_tax_amt if _tax_edited else tax_for_period(_tax_cfg, ps)   # har half ka amount (01-31 me alag ho sakta hai)
 
-        # ── ✅ Divyanjan amount (−) — optional, har period ka alag. Standard method me: Net Income = Income − Divyanjan
-        # (LF aur 75% LF rule isi net income par lagte hain). Abhi nahi hai to 0 chhodo, baad me kabhi daal sakte ho. ──
-        _div_cfg_key = f"divyanjan_cfg_{bus_number}"
-        if _div_cfg_key not in st.session_state:
-            st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
-        _div_cfg    = st.session_state[_div_cfg_key]
-        _div_halves = ["1-15", "16-31"] if half == "01-31" else [half]
-        _div_vals, _div_updates = {_h: 0.0 for _h in _div_halves}, {}
-        if method == "standard":
-            _dcols = st.columns(len(_div_halves))
-            for _dc, _dh in zip(_dcols, _div_halves):
-                _dk, _saved_d = _div_key(year, month, _dh), 0.0
-                _saved_d = float(_div_cfg.get(_dk, 0.0))
-                with _dc:
-                    _dv_in = st.number_input(
-                        f"🧑‍🦽 Divyanjan amount (−) — {_dh} {date(2000, month, 1).strftime('%b')} {year} (optional)",
-                        min_value=0.0, step=100.0, format="%.2f", value=_saved_d, key=f"divyanjan_{bus_number}_{_dk}",
-                        help="Optional. Abhi nahi pata to 0 chhodo — baad me is period ko kholke amount daalo aur 💾 Save Payment Config dabao, "
-                             "payment apne aap dobara nikal jayega. Net Income = Income − Divyanjan; LF aur 75% LF rule isi net income par lagte hain.",
-                    )
-                _div_vals[_dh] = float(_dv_in)
-                if abs(_dv_in - _saved_d) > 0.005:
-                    _div_updates[_dk] = float(_dv_in)
+        # ══════════════════════════════════════════════════════════════
+        # ⚙️ PERIOD ADJUSTMENTS — Divyanjan / IPKM statement items / 75% LF rule
+        # Sab DB me save hota hai aur payment me sirf SAVED value lagti hai. Har tab me: period chuno -> alag Add / Update / Remove buttons.
+        # ══════════════════════════════════════════════════════════════
+        _prow = _read_period_row(bus_number)
+        _div_cfg, _adj_cfg = _parse_div(_prow), _parse_adj(_prow)
+        _view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
+        _div_vals = {_h: float(_div_cfg.get(_div_key(year, month, _h), 0.0)) for _h in _view_halves}
+        _adj_vals = {_h: {_f: float(_adj_cfg.get(_div_key(year, month, _h), {}).get(_f, 0.0)) for _f, _ in ADJ_FIELDS}
+                     for _h in _view_halves}
+        _share_by_half = {}
+        for _h in _view_halves:
+            _pct = _adj_cfg.get(_div_key(year, month, _h), {}).get("lf_excess_pct")
+            _share_by_half[_h] = (float(_pct) / 100.0) if _pct else LF_EXCESS_SHARE
 
-            # ── 📋 Saved divyanjan — kin periods me minus hua hai, yahin dikhega; kisi bhi period ka baad me add / badal / hata sakte ho ──
-            with st.expander(f"📋 Divyanjan — saved periods ({len(_div_cfg)})"):
+        # status line: is view me kya-kya lagu hai
+        _status = []
+        for _h in _view_halves:
+            _bits = []
+            if _div_vals[_h] > 0:
+                _bits.append(f"🧑‍🦽 Divyanjan ₹{_div_vals[_h]:,.0f}")
+            if method == "ipkm_slab" and any(v > 0 for v in _adj_vals[_h].values()):
+                _bits.append("🧾 Statement items")
+            if method == "standard" and _share_by_half[_h] > 0:
+                _bits.append(f"✂️ 75% LF se upar ka {_share_by_half[_h] * 100:.0f}% milta hai")
+            if _bits:
+                _status.append(f"**{_h}:** " + " · ".join(_bits))
+        st.caption("⚙️ Is period me lagu (saved): " + ("  |  ".join(_status) if _status else "koi adjustment nahi"))
+
+        _pa_msg = st.session_state.pop(f"_pa_msg_{bus_number}", None)
+
+        def _pa_done(msg, *wkeys):
+            for _wk in wkeys:
+                st.session_state.pop(_wk, None)
+            st.session_state[f"_pa_msg_{bus_number}"] = msg
+            st.rerun()
+
+        def _pa_pick(tag):
+            """Year / Month / Period chunne wala row — default wahi jo abhi khula hai (view badle to default bhi badalta hai)."""
+            _yo = year_options()
+            _vk = f"{bus_number}_{year}_{month}_{half}"
+            _c1, _c2, _c3 = st.columns([1, 1.4, 1.4])
+            with _c1:
+                _py = st.selectbox("Year", _yo, index=_yo.index(year) if year in _yo else len(_yo) - 1, key=f"pa_{tag}_y_{_vk}")
+            with _c2:
+                _pm = st.selectbox("Month", list(range(1, 13)), index=month - 1,
+                                   format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"pa_{tag}_m_{_vk}")
+            with _c3:
+                _ph = st.radio("Period", ["1-15", "16-31"], index=0 if half in ("1-15", "01-31") else 1,
+                               horizontal=True, key=f"pa_{tag}_h_{_vk}")
+            return _py, _pm, _ph, _div_key(_py, _pm, _ph)
+
+        with st.expander("⚙️ Period adjustments — Divyanjan · Statement items (IPKM) · 75% LF rule", expanded=bool(_pa_msg)):
+            if _pa_msg:
+                st.success(_pa_msg)
+            _t_div, _t_adj, _t_lf = st.tabs(["🧑‍🦽 Divyanjan", "🧾 Statement items (IPKM)", "✂️ 75% LF rule (Standard)"])
+
+            # ── Tab 1: Divyanjan ──
+            with _t_div:
+                st.caption("Income me se minus hota hai: Net Income = Income − Divyanjan. Standard me LF / 75% rule aur IPKM method me IPKM isi Net Income par lagta hai.")
+                _py, _pm, _ph, _pk = _pa_pick("div")
+                _cur = float(_div_cfg.get(_pk, 0.0))
+                st.markdown(f"✅ **Saved:** ₹{_cur:,.0f}" if _cur > 0 else "ℹ️ Is period ke liye abhi kuch saved nahi hai")
+                _amt = st.number_input("Divyanjan amount (₹)", min_value=0.0, step=100.0, format="%.2f", value=_cur,
+                                       key=f"pa_div_amt_{bus_number}_{_pk}")
+                _b1, _b2, _b3 = st.columns(3)
+                with _b1:
+                    if st.button("➕ Add", key=f"pa_div_add_{bus_number}_{_pk}", width='stretch', disabled=_cur > 0,
+                                 help="Naya amount — sirf tab jab is period me abhi kuch saved na ho"):
+                        if _amt <= 0:
+                            st.warning("⚠️ Amount 0 se zyada daalo.")
+                        elif save_divyanjan(bus_number, {_pk: _amt}):
+                            _pa_done(f"✅ Divyanjan add ho gaya — {_fmt_pk(_pk)}: ₹{_amt:,.0f}")
+                with _b2:
+                    if st.button("✏️ Update", key=f"pa_div_upd_{bus_number}_{_pk}", width='stretch', disabled=_cur <= 0,
+                                 help="Saved amount badlo (hatana ho to Remove)"):
+                        if _amt <= 0:
+                            st.warning("⚠️ Amount 0 se zyada daalo (hatana ho to Remove dabao).")
+                        elif save_divyanjan(bus_number, {_pk: _amt}):
+                            _pa_done(f"✅ Divyanjan update ho gaya — {_fmt_pk(_pk)}: ₹{_amt:,.0f}")
+                with _b3:
+                    if st.button("🗑️ Remove", key=f"pa_div_del_{bus_number}_{_pk}", width='stretch', disabled=_cur <= 0,
+                                 help="Is period ka divyanjan hata do"):
+                        if save_divyanjan(bus_number, {_pk: 0.0}):
+                            _pa_done(f"🗑️ Divyanjan hata diya — {_fmt_pk(_pk)}", f"pa_div_amt_{bus_number}_{_pk}")
                 if _div_cfg:
-                    _hist = []
-                    for _hk, _hv in sorted(_div_cfg.items(), reverse=True):
-                        _hy, _hm, _hh = _hk.split("-", 2)
-                        _hist.append({"Period": f"{_hh} {date(2000, int(_hm), 1).strftime('%b')} {_hy}", "Divyanjan (−)": f"₹{_hv:,.0f}"})
-                    _render_html_table(pd.DataFrame(_hist))
+                    st.caption("📋 Saved periods:")
+                    _render_html_table(pd.DataFrame([{"Period": _fmt_pk(k), "Divyanjan (−)": f"₹{v:,.0f}"}
+                                                     for k, v in sorted(_div_cfg.items(), reverse=True)]))
+
+            # ── Tab 2: IPKM statement items ──
+            with _t_adj:
+                if method != "ipkm_slab":
+                    st.info("Ye sirf **IPKM Slab** method ke liye hai (upar Payment Method me IPKM Slab chuno).")
                 else:
-                    st.caption("Abhi koi divyanjan save nahi hai — neeche se kisi bhi period ka add kar sakte ho.")
-                st.caption("Add / badlo / hatao (0 = hata do) — kisi bhi period ka, chahe wo abhi khula na ho:")
-                _e1, _e2, _e3, _e4 = st.columns([1, 1.4, 1.2, 1.4])
-                with _e1:
-                    _ey = year_selectbox("Year", key=f"dvh_year_{bus_number}")
-                with _e2:
-                    _em = st.selectbox("Month", options=list(range(1, 13)), index=month - 1,
-                                       format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"dvh_month_{bus_number}")
-                with _e3:
-                    _eh = st.radio("Period", ["1-15", "16-31"], horizontal=True, key=f"dvh_half_{bus_number}")
-                _ek = _div_key(_ey, _em, _eh)
-                with _e4:
-                    _ea = st.number_input("Amount (₹)", min_value=0.0, step=100.0, format="%.2f",
-                                          value=float(_div_cfg.get(_ek, 0.0)), key=f"dvh_amt_{bus_number}_{_ek}")
-                if st.button("💾 Add / Update / Remove", key=f"dvh_save_{bus_number}", width='stretch'):
-                    if save_divyanjan(bus_number, _div_cfg, {_ek: float(_ea)}):
-                        st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
-                        st.session_state.pop(f"divyanjan_{bus_number}_{_ek}", None)   # upar wala input bhi naya saved value dikhaye
-                        st.success("✅ Divyanjan save ho gaya!" if float(_ea) > 0 else "✅ Divyanjan hata diya.")
-                        st.rerun()
+                    _leave_days = int((display_df["Status"] == "On Leave").sum())
+                    st.caption("Gross Payment = Payment Amount + Income refund + Refund of 80% + Leave return − Last month due recovery (TDS isi gross par). "
+                               f"Leave deduction TDS ke baad katta hai. (Is view me On Leave / Absent: **{_leave_days} din**)")
+                    _py, _pm, _ph, _pk = _pa_pick("adj")
+                    _saved_a = _adj_cfg.get(_pk, {})
+                    _has_a = any(float(_saved_a.get(_f, 0)) > 0 for _f, _ in ADJ_FIELDS)
+                    st.markdown("✅ **Saved hai** — neeche amounts dikh rahe hain" if _has_a else "ℹ️ Is period ke liye abhi kuch saved nahi hai")
+                    _new_a = {}
+                    for _row_fields in (ADJ_FIELDS[:3], ADJ_FIELDS[3:]):
+                        for _fc, (_af, _al) in zip(st.columns(3), _row_fields):
+                            with _fc:
+                                _new_a[_af] = float(st.number_input(_al, min_value=0.0, step=100.0, format="%.2f",
+                                                                    value=float(_saved_a.get(_af, 0.0)), key=f"pa_adj_{bus_number}_{_pk}_{_af}"))
+                    _wkeys = [f"pa_adj_{bus_number}_{_pk}_{_f}" for _f, _ in ADJ_FIELDS]
+                    _b1, _b2, _b3 = st.columns(3)
+                    with _b1:
+                        if st.button("➕ Add", key=f"pa_adj_add_{bus_number}_{_pk}", width='stretch', disabled=_has_a,
+                                     help="Naye amounts — sirf tab jab is period me abhi kuch saved na ho"):
+                            if not any(v > 0 for v in _new_a.values()):
+                                st.warning("⚠️ Kam se kam ek amount 0 se zyada daalo.")
+                            elif save_adjust(bus_number, {_pk: _new_a}):
+                                _pa_done(f"✅ Statement items add ho gaye — {_fmt_pk(_pk)}")
+                    with _b2:
+                        if st.button("✏️ Update", key=f"pa_adj_upd_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
+                                     help="Saved amounts badlo (0 karoge to wo item hat jayega)"):
+                            if save_adjust(bus_number, {_pk: _new_a}):
+                                _pa_done(f"✅ Statement items update ho gaye — {_fmt_pk(_pk)}")
+                    with _b3:
+                        if st.button("🗑️ Remove", key=f"pa_adj_del_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
+                                     help="Is period ke saare statement items hata do"):
+                            if save_adjust(bus_number, {_pk: {_f: 0.0 for _f, _ in ADJ_FIELDS}}):
+                                _pa_done(f"🗑️ Statement items hata diye — {_fmt_pk(_pk)}", *_wkeys)
+                    _hist = [{"Period": _fmt_pk(k), **{_al: f"₹{v.get(_f, 0):,.0f}" for _f, _al in ADJ_FIELDS if v.get(_f, 0) > 0}}
+                             for k, v in sorted(_adj_cfg.items(), reverse=True) if any(v.get(_f, 0) > 0 for _f, _ in ADJ_FIELDS)]
+                    if _hist:
+                        st.caption("📋 Saved periods:")
+                        _render_html_table(pd.DataFrame(_hist).fillna("—"))
+
+            # ── Tab 3: 75% LF rule ──
+            with _t_lf:
+                if method != "standard":
+                    st.info("Ye sirf **Standard** method ke liye hai (upar Payment Method me Standard chuno).")
+                else:
+                    st.caption("LF 75% se upar jaye to 75% LF ke income se upar ke hisse par payment — default: **nahi milta**. "
+                               "Kisi period me aadha milta ho to us period ke liye yahan set karo.")
+                    _py, _pm, _ph, _pk = _pa_pick("lf")
+                    _saved_pct = float(_adj_cfg.get(_pk, {}).get("lf_excess_pct", 0.0))
+                    st.markdown(f"✅ **Saved:** upar ke income ka **{_saved_pct:.0f}%** milta hai" if _saved_pct > 0
+                                else "ℹ️ Default lagu hai: upar ke income ka payment nahi milta")
+                    _opts = ["❌ Nahi milta (0%)", "➗ Aadha milta (50%)"]
+                    _choice = st.radio("75% LF se upar ke income par payment", _opts, index=1 if _saved_pct > 0 else 0,
+                                       horizontal=True, key=f"pa_lf_choice_{bus_number}_{_pk}")
+                    _pct_new = 50.0 if _choice == _opts[1] else 0.0
+                    _b1, _b2 = st.columns(2)
+                    with _b1:
+                        if st.button("💾 Save", key=f"pa_lf_save_{bus_number}_{_pk}", width='stretch', disabled=(_pct_new == _saved_pct)):
+                            if save_adjust(bus_number, {_pk: {"lf_excess_pct": _pct_new}}):
+                                _pa_done(f"✅ 75% LF rule save ho gaya — {_fmt_pk(_pk)}: " + ("aadha milega" if _pct_new > 0 else "nahi milega"))
+                    with _b2:
+                        if st.button("🗑️ Remove (default)", key=f"pa_lf_del_{bus_number}_{_pk}", width='stretch', disabled=_saved_pct <= 0,
+                                     help="Default par wapas: upar ke income ka payment nahi milta"):
+                            if save_adjust(bus_number, {_pk: {"lf_excess_pct": 0.0}}):
+                                _pa_done(f"🗑️ Default par wapas — {_fmt_pk(_pk)}", f"pa_lf_choice_{bus_number}_{_pk}")
+                    _lf_hist = [{"Period": _fmt_pk(k), "Upar ke income ka payment": f"{v.get('lf_excess_pct', 0):.0f}% milta hai"}
+                                for k, v in sorted(_adj_cfg.items(), reverse=True) if v.get("lf_excess_pct", 0) > 0]
+                    if _lf_hist:
+                        st.caption("📋 Saved periods:")
+                        _render_html_table(pd.DataFrame(_lf_hist))
 
         if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
             save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
             if _tax_edited and save_period_tax(bus_number, _tax_cfg, period_tax_amt, start):   # ✅ is period se lagu, history usi table me
                 st.session_state[_tax_key] = get_period_tax_cfg(bus_number)
-            if _div_updates and save_divyanjan(bus_number, _div_cfg, _div_updates):   # ✅ divyanjan bhi usi table me
-                st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
             _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
             st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
             if _ok_rules:
@@ -2129,20 +2307,31 @@ def _editable_grid_impl(bus_number: str):
         if _pre_by_group and _leftover > 0.005:
             _pre_by_group[-1] += _leftover
 
+        # ── ✅ IPKM statement adjustments: Gross Payment = payment + refunds − last month due recovery (TDS isse pehle);
+        # leave deduction TDS ke baad. (Standard method me ye adjustments nahi lagte.) ──
+        _adj_add_g, _adj_rec_g, _adj_leave_g = [], [], []
+        for _gi, _gh in enumerate(_group_halves):
+            _av  = _adj_vals.get(_gh, {}) if method == "ipkm_slab" else {}
+            _add = float(_av.get("inc_refund", 0)) + float(_av.get("refund80", 0)) + float(_av.get("leave_return", 0))
+            _rec = float(_av.get("due_recovery", 0))
+            _adj_add_g.append(_add); _adj_rec_g.append(_rec); _adj_leave_g.append(float(_av.get("leave_ded", 0)))
+            _pre_by_group[_gi] = _pre_by_group[_gi] - _add + _rec
+
         # ── ✅ Standard method: Net Income = Income − Divyanjan, phir 75% LF rule (LF 75% se upar ho to cap se upar ke hisse par
         # payment nahi — LF_EXCESS_SHARE ke hisaab se). Cap = 75 × divisor × KM, har period (group) alag. ──
         _lf_div, _lf_rows, _pay_groups = _lf_divisor_for(bus_number), [], []
         for _gi, (_i, _k, _t) in enumerate(_groups):
-            _dv    = float(_div_vals.get(_group_halves[_gi], 0.0)) if method == "standard" else 0.0
+            _dv    = float(_div_vals.get(_group_halves[_gi], 0.0))
+            _sh    = _share_by_half.get(_group_halves[_gi], LF_EXCESS_SHARE)   # 75% LF se upar ke income ka kitna hissa milta hai (period-wise)
             _net_i = max(_i - _dv, 0.0)
             if method == "standard" and _k > 0 and _net_i > 0:
                 _lf_v  = _net_i / _k / _lf_div
                 _cap_v = LF_CAP_PCT * _lf_div * _k
                 _exc_v = max(_net_i - _cap_v, 0.0)
-                _pay_i = _net_i - _exc_v * (1 - LF_EXCESS_SHARE)
+                _pay_i = _net_i - _exc_v * (1 - _sh)
             else:
                 _lf_v, _cap_v, _exc_v, _pay_i = None, None, 0.0, _net_i
-            _lf_rows.append({"lf": _lf_v, "cap": _cap_v, "exc": _exc_v, "inc": _net_i, "gross": _i, "div": _dv, "km": _k})
+            _lf_rows.append({"lf": _lf_v, "cap": _cap_v, "exc": _exc_v, "inc": _net_i, "gross": _i, "div": _dv, "km": _k, "share": _sh})
             _pay_groups.append((_pay_i, _k, _t))
 
         _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t, _pd)
@@ -2152,7 +2341,7 @@ def _editable_grid_impl(bus_number: str):
         final_deduction_total = final_deduction * _n_periods
         raw_payment           = sum(r["raw"] for r in _res)
         tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par (loss par 0)
-        final_payment         = sum(r["final"] for r in _res)          # shortfall + tax + fixed deduction sab minus ho chuke
+        final_payment         = sum(r["final"] for r in _res) - sum(_adj_leave_g)   # shortfall + tax + fixed deduction + leave deduction sab minus ho chuke
         tax_pct               = _res[0]["tax_pct"]
         _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
 
@@ -2193,13 +2382,12 @@ def _editable_grid_impl(bus_number: str):
             _h_cap = f"75% LF par income/KM = {LF_CAP_PCT} × {_lf_div} = ₹{_ipkm75:.3f}\n\n" + "\n\n".join(
                 f"{_lbl(i)}₹{_ipkm75:.3f} × {r['km']:,.0f} KM = **₹{r['cap']:,.0f}**" for i, r in enumerate(_lf_rows) if r["cap"] is not None
             )
-            _share_txt = ("Is hisse ka payment nahi milta (statement ke hisaab se)" if LF_EXCESS_SHARE == 0
-                          else f"Is hisse ka {LF_EXCESS_SHARE * 100:.0f}% milta hai")
+            _share_of = lambda r: ("is hisse ka payment nahi milta" if r["share"] == 0 else f"is hisse ka {r['share'] * 100:.0f}% milta hai")
             _h_exc = "Net Income − 75% LF cap (sirf jab LF 75% se upar ho)\n\n" + "\n\n".join(
-                (f"{_lbl(i)}₹{r['inc']:,.0f} − ₹{r['cap']:,.0f} = **₹{r['exc']:,.0f}**" if r["exc"] > 0
+                (f"{_lbl(i)}₹{r['inc']:,.0f} − ₹{r['cap']:,.0f} = **₹{r['exc']:,.0f}** — {_share_of(r)}" if r["exc"] > 0
                  else f"{_lbl(i)}LF ≤ {LF_CAP_PCT}% ✓ — cut nahi")
                 for i, r in enumerate(_lf_rows) if r["cap"] is not None
-            ) + "\n\n" + _share_txt
+            ) + "\n\n(Period-wise badalne ke liye: ⚙️ Period adjustments → 75% LF rule)"
             lc1, lc2, lc3, lc4 = st.columns(4)
             lc1.metric(f"{'🔴' if (_lf_all or 0) > LF_CAP_PCT else '🟢'} LF (is period)",
                        f"{_lf_all:.2f}%" if _lf_all is not None else "—", help=_h_lf)
@@ -2214,13 +2402,14 @@ def _editable_grid_impl(bus_number: str):
             if _div_total > 0:
                 pdf_cards += [("Divyanjan (-)", f"Rs {_div_total:,.0f}"), ("Net Income", f"Rs {_net_total:,.0f}")]
         else:
-            ipkm = round((total_income - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
+            _net_inc_total = sum(r["inc"] for r in _lf_rows)     # Income − Divyanjan
+            ipkm = round((_net_inc_total - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
             _slabs    = {r["slab"] for r in _res}
             slab_used = next(iter(_slabs)) if len(_slabs) == 1 else "Mixed (halves alag)"
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Total Income", f"₹{total_income:,.0f}")
             mc2.metric("IPKM", f"₹{ipkm:.2f}",
-                       help=(f"(Total Income − Tax) ÷ Total Actual KM\n\n= (₹{total_income:,.0f} − ₹{tax_total:,.0f}) ÷ {total_actual_km:,.0f} = **₹{ipkm:.2f}**"
+                       help=(f"(Income − Divyanjan − Tax) ÷ Total Actual KM\n\n= (₹{total_income:,.0f} − ₹{total_income - _net_inc_total:,.0f} − ₹{tax_total:,.0f}) ÷ {total_actual_km:,.0f} = **₹{ipkm:.2f}**"
                              + (f"\n\nTax ka hisaab:\n\n{_tax_calc_lines(_tax_spans)}")
                              + ("\n\n01-31 me har half ka slab alag lagta hai" if _n_periods > 1 else "")))
             mc3.metric("Slab Used", slab_used)
@@ -2229,6 +2418,34 @@ def _editable_grid_impl(bus_number: str):
                 ("Total Income", f"Rs {total_income:,.0f}"), ("IPKM", f"Rs {ipkm:.2f}"),
                 ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
+
+            # ── ✅ Divyanjan / refund-recovery / leave cards (IPKM statement) ──
+            _multi_i  = len(_group_halves) > 1
+            _lbl_i    = lambda h: (f"**{h}:** " if _multi_i else "")
+            _div_tot  = sum(r["div"] for r in _lf_rows)
+            _adds, _recs, _leaves = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g)
+            _h_div_i = ("Net Income = Income − Divyanjan\n\n" + "\n\n".join(
+                f"{_lbl_i(_group_halves[i])}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
+                + "\n\nIPKM isi Net Income se nikalta hai. Abhi nahi hai to 0 chhodo — baad me upar input me daalke 💾 Save Payment Config dabao.")
+            _lines_adj = []
+            for _gh in _group_halves:
+                _av = _adj_vals.get(_gh, {})
+                _parts = [f"{_al} ₹{_av.get(_af, 0):,.0f}" for _af, _al in ADJ_FIELDS[:4] if _av.get(_af, 0) > 0]
+                _lines_adj.append(f"{_lbl_i(_gh)}" + (" · ".join(_parts) if _parts else "koi adjustment nahi"))
+            _h_adj = ("Gross Payment = Payment + Income refund + Refund of 80% + Leave return − Last month due recovery\n\n"
+                      + "\n\n".join(_lines_adj)
+                      + f"\n\n+ ₹{_adds:,.0f} − ₹{_recs:,.0f} = **₹{_adds - _recs:,.0f}**  (TDS isi gross par lagta hai)")
+            ac1, ac2, ac3 = st.columns(3)
+            ac1.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_tot:,.0f}" if _div_tot > 0 else "—", help=_h_div_i)
+            ac2.metric("🧾 Refund − Recovery", f"₹{_adds - _recs:,.0f}" if (_adds or _recs) else "—", help=_h_adj)
+            ac3.metric("🏖️ Leave deduction (−)", f"₹{_leaves:,.0f}" if _leaves > 0 else "—",
+                       help="TDS ke baad (OTHER DEDUCTION) me katta hai. Amount upar 'Statement adjustments' me daalo.")
+            if _div_tot > 0:
+                pdf_cards += [("Divyanjan (-)", f"Rs {_div_tot:,.0f}")]
+            if _adds or _recs:
+                pdf_cards += [("Refund - Recovery", f"Rs {_adds - _recs:,.0f}")]
+            if _leaves > 0:
+                pdf_cards += [("Leave deduction (-)", f"Rs {_leaves:,.0f}")]
 
         # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
