@@ -592,10 +592,10 @@ def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> boo
 # ──────────────────────────────────────────────
 # ✅ PERIOD ADJUSTMENTS — vehicle_payment_rate me 2 jsonb columns (har period ka alag, key = "YYYY-MM-<half>"):
 #   divyanjan     : {"2026-11-1-15": 10209}
-#   period_adjust : {"2026-11-1-15": {"inc_refund": 4795, "refund80": 69667, "leave_return": 3000,
+#   period_adjust : {"2026-11-1-15": {"inc_refund": 4795, "refund80": 69667,
 #                                      "due_recovery": 56668, "leave_ded": 600, "lf_excess_pct": 50}}
 #   • Divyanjan            : Net Income = Income − Divyanjan (Standard me LF / 75% rule, IPKM me IPKM isi par)
-#   • IPKM statement items : Gross Payment = Payment + Income refund + Refund of 80% + Leave return − Last month due recovery;
+#   • Statement items (dono methods): Gross Payment = Payment + Income refund + Refund of 80% − Last month due recovery;
 #                            TDS isi gross par; Leave deduction TDS ke baad (OTHER DEDUCTION)
 #   • lf_excess_pct        : 75% LF se upar ke income par kitna % payment milta hai (0 = nahi, 50 = aadha) — us period ke liye
 #   SQL (ek baar):  alter table vehicle_payment_rate add column if not exists divyanjan jsonb default '{}'::jsonb;
@@ -607,7 +607,6 @@ def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> boo
 ADJ_FIELDS = [
     ("inc_refund",   "Income refund (+)"),
     ("refund80",     "Refund of 80% (+)"),
-    ("leave_return", "Leave return amount (+)"),
     ("due_recovery", "Last month due recovery (−)"),
     ("leave_ded",    "Leave deduction (−)"),
 ]
@@ -675,6 +674,9 @@ def save_divyanjan(bus_number: str, updates: dict) -> bool:
         return False
 
 
+_OBSOLETE_ADJ = ("leave_return",)   # hataya hua field — purane saved data me ho to save par saaf ho jata hai
+
+
 def save_adjust(bus_number: str, updates: dict) -> bool:
     """updates = {period_key: {field: amount}}. amount 0 ho to wo field hat jata hai (saari fields 0 -> period hat jata hai)."""
     try:
@@ -684,6 +686,8 @@ def save_adjust(bus_number: str, updates: dict) -> bool:
         return False
     for k, fields in updates.items():
         d = cur.setdefault(k, {})
+        for _o in _OBSOLETE_ADJ:
+            d.pop(_o, None)
         for f, v in fields.items():
             if float(v) > 0:
                 d[f] = float(v)
@@ -2108,7 +2112,7 @@ def _editable_grid_impl(bus_number: str):
             _bits = []
             if _div_vals[_h] > 0:
                 _bits.append(f"🧑‍🦽 Divyanjan ₹{_div_vals[_h]:,.0f}")
-            if method == "ipkm_slab" and any(v > 0 for v in _adj_vals[_h].values()):
+            if any(v > 0 for v in _adj_vals[_h].values()):
                 _bits.append("🧾 Statement items")
             if method == "standard" and _share_by_half[_h] > 0:
                 _bits.append(f"✂️ 75% LF se upar ka {_share_by_half[_h] * 100:.0f}% milta hai")
@@ -2122,6 +2126,7 @@ def _editable_grid_impl(bus_number: str):
             for _wk in wkeys:
                 st.session_state.pop(_wk, None)
             st.session_state[f"_pa_msg_{bus_number}"] = msg
+            st.session_state[f"_pa_open_{bus_number}"] = True    # save ke baad panel khula rahe (band na ho)
             st.rerun()
 
         def _pa_pick(tag):
@@ -2139,13 +2144,15 @@ def _editable_grid_impl(bus_number: str):
                                horizontal=True, key=f"pa_{tag}_h_{_vk}")
             return _py, _pm, _ph, _div_key(_py, _pm, _ph)
 
-        with st.expander("⚙️ Period adjustments — Divyanjan · Statement items (IPKM) · 75% LF rule", expanded=bool(_pa_msg)):
+        with st.expander("⚙️ Period adjustments — Divyanjan · Statement items · 75% LF rule", expanded=bool(st.session_state.get(f"_pa_open_{bus_number}", False))):
             if _pa_msg:
                 st.success(_pa_msg)
-            _t_div, _t_adj, _t_lf = st.tabs(["🧑‍🦽 Divyanjan", "🧾 Statement items (IPKM)", "✂️ 75% LF rule (Standard)"])
+            # tabs ki jagah selector: save ke baad rerun par bhi wahi section khula rehta hai (st.tabs har baar pehle tab par laut jata tha)
+            _sec_opts = ["🧑‍🦽 Divyanjan", "🧾 Statement items", "✂️ 75% LF rule"]
+            _sec = st.radio("Kya set karna hai?", _sec_opts, horizontal=True, key=f"pa_sec_{bus_number}", label_visibility="collapsed")
 
             # ── Tab 1: Divyanjan ──
-            with _t_div:
+            if _sec == _sec_opts[0]:
                 st.caption("Income me se minus hota hai: Net Income = Income − Divyanjan. Standard me LF / 75% rule aur IPKM method me IPKM isi Net Income par lagta hai.")
                 _py, _pm, _ph, _pk = _pa_pick("div")
                 _cur = float(_div_cfg.get(_pk, 0.0))
@@ -2177,51 +2184,48 @@ def _editable_grid_impl(bus_number: str):
                     _render_html_table(pd.DataFrame([{"Period": _fmt_pk(k), "Divyanjan (−)": f"₹{v:,.0f}"}
                                                      for k, v in sorted(_div_cfg.items(), reverse=True)]))
 
-            # ── Tab 2: IPKM statement items ──
-            with _t_adj:
-                if method != "ipkm_slab":
-                    st.info("Ye sirf **IPKM Slab** method ke liye hai (upar Payment Method me IPKM Slab chuno).")
-                else:
-                    _leave_days = int((display_df["Status"] == "On Leave").sum())
-                    st.caption("Gross Payment = Payment Amount + Income refund + Refund of 80% + Leave return − Last month due recovery (TDS isi gross par). "
-                               f"Leave deduction TDS ke baad katta hai. (Is view me On Leave / Absent: **{_leave_days} din**)")
-                    _py, _pm, _ph, _pk = _pa_pick("adj")
-                    _saved_a = _adj_cfg.get(_pk, {})
-                    _has_a = any(float(_saved_a.get(_f, 0)) > 0 for _f, _ in ADJ_FIELDS)
-                    st.markdown("✅ **Saved hai** — neeche amounts dikh rahe hain" if _has_a else "ℹ️ Is period ke liye abhi kuch saved nahi hai")
-                    _new_a = {}
-                    for _row_fields in (ADJ_FIELDS[:3], ADJ_FIELDS[3:]):
-                        for _fc, (_af, _al) in zip(st.columns(3), _row_fields):
-                            with _fc:
-                                _new_a[_af] = float(st.number_input(_al, min_value=0.0, step=100.0, format="%.2f",
-                                                                    value=float(_saved_a.get(_af, 0.0)), key=f"pa_adj_{bus_number}_{_pk}_{_af}"))
-                    _wkeys = [f"pa_adj_{bus_number}_{_pk}_{_f}" for _f, _ in ADJ_FIELDS]
-                    _b1, _b2, _b3 = st.columns(3)
-                    with _b1:
-                        if st.button("➕ Add", key=f"pa_adj_add_{bus_number}_{_pk}", width='stretch', disabled=_has_a,
-                                     help="Naye amounts — sirf tab jab is period me abhi kuch saved na ho"):
-                            if not any(v > 0 for v in _new_a.values()):
-                                st.warning("⚠️ Kam se kam ek amount 0 se zyada daalo.")
-                            elif save_adjust(bus_number, {_pk: _new_a}):
-                                _pa_done(f"✅ Statement items add ho gaye — {_fmt_pk(_pk)}")
-                    with _b2:
-                        if st.button("✏️ Update", key=f"pa_adj_upd_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
-                                     help="Saved amounts badlo (0 karoge to wo item hat jayega)"):
-                            if save_adjust(bus_number, {_pk: _new_a}):
-                                _pa_done(f"✅ Statement items update ho gaye — {_fmt_pk(_pk)}")
-                    with _b3:
-                        if st.button("🗑️ Remove", key=f"pa_adj_del_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
-                                     help="Is period ke saare statement items hata do"):
-                            if save_adjust(bus_number, {_pk: {_f: 0.0 for _f, _ in ADJ_FIELDS}}):
-                                _pa_done(f"🗑️ Statement items hata diye — {_fmt_pk(_pk)}", *_wkeys)
-                    _hist = [{"Period": _fmt_pk(k), **{_al: f"₹{v.get(_f, 0):,.0f}" for _f, _al in ADJ_FIELDS if v.get(_f, 0) > 0}}
-                             for k, v in sorted(_adj_cfg.items(), reverse=True) if any(v.get(_f, 0) > 0 for _f, _ in ADJ_FIELDS)]
-                    if _hist:
-                        st.caption("📋 Saved periods:")
-                        _render_html_table(pd.DataFrame(_hist).fillna("—"))
+            # ── Tab 2: Statement items (Standard + IPKM dono) ──
+            elif _sec == _sec_opts[1]:
+                _leave_days = int((display_df["Status"] == "On Leave").sum())
+                st.caption("Gross Payment = Payment Amount + Income refund + Refund of 80% − Last month due recovery (TDS isi gross par). "
+                           f"Leave deduction TDS ke baad katta hai. (Is view me On Leave / Absent: **{_leave_days} din**)")
+                _py, _pm, _ph, _pk = _pa_pick("adj")
+                _saved_a = _adj_cfg.get(_pk, {})
+                _has_a = any(float(_saved_a.get(_f, 0)) > 0 for _f, _ in ADJ_FIELDS)
+                st.markdown("✅ **Saved hai** — neeche amounts dikh rahe hain" if _has_a else "ℹ️ Is period ke liye abhi kuch saved nahi hai")
+                _new_a = {}
+                for _row_fields in (ADJ_FIELDS[:2], ADJ_FIELDS[2:]):
+                    for _fc, (_af, _al) in zip(st.columns(2), _row_fields):
+                        with _fc:
+                            _new_a[_af] = float(st.number_input(_al, min_value=0.0, step=100.0, format="%.2f",
+                                                                value=float(_saved_a.get(_af, 0.0)), key=f"pa_adj_{bus_number}_{_pk}_{_af}"))
+                _wkeys = [f"pa_adj_{bus_number}_{_pk}_{_f}" for _f, _ in ADJ_FIELDS]
+                _b1, _b2, _b3 = st.columns(3)
+                with _b1:
+                    if st.button("➕ Add", key=f"pa_adj_add_{bus_number}_{_pk}", width='stretch', disabled=_has_a,
+                                 help="Naye amounts — sirf tab jab is period me abhi kuch saved na ho"):
+                        if not any(v > 0 for v in _new_a.values()):
+                            st.warning("⚠️ Kam se kam ek amount 0 se zyada daalo.")
+                        elif save_adjust(bus_number, {_pk: _new_a}):
+                            _pa_done(f"✅ Statement items add ho gaye — {_fmt_pk(_pk)}")
+                with _b2:
+                    if st.button("✏️ Update", key=f"pa_adj_upd_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
+                                 help="Saved amounts badlo (0 karoge to wo item hat jayega)"):
+                        if save_adjust(bus_number, {_pk: _new_a}):
+                            _pa_done(f"✅ Statement items update ho gaye — {_fmt_pk(_pk)}")
+                with _b3:
+                    if st.button("🗑️ Remove", key=f"pa_adj_del_{bus_number}_{_pk}", width='stretch', disabled=not _has_a,
+                                 help="Is period ke saare statement items hata do"):
+                        if save_adjust(bus_number, {_pk: {_f: 0.0 for _f, _ in ADJ_FIELDS}}):
+                            _pa_done(f"🗑️ Statement items hata diye — {_fmt_pk(_pk)}", *_wkeys)
+                _hist = [{"Period": _fmt_pk(k), **{_al: f"₹{v.get(_f, 0):,.0f}" for _f, _al in ADJ_FIELDS if v.get(_f, 0) > 0}}
+                         for k, v in sorted(_adj_cfg.items(), reverse=True) if any(v.get(_f, 0) > 0 for _f, _ in ADJ_FIELDS)]
+                if _hist:
+                    st.caption("📋 Saved periods:")
+                    _render_html_table(pd.DataFrame(_hist).fillna("—"))
 
             # ── Tab 3: 75% LF rule ──
-            with _t_lf:
+            else:
                 if method != "standard":
                     st.info("Ye sirf **Standard** method ke liye hai (upar Payment Method me Standard chuno).")
                 else:
@@ -2307,12 +2311,12 @@ def _editable_grid_impl(bus_number: str):
         if _pre_by_group and _leftover > 0.005:
             _pre_by_group[-1] += _leftover
 
-        # ── ✅ IPKM statement adjustments: Gross Payment = payment + refunds − last month due recovery (TDS isse pehle);
-        # leave deduction TDS ke baad. (Standard method me ye adjustments nahi lagte.) ──
+        # ── ✅ Statement items (Standard + IPKM dono): Gross Payment = payment + refunds − last month due recovery (TDS isse pehle);
+        # leave deduction TDS ke baad. ──
         _adj_add_g, _adj_rec_g, _adj_leave_g = [], [], []
         for _gi, _gh in enumerate(_group_halves):
-            _av  = _adj_vals.get(_gh, {}) if method == "ipkm_slab" else {}
-            _add = float(_av.get("inc_refund", 0)) + float(_av.get("refund80", 0)) + float(_av.get("leave_return", 0))
+            _av  = _adj_vals.get(_gh, {})
+            _add = float(_av.get("inc_refund", 0)) + float(_av.get("refund80", 0))
             _rec = float(_av.get("due_recovery", 0))
             _adj_add_g.append(_add); _adj_rec_g.append(_rec); _adj_leave_g.append(float(_av.get("leave_ded", 0)))
             _pre_by_group[_gi] = _pre_by_group[_gi] - _add + _rec
@@ -2388,12 +2392,11 @@ def _editable_grid_impl(bus_number: str):
                  else f"{_lbl(i)}LF ≤ {LF_CAP_PCT}% ✓ — cut nahi")
                 for i, r in enumerate(_lf_rows) if r["cap"] is not None
             ) + "\n\n(Period-wise badalne ke liye: ⚙️ Period adjustments → 75% LF rule)"
-            lc1, lc2, lc3, lc4 = st.columns(4)
+            lc1, lc2, lc3 = st.columns(3)
             lc1.metric(f"{'🔴' if (_lf_all or 0) > LF_CAP_PCT else '🟢'} LF (is period)",
                        f"{_lf_all:.2f}%" if _lf_all is not None else "—", help=_h_lf)
-            lc2.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_total:,.0f}" if _div_total > 0 else "—", help=_h_div)
-            lc3.metric("🔒 75% LF Income (cap)", f"₹{_cap_all:,.0f}" if _cap_all else "—", help=_h_cap)
-            lc4.metric("✂️ 75% LF se upar ka income", f"₹{_exc_all:,.0f}", help=_h_exc)
+            lc2.metric("🔒 75% LF Income (cap)", f"₹{_cap_all:,.0f}" if _cap_all else "—", help=_h_cap)
+            lc3.metric("✂️ 75% LF se upar ka income", f"₹{_exc_all:,.0f}", help=_h_exc)
             pdf_cards += [
                 ("LF", f"{_lf_all:.2f}%" if _lf_all is not None else "-"),
                 ("75% LF cap income", f"Rs {_cap_all:,.0f}" if _cap_all else "-"),
@@ -2419,33 +2422,34 @@ def _editable_grid_impl(bus_number: str):
                 ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
 
-            # ── ✅ Divyanjan / refund-recovery / leave cards (IPKM statement) ──
-            _multi_i  = len(_group_halves) > 1
-            _lbl_i    = lambda h: (f"**{h}:** " if _multi_i else "")
-            _div_tot  = sum(r["div"] for r in _lf_rows)
-            _adds, _recs, _leaves = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g)
-            _h_div_i = ("Net Income = Income − Divyanjan\n\n" + "\n\n".join(
-                f"{_lbl_i(_group_halves[i])}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
-                + "\n\nIPKM isi Net Income se nikalta hai. Abhi nahi hai to 0 chhodo — baad me upar input me daalke 💾 Save Payment Config dabao.")
-            _lines_adj = []
-            for _gh in _group_halves:
-                _av = _adj_vals.get(_gh, {})
-                _parts = [f"{_al} ₹{_av.get(_af, 0):,.0f}" for _af, _al in ADJ_FIELDS[:4] if _av.get(_af, 0) > 0]
-                _lines_adj.append(f"{_lbl_i(_gh)}" + (" · ".join(_parts) if _parts else "koi adjustment nahi"))
-            _h_adj = ("Gross Payment = Payment + Income refund + Refund of 80% + Leave return − Last month due recovery\n\n"
-                      + "\n\n".join(_lines_adj)
-                      + f"\n\n+ ₹{_adds:,.0f} − ₹{_recs:,.0f} = **₹{_adds - _recs:,.0f}**  (TDS isi gross par lagta hai)")
-            ac1, ac2, ac3 = st.columns(3)
-            ac1.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_tot:,.0f}" if _div_tot > 0 else "—", help=_h_div_i)
-            ac2.metric("🧾 Refund − Recovery", f"₹{_adds - _recs:,.0f}" if (_adds or _recs) else "—", help=_h_adj)
-            ac3.metric("🏖️ Leave deduction (−)", f"₹{_leaves:,.0f}" if _leaves > 0 else "—",
-                       help="TDS ke baad (OTHER DEDUCTION) me katta hai. Amount upar 'Statement adjustments' me daalo.")
-            if _div_tot > 0:
-                pdf_cards += [("Divyanjan (-)", f"Rs {_div_tot:,.0f}")]
-            if _adds or _recs:
-                pdf_cards += [("Refund - Recovery", f"Rs {_adds - _recs:,.0f}")]
-            if _leaves > 0:
-                pdf_cards += [("Leave deduction (-)", f"Rs {_leaves:,.0f}")]
+        # ── ✅ Divyanjan / Refund − Recovery / Leave deduction cards (Standard + IPKM dono) ──
+        _multi_c = len(_group_halves) > 1
+        _lbl_c   = lambda h: (f"**{h}:** " if _multi_c else "")
+        _div_tot = sum(r["div"] for r in _lf_rows)
+        _adds, _recs, _leaves = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g)
+        _h_div_c = ("Net Income = Income − Divyanjan\n\n" + "\n\n".join(
+            f"{_lbl_c(_group_halves[i])}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
+            + ("\n\nIPKM isi Net Income se nikalta hai." if method == "ipkm_slab" else "\n\nLF aur 75% LF rule isi Net Income par lagta hai.")
+            + "\n\nAbhi nahi hai to ⚙️ Period adjustments → Divyanjan me baad me add kar sakte ho.")
+        _lines_adj = []
+        for _gh in _group_halves:
+            _av = _adj_vals.get(_gh, {})
+            _parts = [f"{_al} ₹{_av.get(_af, 0):,.0f}" for _af, _al in ADJ_FIELDS[:3] if _av.get(_af, 0) > 0]
+            _lines_adj.append(f"{_lbl_c(_gh)}" + (" · ".join(_parts) if _parts else "koi adjustment nahi"))
+        _h_adj = ("Gross Payment = Payment + Income refund + Refund of 80% − Last month due recovery\n\n"
+                  + "\n\n".join(_lines_adj)
+                  + f"\n\n+ ₹{_adds:,.0f} − ₹{_recs:,.0f} = **₹{_adds - _recs:,.0f}**  (TDS isi gross par lagta hai)")
+        cc1, cc2, cc3 = st.columns(3)
+        cc1.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_tot:,.0f}" if _div_tot > 0 else "—", help=_h_div_c)
+        cc2.metric("🧾 Refund − Recovery", f"₹{_adds - _recs:,.0f}" if (_adds or _recs) else "—", help=_h_adj)
+        cc3.metric("🏖️ Leave deduction (−)", f"₹{_leaves:,.0f}" if _leaves > 0 else "—",
+                   help="TDS ke baad (OTHER DEDUCTION) me katta hai. Amount ⚙️ Period adjustments → Statement items me daalo.")
+        if method == "ipkm_slab" and _div_tot > 0:
+            pdf_cards += [("Divyanjan (-)", f"Rs {_div_tot:,.0f}")]
+        if _adds or _recs:
+            pdf_cards += [("Refund - Recovery", f"Rs {_adds - _recs:,.0f}")]
+        if _leaves > 0:
+            pdf_cards += [("Leave deduction (-)", f"Rs {_leaves:,.0f}")]
 
         # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
@@ -2567,6 +2571,8 @@ def _editable_grid_impl(bus_number: str):
         _sub    = f"Bus {bus_number} · {date(2000, month, 1).strftime('%B')} ({half}) · {total_actual_km:,.0f} KM"
         if fuel_deducted > 0:
             _sub += f" · ₹{payment_before_fuel:,.0f} − {fuel_label(bus_number)} ₹{fuel_deducted:,.0f}"
+        if method == "standard" and any(r["exc"] > 0 for r in _lf_rows):
+            _sub += f" · 75% LF cut ₹{sum(r['exc'] * (1 - r['share']) for r in _lf_rows):,.0f}"
         st.markdown(
             _HERO_CSS + "".join(l.strip() for l in (
                 f"<div class='fp-hero'>"
@@ -2577,6 +2583,68 @@ def _editable_grid_impl(bus_number: str):
             ).splitlines()),
             unsafe_allow_html=True,
         )
+
+        # ══════════════════════════════════════════════════════════════
+        # 📄 PAYMENT BREAKDOWN — statement jaisa step-by-step. Har line ke saath "Kahan se" — kaun si cheez kahan se judi / kati,
+        # aur jo abhi add nahi hui (Divyanjan / refund / recovery / leave) uske saamne dikhega ki kahan se add hogi.
+        # ══════════════════════════════════════════════════════════════
+        _S      = lambda v: f"₹{v:,.0f}"
+        _plus   = lambda v: f"+ ₹{abs(v):,.0f}"
+        _minus  = lambda v: f"− ₹{abs(v):,.0f}"
+        _AP     = "⚙️ Period adjustments → "
+        _gross_pay = sum(r["net"] for r in _res)
+        _net_all   = sum(r["inc"] for r in _lf_rows)
+        _tot_adj   = lambda f: sum(float(_adj_vals.get(_h, {}).get(f, 0.0)) for _h in _group_halves)
+        _bd = []
+        _add_row = lambda step, amt, src: _bd.append({"Step": step, "Amount": amt, "Kahan se": src})
+
+        _add_row("Basic Income", _S(total_income), "Vehicle records ka Income column")
+        _add_row("− Divyanjan", _minus(_div_tot) if _div_tot > 0 else "—",
+                 (_AP + "Divyanjan") if _div_tot > 0 else f"abhi add nahi — {_AP}Divyanjan me add karo")
+        _add_row("= Net Income", _S(_net_all), "Basic Income − Divyanjan")
+
+        if method == "standard":
+            _inc_used = sum(pi for pi, _k_, _t_ in _pay_groups)
+            _unpaid   = sum(r["exc"] * (1 - r["share"]) for r in _lf_rows)
+            if _lf_all is not None:
+                _add_row("LF", f"{_lf_all:.2f}%", f"Net Income ÷ KM ÷ {_lf_div}")
+                _add_row("75% LF cap income", _S(_cap_all), f"{LF_CAP_PCT} × {_lf_div} × KM")
+                _rule_bits = []
+                for _i_, _r_ in enumerate(_lf_rows):
+                    if _r_["cap"] is None:
+                        continue
+                    _is_set = _adj_cfg.get(_div_key(year, month, _group_halves[_i_]), {}).get("lf_excess_pct")
+                    _rule_bits.append((f"{_group_halves[_i_]}: " if len(_lf_rows) > 1 else "")
+                                      + (f"aadha milta ({_r_['share'] * 100:.0f}%)" if _r_["share"] > 0 else "nahi milta")
+                                      + (" (⚙️ 75% LF rule me set)" if _is_set else " (default)"))
+                _add_row("− 75% LF se upar ka income", _minus(_unpaid) if _exc_all > 0 else "—",
+                         (f"Upar ka income {_S(_exc_all)} · upar ke income ka payment: " + " | ".join(_rule_bits)) if _exc_all > 0
+                         else f"LF ≤ {LF_CAP_PCT}% — cut nahi · (agar aadha milta ho to: {_AP}75% LF rule)")
+            _add_row("= Income jo payment me gina gaya", _S(_inc_used), "Net Income − 75% LF cut")
+            _add_row("− KM Cost", _minus(km_cost), f"Actual KM × Rate (₹{payment_rate:.2f}/KM)")
+            _add_row("− Tax (daily split)", _minus(tax_total), "Tax per period (upar wala input)")
+        else:
+            _add_row("− Tax (daily split)", _minus(tax_total), "Tax per period (upar wala input)")
+            _add_row("Actual IPKM", f"₹{ipkm:.2f}", "(Net Income − Tax) ÷ KM")
+            _add_row("Slab", slab_used, f"Threshold ₹{threshold:.2f} · Deduction ₹{deduction:.2f}")
+        _add_row("= Payment (before final cut)", _S(raw_payment),
+                 "Income − KM Cost − Tax" if method == "standard" else "(IPKM ya Threshold − Deduction) × KM")
+
+        for _f_, _lbl_, _sg_ in (("inc_refund", "Income refund", +1), ("refund80", "Refund of 80%", +1), ("due_recovery", "Last month due recovery", -1)):
+            _v_ = _tot_adj(_f_)
+            _add_row(("+ " if _sg_ > 0 else "− ") + _lbl_, (_plus(_v_) if _sg_ > 0 else _minus(_v_)) if _v_ > 0 else "—",
+                     (_AP + "Statement items") if _v_ > 0 else f"abhi add nahi — {_AP}Statement items me add karo")
+        _add_row("− KM shortfall deduction (80% / 85%)", _minus(shortfall_total) if shortfall_total > 0 else "—",
+                 "Auto — 80% / 85% rule (On/Off: upar Payment Config)")
+        _add_row("= Gross Payment", _S(_gross_pay), "Payment + refunds − recovery − shortfall (TDS isi par)")
+        _add_row(f"− TDS ({_pp}%)", _minus(tax_amount), f"Gross Payment ka {_pp}% (loss par nahi)")
+        _add_row("− Software / Final Fixed Deduction", _minus(final_deduction_total), "Final Fixed Deduction (upar wala input)")
+        _add_row("− Leave deduction", _minus(_leaves) if _leaves > 0 else "—",
+                 (_AP + "Statement items") if _leaves > 0 else f"abhi add nahi — {_AP}Statement items me add karo")
+        if fuel_deducted > 0:
+            _add_row(f"− {fuel_label(bus_number)} (fuel)", _minus(fuel_deducted), "Diesel View ke fills ka total (IPKM method me minus)")
+        with st.expander("📄 Payment breakdown — statement jaisa, step by step", expanded=True):
+            _render_html_table(pd.DataFrame(_bd), total_row={"Step": "= NET PAYMENT (Final)", "Amount": _S(final_payment), "Kahan se": ""})
 
         pdf_cards += [
             (f"{int(tax_pct*100)}% Tax", f"Rs {tax_amount:,.0f}"),
