@@ -49,16 +49,29 @@ def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
 
 
 # ──────────────────────────────────────────────
-# ✅ HELPER: Load Factor (LF) — sabhi buses ke liye same (capacity 53, driver
-# mila kar). Official payment statement se verify kiya hua formula:
-#     LF = (Income ÷ Actual KM) ÷ 0.676      (% me, 2 decimal)
+# ✅ HELPER: Load Factor (LF) — official payment statement se verify kiya hua formula:
+#     LF = (Income ÷ Actual KM) ÷ divisor      (% me, 2 decimal)
+#   • divisor 0.676 : sab buses (default)
+#   • divisor 0.663 : sirf CNG bus (66.3 = 100% LF par income/km) — statement ki har row se match
 # Jis din KM ya Income 0/khali ho (On Leave, bus nahi chali), LF khali rehta hai.
-# TOTAL row ka LF = Total Income ÷ Total Actual KM ÷ 0.676 (KM-weighted).
+# TOTAL row ka LF = Total Income ÷ Total Actual KM ÷ divisor (KM-weighted).
+#
+# ✅ 75% LF rule (sirf Standard method): LF 75% se upar jaye to 75% LF ke income se upar ke hisse par
+#    payment nahi milta (statement: FINAL INCOME = 75% LF INCOME − tax). LF_EXCESS_SHARE se isko badla ja sakta hai:
+#    0.0 = upar ke income ka payment nahi (statement jaisa) | 0.5 = upar ke income ka aadha milta.
 # ──────────────────────────────────────────────
 LF_DIVISOR = 0.676
+LF_DIVISOR_CNG = 0.663
+LF_CAP_PCT = 75
+LF_EXCESS_SHARE = 0.0
 
 
-def _load_factor(income, actual_km):
+def _lf_divisor_for(bus_number) -> float:
+    return LF_DIVISOR_CNG if bus_number and fuel_label(bus_number) == "CNG" else LF_DIVISOR
+
+
+def _load_factor(income, actual_km, bus_number=None):
+    """bus_number na do to editable_grid jo divisor session me set karta hai wahi lagta hai (default 0.676)."""
     if income is None or actual_km is None or pd.isna(income) or pd.isna(actual_km):
         return None
     try:
@@ -67,7 +80,8 @@ def _load_factor(income, actual_km):
         return None
     if actual_km <= 0 or income <= 0:
         return None
-    return round(income / actual_km / LF_DIVISOR, 2)
+    div = _lf_divisor_for(bus_number) if bus_number else st.session_state.get("_lf_divisor", LF_DIVISOR)
+    return round(income / actual_km / div, 2)
 
 
 # ──────────────────────────────────────────────
@@ -575,6 +589,46 @@ def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> boo
         return False
 
 
+# ──────────────────────────────────────────────
+# ✅ Divyanjan amount (−) — har period ka alag, vehicle_payment_rate.divyanjan (jsonb) me save:
+#   {"2026-11-1-15": 10209, "2026-11-16-31": 0, ...}. Optional hai: abhi nahi pata to 0 chhodo, baad me kabhi bhi
+#   us period ko kholke amount daalo + 💾 Save Payment Config — payment apne aap dobara nikal jayega.
+#   SQL (ek baar):  alter table vehicle_payment_rate add column if not exists divyanjan jsonb default '{}'::jsonb;
+#                   notify pgrst, 'reload schema';
+# ──────────────────────────────────────────────
+def _div_key(year, month, half) -> str:
+    return f"{int(year)}-{int(month):02d}-{half}"
+
+
+def get_divyanjan_cfg(bus_number: str) -> dict:
+    try:
+        res = (supabase.table("vehicle_payment_rate").select("divyanjan")
+               .eq("bus_number", bus_number).execute())
+        row = (res.data or [None])[0]
+        d = (row or {}).get("divyanjan") or {}
+        return {str(k): float(v) for k, v in d.items() if v is not None}
+    except Exception:
+        return {}   # column abhi bana nahi (SQL nahi chali) ya network issue — koi divyanjan nahi
+
+
+def save_divyanjan(bus_number: str, cfg: dict, updates: dict) -> bool:
+    """updates = {key: amount}. amount 0 ho to us period ki entry hat jati hai."""
+    new = dict(cfg)
+    for k, v in updates.items():
+        if float(v) > 0:
+            new[k] = float(v)
+        else:
+            new.pop(k, None)
+    try:
+        supabase.table("vehicle_payment_rate").upsert(
+            {"bus_number": bus_number, "divyanjan": new}, on_conflict="bus_number",
+        ).execute()
+        return True
+    except Exception as e:
+        st.error(f"❌ Divyanjan save nahi hua (SQL chali? column bana?): {e}")
+        return False
+
+
 def _shortfall_deductions(stats: dict, half: str, rate, rule80: bool, rule85: bool) -> dict:
     """stats = _month_half_stats() ka output; half = jo view khula hai ('1-15' / '16-31' / '01-31').
     rate = float (sab halves ke liye same) YA dict {'1-15': r, '16-31': r, '_default': r} (half-wise rate).
@@ -1076,6 +1130,16 @@ def _view_only_records(bus_number: str):
 # 1. VEHICLE RECORDS
 # ──────────────────────────────────────────────
 def editable_grid(bus_number: str):
+    # ✅ is bus ka LF divisor session me rakho (table/merged groups/TOTAL/PDF ka _load_factor yahi padhta hai);
+    # grid se nikalte hi default par reset, taaki dusre pages ko is bus ka divisor na lage.
+    st.session_state["_lf_divisor"] = _lf_divisor_for(bus_number)
+    try:
+        _editable_grid_impl(bus_number)
+    finally:
+        st.session_state["_lf_divisor"] = LF_DIVISOR
+
+
+def _editable_grid_impl(bus_number: str):
     if not _guard_bus(bus_number):
         return
     if is_view_only():
@@ -1953,10 +2017,66 @@ def editable_grid(bus_number: str):
         _tax_edited = abs(period_tax_amt - _tax_eff) > 0.005
         _amt_for = lambda ps: period_tax_amt if _tax_edited else tax_for_period(_tax_cfg, ps)   # har half ka amount (01-31 me alag ho sakta hai)
 
+        # ── ✅ Divyanjan amount (−) — optional, har period ka alag. Standard method me: Net Income = Income − Divyanjan
+        # (LF aur 75% LF rule isi net income par lagte hain). Abhi nahi hai to 0 chhodo, baad me kabhi daal sakte ho. ──
+        _div_cfg_key = f"divyanjan_cfg_{bus_number}"
+        if _div_cfg_key not in st.session_state:
+            st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
+        _div_cfg    = st.session_state[_div_cfg_key]
+        _div_halves = ["1-15", "16-31"] if half == "01-31" else [half]
+        _div_vals, _div_updates = {_h: 0.0 for _h in _div_halves}, {}
+        if method == "standard":
+            _dcols = st.columns(len(_div_halves))
+            for _dc, _dh in zip(_dcols, _div_halves):
+                _dk, _saved_d = _div_key(year, month, _dh), 0.0
+                _saved_d = float(_div_cfg.get(_dk, 0.0))
+                with _dc:
+                    _dv_in = st.number_input(
+                        f"🧑‍🦽 Divyanjan amount (−) — {_dh} {date(2000, month, 1).strftime('%b')} {year} (optional)",
+                        min_value=0.0, step=100.0, format="%.2f", value=_saved_d, key=f"divyanjan_{bus_number}_{_dk}",
+                        help="Optional. Abhi nahi pata to 0 chhodo — baad me is period ko kholke amount daalo aur 💾 Save Payment Config dabao, "
+                             "payment apne aap dobara nikal jayega. Net Income = Income − Divyanjan; LF aur 75% LF rule isi net income par lagte hain.",
+                    )
+                _div_vals[_dh] = float(_dv_in)
+                if abs(_dv_in - _saved_d) > 0.005:
+                    _div_updates[_dk] = float(_dv_in)
+
+            # ── 📋 Saved divyanjan — kin periods me minus hua hai, yahin dikhega; kisi bhi period ka baad me add / badal / hata sakte ho ──
+            with st.expander(f"📋 Divyanjan — saved periods ({len(_div_cfg)})"):
+                if _div_cfg:
+                    _hist = []
+                    for _hk, _hv in sorted(_div_cfg.items(), reverse=True):
+                        _hy, _hm, _hh = _hk.split("-", 2)
+                        _hist.append({"Period": f"{_hh} {date(2000, int(_hm), 1).strftime('%b')} {_hy}", "Divyanjan (−)": f"₹{_hv:,.0f}"})
+                    _render_html_table(pd.DataFrame(_hist))
+                else:
+                    st.caption("Abhi koi divyanjan save nahi hai — neeche se kisi bhi period ka add kar sakte ho.")
+                st.caption("Add / badlo / hatao (0 = hata do) — kisi bhi period ka, chahe wo abhi khula na ho:")
+                _e1, _e2, _e3, _e4 = st.columns([1, 1.4, 1.2, 1.4])
+                with _e1:
+                    _ey = year_selectbox("Year", key=f"dvh_year_{bus_number}")
+                with _e2:
+                    _em = st.selectbox("Month", options=list(range(1, 13)), index=month - 1,
+                                       format_func=lambda x: date(2000, x, 1).strftime("%B"), key=f"dvh_month_{bus_number}")
+                with _e3:
+                    _eh = st.radio("Period", ["1-15", "16-31"], horizontal=True, key=f"dvh_half_{bus_number}")
+                _ek = _div_key(_ey, _em, _eh)
+                with _e4:
+                    _ea = st.number_input("Amount (₹)", min_value=0.0, step=100.0, format="%.2f",
+                                          value=float(_div_cfg.get(_ek, 0.0)), key=f"dvh_amt_{bus_number}_{_ek}")
+                if st.button("💾 Add / Update / Remove", key=f"dvh_save_{bus_number}", width='stretch'):
+                    if save_divyanjan(bus_number, _div_cfg, {_ek: float(_ea)}):
+                        st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
+                        st.session_state.pop(f"divyanjan_{bus_number}_{_ek}", None)   # upar wala input bhi naya saved value dikhaye
+                        st.success("✅ Divyanjan save ho gaya!" if float(_ea) > 0 else "✅ Divyanjan hata diya.")
+                        st.rerun()
+
         if st.button("💾 Save Payment Config", key=f"save_payment_cfg_{bus_number}", width='stretch'):
             save_vehicle_payment_config(bus_number, payment_rate, method, threshold, deduction, final_deduction)
             if _tax_edited and save_period_tax(bus_number, _tax_cfg, period_tax_amt, start):   # ✅ is period se lagu, history usi table me
                 st.session_state[_tax_key] = get_period_tax_cfg(bus_number)
+            if _div_updates and save_divyanjan(bus_number, _div_cfg, _div_updates):   # ✅ divyanjan bhi usi table me
+                st.session_state[_div_cfg_key] = get_divyanjan_cfg(bus_number)
             _ok_rules = save_km_rules(bus_number, rule80_on, rule85_on)   # ✅ 80%/85% On/Off bhi usi table me
             st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
             if _ok_rules:
@@ -2009,8 +2129,24 @@ def editable_grid(bus_number: str):
         if _pre_by_group and _leftover > 0.005:
             _pre_by_group[-1] += _leftover
 
+        # ── ✅ Standard method: Net Income = Income − Divyanjan, phir 75% LF rule (LF 75% se upar ho to cap se upar ke hisse par
+        # payment nahi — LF_EXCESS_SHARE ke hisaab se). Cap = 75 × divisor × KM, har period (group) alag. ──
+        _lf_div, _lf_rows, _pay_groups = _lf_divisor_for(bus_number), [], []
+        for _gi, (_i, _k, _t) in enumerate(_groups):
+            _dv    = float(_div_vals.get(_group_halves[_gi], 0.0)) if method == "standard" else 0.0
+            _net_i = max(_i - _dv, 0.0)
+            if method == "standard" and _k > 0 and _net_i > 0:
+                _lf_v  = _net_i / _k / _lf_div
+                _cap_v = LF_CAP_PCT * _lf_div * _k
+                _exc_v = max(_net_i - _cap_v, 0.0)
+                _pay_i = _net_i - _exc_v * (1 - LF_EXCESS_SHARE)
+            else:
+                _lf_v, _cap_v, _exc_v, _pay_i = None, None, 0.0, _net_i
+            _lf_rows.append({"lf": _lf_v, "cap": _cap_v, "exc": _exc_v, "inc": _net_i, "gross": _i, "div": _dv, "km": _k})
+            _pay_groups.append((_pay_i, _k, _t))
+
         _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t, _pd)
-                      for (_i, _k, _t), _pd in zip(_groups, _pre_by_group)]
+                      for (_i, _k, _t), _pd in zip(_pay_groups, _pre_by_group)]
 
         tax_total             = sum(_t for _, _, _t in _groups)
         final_deduction_total = final_deduction * _n_periods
@@ -2036,6 +2172,47 @@ def editable_grid(bus_number: str):
                 ("Total Income", f"Rs {total_income:,.0f}"), ("KM Cost", f"Rs {km_cost:,.0f}"),
                 ("Tax (daily split)", f"Rs {tax_total:,.0f}"), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
+
+            # ── ✅ LF / Divyanjan / 75% LF cards (Standard method) ──
+            _multi = len(_lf_rows) > 1
+            _lbl   = lambda i: (f"**{_group_halves[i]}:** " if _multi else "")
+            _div_total = sum(r["div"] for r in _lf_rows)
+            _net_total = sum(r["inc"] for r in _lf_rows)
+            _lf_all  = (_net_total / total_actual_km / _lf_div) if total_actual_km > 0 and _net_total > 0 else None
+            _cap_all = sum((r["cap"] or 0.0) for r in _lf_rows)
+            _exc_all = sum(r["exc"] for r in _lf_rows)
+            _ipkm75  = LF_CAP_PCT * _lf_div
+            _h_lf  = "(Net Income ÷ Actual KM) ÷ " + f"{_lf_div}" + "\n\n" + "\n\n".join(
+                f"{_lbl(i)}(₹{r['inc']:,.0f} ÷ {r['km']:,.0f}) ÷ {_lf_div} = **{r['lf']:.2f}%**"
+                + (f"  (Net Income = ₹{r['gross']:,.0f} − Divyanjan ₹{r['div']:,.0f})" if r["div"] > 0 else "")
+                for i, r in enumerate(_lf_rows) if r["lf"] is not None
+            ) if _lf_all is not None else "Is period me income / KM nahi hai"
+            _h_div = ("Net Income = Basic Income − Divyanjan\n\n" + "\n\n".join(
+                f"{_lbl(i)}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
+                + "\n\nAbhi nahi hai to 0 chhodo — baad me upar 'Divyanjan amount' me daalke 💾 Save Payment Config dabao, payment apne aap dobara nikal jayega.")
+            _h_cap = f"75% LF par income/KM = {LF_CAP_PCT} × {_lf_div} = ₹{_ipkm75:.3f}\n\n" + "\n\n".join(
+                f"{_lbl(i)}₹{_ipkm75:.3f} × {r['km']:,.0f} KM = **₹{r['cap']:,.0f}**" for i, r in enumerate(_lf_rows) if r["cap"] is not None
+            )
+            _share_txt = ("Is hisse ka payment nahi milta (statement ke hisaab se)" if LF_EXCESS_SHARE == 0
+                          else f"Is hisse ka {LF_EXCESS_SHARE * 100:.0f}% milta hai")
+            _h_exc = "Net Income − 75% LF cap (sirf jab LF 75% se upar ho)\n\n" + "\n\n".join(
+                (f"{_lbl(i)}₹{r['inc']:,.0f} − ₹{r['cap']:,.0f} = **₹{r['exc']:,.0f}**" if r["exc"] > 0
+                 else f"{_lbl(i)}LF ≤ {LF_CAP_PCT}% ✓ — cut nahi")
+                for i, r in enumerate(_lf_rows) if r["cap"] is not None
+            ) + "\n\n" + _share_txt
+            lc1, lc2, lc3, lc4 = st.columns(4)
+            lc1.metric(f"{'🔴' if (_lf_all or 0) > LF_CAP_PCT else '🟢'} LF (is period)",
+                       f"{_lf_all:.2f}%" if _lf_all is not None else "—", help=_h_lf)
+            lc2.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_total:,.0f}" if _div_total > 0 else "—", help=_h_div)
+            lc3.metric("🔒 75% LF Income (cap)", f"₹{_cap_all:,.0f}" if _cap_all else "—", help=_h_cap)
+            lc4.metric("✂️ 75% LF se upar ka income", f"₹{_exc_all:,.0f}", help=_h_exc)
+            pdf_cards += [
+                ("LF", f"{_lf_all:.2f}%" if _lf_all is not None else "-"),
+                ("75% LF cap income", f"Rs {_cap_all:,.0f}" if _cap_all else "-"),
+                ("Income above 75% LF", f"Rs {_exc_all:,.0f}"),
+            ]
+            if _div_total > 0:
+                pdf_cards += [("Divyanjan (-)", f"Rs {_div_total:,.0f}"), ("Net Income", f"Rs {_net_total:,.0f}")]
         else:
             ipkm = round((total_income - tax_total) / total_actual_km, 2) if total_actual_km > 0 else 0
             _slabs    = {r["slab"] for r in _res}
