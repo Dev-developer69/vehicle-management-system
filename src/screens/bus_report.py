@@ -56,13 +56,17 @@ def _slug(s) -> str:
 # box, Salary strip) apne aap badal jayega. Ready-made options neeche hain.
 # ══════════════════════════════════════════════
 THEME = {
-    "page_bg":   "#0B1F26",   # page ka background
-    "card_from": "#1D6F7A",   # card gradient — upar-left
-    "card_to":   "#0B1F26",   # card gradient — neeche-right
-    "accent":    "#E0B04B",   # Final Bachat box ka doosra rang
-    "soft":      "#CFE8EA",   # chhota/label text
+    "page_bg":   "#16291E",   # page ka background
+    "card_from": "#1F3D2B",   # card gradient — upar-left
+    "card_to":   "#16291E",   # card gradient — neeche-right
+    "accent":    "#8B5CF6",   # Final Bachat box ka doosra rang
+    "soft":      "#E8DCC4",   # chhota/label text
 }
-# Deep teal + gold (abhi):  #0B1F26 / #1D6F7A / #0B1F26 / #E0B04B / #CFE8EA
+# Fernwood — forest green + electric purple + sand (abhi):  #16291E / #1F3D2B / #16291E / #8B5CF6 / #E8DCC4
+# Deep teal + gold:         #0B1F26 / #1D6F7A / #0B1F26 / #E0B04B / #CFE8EA
+# Tidewell (navy + coral):  #0E1830 / #14213D / #0E1830 / #FF6B58 / #F4EDE0
+# Northline (black + lime): #0B0B0C / #26310A / #0B0B0C / #C6F432 / #EDEDED
+# Cobalt (black + blue):    #030407 / #0F3C86 / #030407 / #D4FF24 / #DCE6F7
 # Midnight navy:            #0C1424 / #2B4C8C / #0C1424 / #F2C14E / #D6E0F5
 # Forest green:             #0E1F17 / #2F7A4F / #0E1F17 / #D9B44A / #D5EBDD
 # Royal purple:             #1A1026 / #6B3FA0 / #1A1026 / #F0B35A / #E6D9F5
