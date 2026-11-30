@@ -107,6 +107,20 @@ _GLOSSY_CSS = """
 .gl-hero.neg{background:linear-gradient(110deg,#7a1d1d,#c0392b);}
 .gl-hero span{color:#fff;font-size:clamp(.8rem,2.8vw,.9rem);}
 .gl-hero b{display:block;margin-top:4px;color:#fff;font-size:clamp(1.5rem,6vw,2rem);font-weight:800;}
+.gl-value,.gl-strip b,.gl-hero b{font-variant-numeric:tabular-nums lining-nums;font-feature-settings:"tnum" 1,"lnum" 1;letter-spacing:-.01em;}
+.gl-label{letter-spacing:.02em;}
+@keyframes glUp{from{opacity:0;transform:translateY(12px);}to{opacity:1;transform:none;}}
+.gl-card,.gl-strip,.gl-hero{animation:glUp .55s cubic-bezier(.22,1,.36,1) backwards;transition:transform .32s cubic-bezier(.34,1.56,.64,1),box-shadow .3s ease,border-color .3s ease;}
+.gl-card:hover{transform:translateY(-5px) scale(1.015);border-color:rgba(255,255,255,.42);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 16px 34px rgba(0,0,0,.5);}
+.gl-strip:hover,.gl-hero:hover{transform:translateY(-3px);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 14px 30px rgba(0,0,0,.45);}
+.gl-card:active{transform:translateY(-2px) scale(.985);transition-duration:.08s;}
+.gl-card::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.15) 50%,transparent 70%);transform:translateX(-130%);transition:transform .7s cubic-bezier(.22,1,.36,1);}
+.gl-card:hover::after{transform:translateX(130%);}
+[data-testid="stColumn"]:nth-child(2) .gl-card{animation-delay:.06s;}
+[data-testid="stColumn"]:nth-child(3) .gl-card{animation-delay:.12s;}
+[data-testid="stColumn"]:nth-child(4) .gl-card{animation-delay:.18s;}
+[data-testid="stColumn"]:nth-child(5) .gl-card{animation-delay:.24s;}
+@media (prefers-reduced-motion: reduce){.gl-card,.gl-strip,.gl-hero{animation:none;transition:none;}.gl-card::after{display:none;}}
 </style>
 """
 
