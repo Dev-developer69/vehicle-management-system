@@ -41,6 +41,8 @@ _FX_CSS = "".join(l.strip() for l in """<style>
 .stButton>button:hover::after,[data-testid="stFormSubmitButton"]>button:hover::after,.stDownloadButton>button:hover::after{transform:translateX(130%);}
 .stButton>button[kind="primary"],[data-testid="stFormSubmitButton"]>button[kind="primary"],[data-testid="stBaseButton-primary"]{animation:fxPulse 2.8s ease-in-out infinite;}
 .stButton>button[kind="primary"]:hover,[data-testid="stFormSubmitButton"]>button[kind="primary"]:hover,[data-testid="stBaseButton-primary"]:hover{animation:none;}
+.stButton>button:disabled,[data-testid="stFormSubmitButton"]>button:disabled,.stDownloadButton>button:disabled{opacity:.40 !important;filter:grayscale(.75) !important;cursor:not-allowed !important;transform:none !important;box-shadow:none !important;animation:none !important;}
+.stButton>button:disabled::after,[data-testid="stFormSubmitButton"]>button:disabled::after,.stDownloadButton>button:disabled::after{display:none;}
 
 [data-testid="stProgressBarTrack"],[data-testid="stProgress"] [role="progressbar"]:not(:has([data-testid="stProgressBarTrack"])){border-radius:999px;overflow:hidden;background:rgba(128,128,170,.20) !important;}
 [data-testid="stProgressBarTrack"]>div,[data-testid="stProgress"] [role="progressbar"]>div:not([data-testid="stProgressBarTrack"]){position:relative;border-radius:999px;background:linear-gradient(90deg,rgb(var(--m1,56,189,248)),rgb(var(--m2,167,139,250)),rgb(var(--m3,244,114,182)),rgb(var(--m1,56,189,248))) !important;background-size:300% 100% !important;animation:fxShimmer 3s linear infinite;}
@@ -90,6 +92,13 @@ button[role="tab"]:active{transform:scale(.96);}
 [data-baseweb="input"],[data-baseweb="select"]>div,[data-baseweb="textarea"]{transition:box-shadow .25s ease,transform .25s var(--fx-spring);}
 [data-baseweb="input"]:focus-within,[data-baseweb="select"]>div:focus-within,[data-baseweb="textarea"]:focus-within{box-shadow:0 0 0 3px rgba(var(--m2,167,139,250),.30);}
 
+[data-testid="stMetricValue"],[data-testid="stMetricValue"] *,.sp-tbl td,.sp-tbl th,.fp-main .val,.fp-chip .v,.gl-value,.gl-strip b,.gl-hero b{font-variant-numeric:tabular-nums lining-nums;font-feature-settings:"tnum" 1,"lnum" 1;}
+[data-testid="stMetricLabel"],[data-testid="stMetricLabel"] p{font-size:.8rem !important;font-weight:500 !important;letter-spacing:.02em;line-height:1.25;opacity:.78;}
+[data-testid="stMetricValue"],[data-testid="stMetricValue"] div{font-weight:700 !important;letter-spacing:-.015em;line-height:1.12;}
+.sp-tbl th{font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;font-weight:600;}
+.sp-tbl td{letter-spacing:.005em;}
+.fp-main .lbl{letter-spacing:.14em;}
+.fp-main .val{letter-spacing:-.02em;}
 .fx-loader{display:flex;align-items:center;gap:10px;padding:6px 2px;}
 .fx-loader span{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,rgb(var(--m1,56,189,248)),rgb(var(--m3,244,114,182)));animation:fxBounce 1s ease-in-out infinite;}
 .fx-loader span:nth-child(2){animation-delay:.16s;}
