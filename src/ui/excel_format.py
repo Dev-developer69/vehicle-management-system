@@ -1,10 +1,12 @@
 import calendar
 import html as _html
 import math
+import time
 import streamlit as st
 import pandas as pd
 from datetime import date, timedelta
 from fpdf import FPDF
+from httpx import TransportError
 
 from src.screens.products_manager import _extract_data_from_image
 from src.database.db import (
@@ -28,6 +30,18 @@ from src.database.db import (
 )
 from src.database.auth import is_view_only, can_see_finance, get_accessible_vehicles  # ✅ view-only + access checks
 from src.database.config import supabase  # ✅ 80%/85% rule On/Off + period tax ko vehicle_payment_rate table me save/load ke liye
+
+def _db_retry(fn, *args, tries=3, **kwargs):
+    """Supabase (httpx) kabhi-kabhi purani idle connection band kar deta hai -> temporary TransportError.
+    2-3 baar retry (naya connection khul jata hai). compute_payment_view ke DB reads isse chalte hain."""
+    for attempt in range(tries):
+        try:
+            return fn(*args, **kwargs)
+        except TransportError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+
 
 # ──────────────────────────────────────────────
 # HELPER: Diesel vs CNG label (AT7389 is CNG)
@@ -613,6 +627,12 @@ ADJ_FIELDS = [
     ("leave_ded",    "Leave deduction (−)"),
     ("penalty_arm",  "Penalty by ARM (−)"),
 ]
+# ✅ Har field ka role — payment me kahan lagta hai. NAYA FIELD jodna ho to sirf ADJ_FIELDS + yahan ek line.
+#   "add"  : Gross Payment me jodta hai (TDS se pehle)       "rec"  : Gross Payment se minus (TDS se pehle)
+#   "post" : TDS ke baad minus (OTHER DEDUCTION)
+# Vehicle Records aur Bus Report dono isi se chalte hain (compute_payment_view), isliye dono jagah apne aap lag jata hai.
+ADJ_ROLE = {"inc_refund": "add", "refund80": "add", "lf_payback": "add",
+            "due_recovery": "rec", "leave_ded": "post", "penalty_arm": "post"}
 
 
 def _div_key(year, month, half) -> str:
@@ -871,6 +891,127 @@ def _calc_payment(method, income, km, rate, threshold, deduction, final_deductio
             "tax_pct": tax_pct, "tax_amount": tax_amount,
             "final": net - tax_amount - final_deduction,
             "km_cost": km_cost, "ipkm": ipkm, "slab": slab}
+
+
+# ══════════════════════════════════════════════════════════════
+# ✅ SINGLE SOURCE OF TRUTH — kisi bhi view (1-15 / 16-31 / 01-31) ka poora payment hisaab YAHAN hota hai.
+# Vehicle Records ka Payment Summary aur Bus Report (Single + All Buses) dono isi ko call karte hain.
+# Payment ka koi bhi rule badalna ho (tax, shortfall, divyanjan, 75% LF, statement items, naya adjustment field)
+# to SIRF isi function (aur ADJ_FIELDS / ADJ_ROLE) me badlo — Bus Report me kuch nahi badalna.
+#
+# vr_sub : is view ki vehicle-records rows (Date, Income, Actual KM, Next columns chahiye) — Next-flag aware filter ke baad.
+# all_vr : bus ke POORE vehicle records (80%/85% shortfall poore month se nikalta hai).
+# Optional overrides (Vehicle Records page apne live widget values deta hai; Bus Report kuch nahi deta -> DB ki saved values):
+#   cfg {method, rate, ipkm_threshold, ipkm_deduction, final_deduction}, rules {rule80_on, rule85_on},
+#   tax_cfg / tax_override (agar user ne tax box badla hai), div_cfg, adj_cfg.
+# NOTE: IPKM me fuel (diesel/CNG) yahan minus NAHI hota — caller apne hisaab se minus kare.
+# ══════════════════════════════════════════════════════════════
+def compute_payment_view(bus_number, vr_sub, year, month, half, all_vr=None, *, cfg=None, rules=None,
+                         tax_cfg=None, tax_override=None, div_cfg=None, adj_cfg=None) -> dict:
+    cfg = cfg or _db_retry(get_vehicle_payment_config, bus_number)
+    method, rate = cfg["method"], float(cfg["rate"])
+    threshold, deduction = cfg["ipkm_threshold"], cfg["ipkm_deduction"]
+    rules = rules or get_km_rules(bus_number)
+    if tax_cfg is None:
+        tax_cfg = get_period_tax_cfg(bus_number)
+    if div_cfg is None or adj_cfg is None:
+        _prow = _read_period_row(bus_number)
+        div_cfg = _parse_div(_prow) if div_cfg is None else div_cfg
+        adj_cfg = _parse_adj(_prow) if adj_cfg is None else adj_cfg
+    if all_vr is None:
+        all_vr = _db_retry(get_vehicle_records, bus_number)
+    amt_for = (lambda ps: float(tax_override)) if tax_override is not None else (lambda ps: tax_for_period(tax_cfg, ps))
+
+    empty = vr_sub is None or vr_sub.empty
+    fd = 0.0 if empty else float(cfg["final_deduction"])   # khali period/half par koi tax / deduction nahi
+    start, end = _get_date_range(year, month, half)
+    view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
+
+    # ── Payment groups: 01-31 me har half alag (apna tax + apna slab), baaki me ek hi ──
+    total_income = total_km = 0.0
+    groups, group_halves, tax_spans = [], [], []
+    if not empty:
+        _d   = pd.to_datetime(vr_sub["Date"])
+        _nx  = vr_sub["Next"] if "Next" in vr_sub.columns else [False] * len(vr_sub)
+        _inc = pd.to_numeric(vr_sub["Income"], errors="coerce").fillna(0)
+        _km  = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0)
+        total_income, total_km = float(_inc.sum()), float(_km.sum())
+        if half == "01-31":
+            _hf = pd.Series([_eff_half(x, bool(n)) for x, n in zip(_d, _nx)], index=vr_sub.index, dtype=object)
+            for h in ("1-15", "16-31"):
+                hi, hk = float(_inc[_hf == h].sum()), float(_km[_hf == h].sum())
+                if hi > 0 or hk > 0:                       # khali half ka tax/deduction nahi lagta
+                    hs, he = _get_date_range(year, month, h)
+                    groups.append((hi, hk, period_tax(hs, he, per_period=amt_for(hs))))
+                    group_halves.append(h)
+                    tax_spans.append((hs, he, amt_for(hs)))
+    if not groups:
+        groups = [(total_income, total_km, 0.0 if empty else period_tax(start, end, per_period=amt_for(start)))]
+        group_halves = ["16-31"] if half == "01-31" else [half]
+        tax_spans = [] if empty else [(start, end, amt_for(start))]
+
+    # ── KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me) — TAX SE PEHLE minus ──
+    ded_rate = rate if method == "standard" else float(deduction)
+    stats = _month_half_stats(all_vr, year, month)
+    sf = _shortfall_deductions(stats, half, ded_rate, rules["rule80_on"], rules["rule85_on"])
+    shortfall_total = sf["ded80"] + sf["ded85"]
+    half_pre = {h: sf["km80"].get(h, 0) * ded_rate for h in view_halves}   # 80% — apne period ke payment se
+    half_pre["16-31"] = half_pre.get("16-31", 0.0) + sf["ded85"]            # 85% — 2nd period (16-31) ke payment se
+    pre_by_group = [half_pre.get(h, 0.0) for h in group_halves]
+    leftover = shortfall_total - sum(pre_by_group)                          # kisi half ka group nahi bana to last group se
+    if pre_by_group and leftover > 0.005:
+        pre_by_group[-1] += leftover
+    if empty:
+        pre_by_group = [0.0] * len(pre_by_group)
+
+    # ── Divyanjan + Statement items (DB me saved) ──
+    div_vals = {h: float(div_cfg.get(_div_key(year, month, h), 0.0)) for h in view_halves}
+    adj_vals = {h: {f: float(adj_cfg.get(_div_key(year, month, h), {}).get(f, 0.0)) for f, _ in ADJ_FIELDS}
+                for h in view_halves}
+    lf_div = _lf_divisor_for(bus_number)
+    add_g, rec_g, post_g, lf_rows, pay_groups = [], [], [], [], []
+    tot = {f: 0.0 for f, _ in ADJ_FIELDS}
+    for gi, (inc_g, km_g, tax_g) in enumerate(groups):
+        gh = group_halves[gi]
+        av = {} if empty else adj_vals.get(gh, {})
+        for f, _ in ADJ_FIELDS:
+            tot[f] += float(av.get(f, 0.0))
+        add  = sum(float(av.get(f, 0.0)) for f, _ in ADJ_FIELDS if ADJ_ROLE.get(f) == "add")
+        rec  = sum(float(av.get(f, 0.0)) for f, _ in ADJ_FIELDS if ADJ_ROLE.get(f) == "rec")
+        post = sum(float(av.get(f, 0.0)) for f, _ in ADJ_FIELDS if ADJ_ROLE.get(f) == "post")
+        add_g.append(add); rec_g.append(rec); post_g.append(post)
+        pre_by_group[gi] = pre_by_group[gi] - add + rec
+
+        # Net Income = Income − Divyanjan, phir 75% LF rule (sirf Standard) — cap = 75 × divisor × KM
+        dv, sh = (0.0 if empty else div_vals.get(gh, 0.0)), LF_EXCESS_SHARE
+        net_i = max(inc_g - dv, 0.0)
+        if method == "standard" and km_g > 0 and net_i > 0:
+            lf_v  = net_i / km_g / lf_div
+            cap_v = LF_CAP_PCT * lf_div * km_g
+            exc_v = max(net_i - cap_v, 0.0)
+            pay_i = net_i - exc_v * (1 - sh)      # 75% LF se upar ka income usi period me nahi milta (aadha baad me payback)
+        else:
+            lf_v, cap_v, exc_v, pay_i = None, None, 0.0, net_i
+        lf_rows.append({"lf": lf_v, "cap": cap_v, "exc": exc_v, "inc": net_i, "gross": inc_g, "div": dv, "km": km_g, "share": sh})
+        pay_groups.append((pay_i, km_g, tax_g))
+
+    res = [_calc_payment(method, pi, k, rate, threshold, deduction, fd, t, pd_)
+           for (pi, k, t), pd_ in zip(pay_groups, pre_by_group)]
+
+    final = sum(r["final"] for r in res) - sum(post_g)    # post (leave / penalty...) TDS ke baad minus
+    info = {"divyanjan": sum(r["div"] for r in lf_rows),
+            "lf_cut": sum(r["exc"] * (1 - r["share"]) for r in lf_rows),
+            "adj_add": sum(add_g), "adj_rec": sum(rec_g), "adj_post": sum(post_g), **tot}
+    return {
+        "method": method, "total_income": total_income, "total_km": total_km,
+        "groups": groups, "group_halves": group_halves, "n_periods": len(groups), "tax_spans": tax_spans,
+        "ded_rate": ded_rate, "stats": stats, "sf": sf, "shortfall_total": shortfall_total,
+        "lf_div": lf_div, "lf_rows": lf_rows, "pay_groups": pay_groups, "res": res,
+        "div_vals": div_vals, "adj_vals": adj_vals, "tot": tot, "adds": sum(add_g), "recs": sum(rec_g), "posts": sum(post_g),
+        "tax_total": sum(t for _, _, t in groups), "final_deduction_total": fd * len(groups),
+        "raw_payment": sum(r["raw"] for r in res), "tax_amount": sum(r["tax_amount"] for r in res),
+        "final_payment": final, "tax_pct": res[0]["tax_pct"], "info": info,
+    }
 
 
 # ──────────────────────────────────────────────
@@ -2298,90 +2439,20 @@ def _editable_grid_impl(bus_number: str):
                 st.success("✅ Saved!")
                 st.rerun()
 
-        total_income    = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0).sum()
-        total_actual_km = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0).sum()
-
-        # ── ✅ Payment periods: 1-15 / 16-31 me ek hi period. 01-31 me har half ka payment alag
-        # nikalta hai (apna tax + apna final deduction + apna slab) aur jod deta hai — sirf wahi halves
-        # jinme data hai (khali half ka tax nahi lagta).
-        # ✅ Tax ab period_tax() se: har half ka `period_tax_amt` (user-defined, default 11,700) daily split hota hai —
-        # poora/purana period = poora amount, chal rahe period me sirf ab tak ke din ka tax. ──
-        _inc_s = pd.to_numeric(display_df["Income"], errors="coerce").fillna(0)
-        _km_s  = pd.to_numeric(display_df["Actual KM"], errors="coerce").fillna(0)
-        _tax_spans = []   # tooltip me tax ka hisaab dikhane ke liye: (start, end, per-period amount)
-        if half == "01-31":
-            _groups, _group_halves = [], []
-            for _h in ("1-15", "16-31"):
-                _hi, _hk = _inc_s[row_half == _h].sum(), _km_s[row_half == _h].sum()
-                if _hi > 0 or _hk > 0:
-                    _hs, _he = _get_date_range(year, month, _h)
-                    _groups.append((_hi, _hk, period_tax(_hs, _he, per_period=_amt_for(_hs))))
-                    _group_halves.append(_h)
-                    _tax_spans.append((_hs, _he, _amt_for(_hs)))
-            if not _groups:
-                _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
-                _group_halves = ["16-31"]
-                _tax_spans = [(start, end, _amt_for(start))]
-        else:
-            _groups = [(total_income, total_actual_km, period_tax(start, end, per_period=_amt_for(start)))]
-            _group_halves = [half]
-            _tax_spans = [(start, end, _amt_for(start))]
-        _n_periods = len(_groups)
-
-        # ── ✅ KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me).
-        # Order: Payment − shortfall deduction (TAX SE PEHLE) → bache hue par tax% → Final Fixed Deduction → Final Payment.
-        # Shortfall KM round-off hota hai, phir rate se multiply: Standard = "Rate per Actual KM"; IPKM Slab = "Deduction (amount2)". ──
-        _ded_rate = float(payment_rate) if method == "standard" else float(deduction)
-        _stats = _month_half_stats(fetched_df, year, month)
-        _sf = _shortfall_deductions(_stats, half, _ded_rate, rule80_on, rule85_on)
-        shortfall_total = _sf["ded80"] + _sf["ded85"]
-        _view_halves = ["1-15", "16-31"] if half == "01-31" else [half]
-        _half_pre = {h: _sf["km80"].get(h, 0) * _ded_rate for h in _view_halves}          # 80% — apne period ke payment se
-        _half_pre["16-31"] = _half_pre.get("16-31", 0.0) + _sf["ded85"]                   # 85% — 2nd period (16-31) ke payment se
-        _pre_by_group = [_half_pre.get(_gh, 0.0) for _gh in _group_halves]
-        _leftover = shortfall_total - sum(_pre_by_group)                                    # kisi half ka payment group nahi bana to last group se
-        if _pre_by_group and _leftover > 0.005:
-            _pre_by_group[-1] += _leftover
-
-        # ── ✅ Statement items (Standard + IPKM dono): Gross Payment = payment + refunds − last month due recovery (TDS isse pehle);
-        # leave deduction aur Penalty by ARM TDS ke baad (OTHER DEDUCTION). ──
-        _adj_add_g, _adj_rec_g, _adj_leave_g, _adj_pen_g = [], [], [], []
-        for _gi, _gh in enumerate(_group_halves):
-            _av  = _adj_vals.get(_gh, {})
-            _add = float(_av.get("inc_refund", 0)) + float(_av.get("refund80", 0)) + float(_av.get("lf_payback", 0))
-            _rec = float(_av.get("due_recovery", 0))
-            _adj_add_g.append(_add); _adj_rec_g.append(_rec)
-            _adj_leave_g.append(float(_av.get("leave_ded", 0)))
-            _adj_pen_g.append(float(_av.get("penalty_arm", 0)))
-            _pre_by_group[_gi] = _pre_by_group[_gi] - _add + _rec
-
-        # ── ✅ Standard method: Net Income = Income − Divyanjan, phir 75% LF rule (LF 75% se upar ho to cap se upar ke hisse par
-        # payment nahi — LF_EXCESS_SHARE ke hisaab se). Cap = 75 × divisor × KM, har period (group) alag. ──
-        _lf_div, _lf_rows, _pay_groups = _lf_divisor_for(bus_number), [], []
-        for _gi, (_i, _k, _t) in enumerate(_groups):
-            _dv    = float(_div_vals.get(_group_halves[_gi], 0.0))
-            _sh    = LF_EXCESS_SHARE   # 0: 75% LF se upar ka income usi period me poora kat-ta hai (aadha baad me payback ke roop me)
-            _net_i = max(_i - _dv, 0.0)
-            if method == "standard" and _k > 0 and _net_i > 0:
-                _lf_v  = _net_i / _k / _lf_div
-                _cap_v = LF_CAP_PCT * _lf_div * _k
-                _exc_v = max(_net_i - _cap_v, 0.0)
-                _pay_i = _net_i - _exc_v * (1 - _sh)
-            else:
-                _lf_v, _cap_v, _exc_v, _pay_i = None, None, 0.0, _net_i
-            _lf_rows.append({"lf": _lf_v, "cap": _cap_v, "exc": _exc_v, "inc": _net_i, "gross": _i, "div": _dv, "km": _k, "share": _sh})
-            _pay_groups.append((_pay_i, _k, _t))
-
-        _res       = [_calc_payment(method, _i, _k, payment_rate, threshold, deduction, final_deduction, _t, _pd)
-                      for (_i, _k, _t), _pd in zip(_pay_groups, _pre_by_group)]
-
-        tax_total             = sum(_t for _, _, _t in _groups)
-        final_deduction_total = final_deduction * _n_periods
-        raw_payment           = sum(r["raw"] for r in _res)
-        tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par (loss par 0)
-        final_payment         = sum(r["final"] for r in _res) - sum(_adj_leave_g) - sum(_adj_pen_g)   # shortfall + tax + fixed deduction + leave + penalty sab minus ho chuke
-        tax_pct               = _res[0]["tax_pct"]
-        _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
+        # ── ✅ Poora payment hisaab ek hi function se (Bus Report bhi yahi use karta hai) — live widget values pass hoti hain ──
+        _cfg_live = {"method": method, "rate": payment_rate, "ipkm_threshold": threshold,
+                     "ipkm_deduction": deduction, "final_deduction": final_deduction}
+        P = compute_payment_view(
+            bus_number, display_df, year, month, half, fetched_df, cfg=_cfg_live,
+            rules={"rule80_on": rule80_on, "rule85_on": rule85_on}, tax_cfg=_tax_cfg,
+            tax_override=(period_tax_amt if _tax_edited else None), div_cfg=_div_cfg, adj_cfg=_adj_cfg)
+        total_income, total_actual_km = P["total_income"], P["total_km"]
+        _groups, _group_halves, _tax_spans, _n_periods = P["groups"], P["group_halves"], P["tax_spans"], P["n_periods"]
+        _ded_rate, _stats, _sf, shortfall_total = P["ded_rate"], P["stats"], P["sf"], P["shortfall_total"]
+        _lf_div, _lf_rows, _pay_groups, _res = P["lf_div"], P["lf_rows"], P["pay_groups"], P["res"]
+        tax_total, final_deduction_total = P["tax_total"], P["final_deduction_total"]
+        raw_payment, tax_amount = P["raw_payment"], P["tax_amount"]
+        final_payment, tax_pct = P["final_payment"], P["tax_pct"]   # shortfall + tax + fixed deduction + leave/penalty sab minus ho chuke
 
         _km_cards(_health, display_df, bus_number)   # ✅ KM cards: Payment Summary ke cards ke theek upar
 
@@ -2460,7 +2531,7 @@ def _editable_grid_impl(bus_number: str):
         _multi_c = len(_group_halves) > 1
         _lbl_c   = lambda h: (f"**{h}:** " if _multi_c else "")
         _div_tot = sum(r["div"] for r in _lf_rows)
-        _adds, _recs, _leaves, _pens = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g), sum(_adj_pen_g)
+        _adds, _recs, _leaves, _pens = P["adds"], P["recs"], P["tot"]["leave_ded"], P["tot"]["penalty_arm"]
         _h_div_c = ("Net Income = Income − Divyanjan\n\n" + "\n\n".join(
             f"{_lbl_c(_group_halves[i])}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
             + ("\n\nIPKM isi Net Income se nikalta hai." if method == "ipkm_slab" else "\n\nLF aur 75% LF rule isi Net Income par lagta hai.")
@@ -2657,12 +2728,12 @@ def _editable_grid_impl(bus_number: str):
         _add_row("= Payment", _S(raw_payment))
 
         _extras = False
-        for _f_, _lbl_, _sg_ in (("inc_refund", "Income refund", +1), ("refund80", "Refund of 80%", +1),
-                                 ("lf_payback", "75% LF payback", +1), ("due_recovery", "Last month due recovery", -1)):
-            _v_ = _tot_adj(_f_)
-            if _v_ > 0:
+        _plain = lambda lbl: lbl.rsplit(" (", 1)[0]
+        for _f_, _lbl_ in ADJ_FIELDS:                       # role ke hisaab se apne aap (naya field bhi aa jayega)
+            _r_, _v_ = ADJ_ROLE.get(_f_), P["tot"][_f_]
+            if _r_ in ("add", "rec") and _v_ > 0:
                 _extras = True
-                _add_row(("+ " if _sg_ > 0 else "− ") + _lbl_, _plus(_v_) if _sg_ > 0 else _minus(_v_), "Period adjustments")
+                _add_row(("+ " if _r_ == "add" else "− ") + _plain(_lbl_), _plus(_v_) if _r_ == "add" else _minus(_v_), "Period adjustments")
         if shortfall_total > 0:
             _extras = True
             _add_row("− KM shortfall (80% / 85%)", _minus(shortfall_total), "Auto")
@@ -2670,10 +2741,9 @@ def _editable_grid_impl(bus_number: str):
             _add_row("= Gross Payment", _S(_gross_pay))
         _add_row(f"− TDS ({_pp}%)", _minus(tax_amount), f"Gross ka {_pp}%")
         _add_row("− Software charges", _minus(final_deduction_total), "Final Fixed Deduction")
-        if _leaves > 0:
-            _add_row("− Leave deduction", _minus(_leaves), "Period adjustments")
-        if _pens > 0:
-            _add_row("− Penalty by ARM", _minus(_pens), "Period adjustments")
+        for _f_, _lbl_ in ADJ_FIELDS:                       # TDS ke baad wale (leave, penalty ...)
+            if ADJ_ROLE.get(_f_) == "post" and P["tot"][_f_] > 0:
+                _add_row("− " + _plain(_lbl_), _minus(P["tot"][_f_]), "Period adjustments")
         if fuel_deducted > 0:
             _add_row(f"− {fuel_label(bus_number)}", _minus(fuel_deducted), "Diesel View")
         with st.expander("📄 Payment breakdown", expanded=True):
