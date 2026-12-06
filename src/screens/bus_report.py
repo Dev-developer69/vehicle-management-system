@@ -22,11 +22,9 @@ from src.database.db import (
 from src.ml.diesel_forecast import estimate_bus_mileage, expected_diesel_cost
 from src.ui.excel_format import (
     _get_date_range, shift_period_back, fuel_label, _render_html_table, year_selectbox,
-    _period_mask, _eff_half,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
-    _calc_payment, period_tax, _month_half_stats, _shortfall_deductions, get_km_rules,   # ✅ Vehicle Records ke Payment Summary ka SAME formula
-    get_period_tax_cfg, tax_for_period,                       # ✅ user-defined "Tax per period" (Vehicle Records me set hota hai)
-    _read_period_row, _parse_div, _parse_adj, _div_key,        # ✅ Period adjustments: Divyanjan + Statement items (DB me saved)
-    _lf_divisor_for, LF_CAP_PCT, LF_EXCESS_SHARE,              # ✅ 75% LF rule (Standard method)
+    _period_mask,   # ✅ Next-flag aware period filtering (01-31 = dono halves ka union)
+    _calc_payment,  # sirf _compute_final_payment (purana fallback) ke liye
+    compute_payment_view, ADJ_FIELDS,   # ✅ PAYMENT KA POORA HISAAB EK HI JAGAH (excel_format.compute_payment_view) — Vehicle Records bhi wahi use karta hai
 )
 from src.screens.profit_per_bus import _load_rules, _split_expenses   # ✅ recurring expenses (installment/insurance) baantne ke liye
 
@@ -175,27 +173,22 @@ def _page_style():
 
 
 # ══════════════════════════════════════════════
-# 💰 PAYMENT — Vehicle Records ke 'Payment Summary' ka EXACT same formula.
-# Alag se apna formula nahi rakha. Ab ye sab Vehicle Records jaisa hai:
-#   1) Tax = period_tax(start, end, per_period=...) — har half ka tax DAILY SPLIT, aaj tak ke dino ka.
-#      ✅ per_period ab user-defined hai (Vehicle Records me "Tax per period", history ke saath — tax_for_period)
-#   2) 80% / 85% KM shortfall deduction (rules On/Off DB se) — TAX SE PEHLE minus
-#   3) ✅ Divyanjan: Net Income = Income − Divyanjan (Standard me LF/75% rule, IPKM me IPKM isi par)
-#   4) ✅ 75% LF rule (sirf Standard): LF 75% se upar ho to upar ka income usi period me nahi milta
-#   5) ✅ Statement items: Income refund + Refund of 80% + 75% LF payback − Last month due recovery (TDS se pehle),
-#      Leave deduction (TDS ke baad)
-#   6) tax% bache hue par, phir Final Fixed Deduction
+# 💰 PAYMENT — ab ALAG formula nahi hai.
+# Poora hisaab excel_format.compute_payment_view() me hota hai (Vehicle Records ke Payment Summary jaisa hi function):
+# daily-split tax, 80%/85% shortfall, divyanjan, 75% LF rule, saare statement items (ADJ_FIELDS), slab, final deduction.
+# Payment ka koi bhi rule / naya adjustment field badalna ho to SIRF excel_format.py me badlo — yahan kuch nahi.
 #
 # ⛽ IPKM Slab bus me Vehicle Records ka Final Payment Diesel/CNG minus karke dikhta hai. Bus Report me Fuel alag se
 #    minus hota hai (Bachat = Final Payment − Fuel − Expenses − Salary), isliye yahan "Final Payment" DIESEL MINUS
 #    HONE SE PEHLE ka hai (warna diesel do baar kat'ta). Diesel minus karke wala (Vehicle Records ka) number sublabel me dikhta hai.
 # ══════════════════════════════════════════════
-_INFO_KEYS = ["divyanjan", "lf_cut", "adj_add", "adj_rec", "leave_ded"]
+# info keys: compute_payment_view ke info dict jaisi (ADJ_FIELDS ke naye fields apne aap judte hain)
+_INFO_KEYS = ["divyanjan", "lf_cut", "adj_add", "adj_rec", "adj_post"] + [f for f, _ in ADJ_FIELDS]
 
 
 def _compute_final_payment(bus_number: str, total_income: float, total_actual_km: float,
                            tax=None, pre_tax_deduction: float = 0.0, cfg=None):
-    """Ek period ka payment (Standard ya IPKM Slab) — excel_format._calc_payment se.
+    """Purana fallback (year/month/period na ho tab) — excel_format._calc_payment se.
     tax None ho to poora 11,700 (purana behaviour). Returns (raw, final, tax_pct, method, info)."""
     cfg = cfg or _retry(get_vehicle_payment_config, bus_number)
     kw = {} if tax is None else {"tax": tax}
@@ -206,79 +199,10 @@ def _compute_final_payment(bus_number: str, total_income: float, total_actual_km
 
 
 def _payment_for_view(bus_number, vr_sub, total_income, total_actual_km, year, month, period, all_vr=None):
-    """Vehicle Records page jaisa payment, kisi bhi view (1-15 / 16-31 / 01-31) ke liye.
-    01-31 me har half (1-15 / 16-31) ka payment alag nikalta hai (apna tax + apna final deduction
-    + apna slab) aur jod deta hai — sirf wahi halves jinme data hai.
-    all_vr = bus ke POORE vehicle records (80%/85% shortfall poore month se nikalta hai).
+    """Vehicle Records page jaisa payment, kisi bhi view (1-15 / 16-31 / 01-31) ke liye — seedha shared function se.
     Returns (raw, final [IPKM me diesel minus hone se pehle], tax_pct, method, info)."""
-    cfg = _retry(get_vehicle_payment_config, bus_number)
-    method = cfg["method"]
-    default_tax_pct = 0.01 if method == "standard" else 0.02
-    if vr_sub is None or vr_sub.empty:
-        return 0.0, 0.0, default_tax_pct, method, {k: 0.0 for k in _INFO_KEYS}   # khali half/period — koi tax/deduction nahi
-
-    # ── KM shortfall deductions (80% period-wise + 85% monthly, 2nd period me) ──
-    ded_rate = float(cfg["rate"]) if method == "standard" else float(cfg["ipkm_deduction"])
-    rules = get_km_rules(bus_number)
-    if all_vr is None:
-        all_vr = _retry(get_vehicle_records, bus_number)
-    sf = _shortfall_deductions(_month_half_stats(all_vr, year, month), period, ded_rate,
-                               rules["rule80_on"], rules["rule85_on"])
-    shortfall_total = sf["ded80"] + sf["ded85"]
-    view_halves = ["1-15", "16-31"] if period == "01-31" else [period]
-    half_pre = {h: sf["km80"].get(h, 0) * ded_rate for h in view_halves}   # 80% — apne period ke payment se
-    half_pre["16-31"] = half_pre.get("16-31", 0.0) + sf["ded85"]            # 85% — 2nd period (16-31) ke payment se
-
-    # ── ✅ Vehicle Records me set kiye: Tax per period (history), Divyanjan, Statement items ──
-    tax_cfg = _retry(get_period_tax_cfg, bus_number)
-    prow = _retry(_read_period_row, bus_number)
-    div_cfg, adj_cfg = _parse_div(prow), _parse_adj(prow)
-    amt_for = lambda ps: tax_for_period(tax_cfg, ps)
-
-    # ── Payment groups: 01-31 me har half alag, baaki me ek hi ──
-    start, end = _get_date_range(year, month, period)
-    groups, group_halves = [], []
-    if period == "01-31" and "Next" in vr_sub.columns:
-        _d   = pd.to_datetime(vr_sub["Date"])
-        _hf  = pd.Series([_eff_half(d, bool(n)) for d, n in zip(_d, vr_sub["Next"])], index=vr_sub.index, dtype=object)
-        _inc = pd.to_numeric(vr_sub["Income"], errors="coerce").fillna(0)
-        _km  = pd.to_numeric(vr_sub["Actual KM"], errors="coerce").fillna(0)
-        for h in ("1-15", "16-31"):
-            hi, hk = float(_inc[_hf == h].sum()), float(_km[_hf == h].sum())
-            if hi > 0 or hk > 0:                       # khali half ka tax/deduction nahi lagta
-                hs, he = _get_date_range(year, month, h)
-                groups.append((hi, hk, period_tax(hs, he, per_period=amt_for(hs))))
-                group_halves.append(h)
-    if not groups:
-        groups = [(total_income, total_actual_km, period_tax(start, end, per_period=amt_for(start)))]
-        group_halves = ["16-31"] if period == "01-31" else [period]
-
-    pre_by_group = [half_pre.get(h, 0.0) for h in group_halves]
-    leftover = shortfall_total - sum(pre_by_group)      # kisi half ka group nahi bana to last group se
-    if pre_by_group and leftover > 0.005:
-        pre_by_group[-1] += leftover
-
-    # ── Har group: Net Income (− Divyanjan) -> 75% LF rule (Standard) -> statement items -> _calc_payment ──
-    lf_div = _lf_divisor_for(bus_number)
-    res, info = [], {k: 0.0 for k in _INFO_KEYS}
-    for (inc_g, km_g, tax_g), h, pre_g in zip(groups, group_halves, pre_by_group):
-        key = _div_key(year, month, h)
-        a   = adj_cfg.get(key, {})
-        dv  = float(div_cfg.get(key, 0.0))
-        net_i = max(inc_g - dv, 0.0)
-        pay_i, cut = net_i, 0.0
-        if method == "standard" and km_g > 0 and net_i > 0:
-            exc   = max(net_i - LF_CAP_PCT * lf_div * km_g, 0.0)     # 75% LF cap se upar ka income
-            cut   = exc * (1 - LF_EXCESS_SHARE)                      # usi period me nahi milta (aadha baad me payback)
-            pay_i = net_i - cut
-        add = float(a.get("inc_refund", 0)) + float(a.get("refund80", 0)) + float(a.get("lf_payback", 0))
-        rec = float(a.get("due_recovery", 0))
-        res.append(_calc_payment(method, pay_i, km_g, cfg["rate"], cfg["ipkm_threshold"], cfg["ipkm_deduction"],
-                                 cfg["final_deduction"], tax_g, pre_g - add + rec))
-        info["divyanjan"] += dv; info["lf_cut"] += cut; info["adj_add"] += add; info["adj_rec"] += rec
-        info["leave_ded"] += float(a.get("leave_ded", 0))        # TDS ke baad (OTHER DEDUCTION)
-    final = sum(r["final"] for r in res) - info["leave_ded"]
-    return sum(r["raw"] for r in res), final, res[0]["tax_pct"], method, info
+    P = compute_payment_view(bus_number, vr_sub, year, month, period, all_vr)
+    return P["raw_payment"], P["final_payment"], P["tax_pct"], P["method"], P["info"]
 
 
 def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
@@ -287,8 +211,8 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
     """Ek date-range (poora period ya half) ke liye saare summary metrics ek
     saath nikalta hai — full period aur 1-15/16-31 split, dono ke liye
     reuse hota hai.
-    year/month/period diye hon to payment Vehicle Records jaisa (daily-split tax + 80%/85% shortfall
-    + divyanjan / 75% LF / statement items) nikalta hai; period="01-31" par har half ka payment alag nikal ke jod deta hai.
+    year/month/period diye hon to payment Vehicle Records jaisa (shared compute_payment_view) nikalta hai;
+    period="01-31" par har half ka payment alag nikal ke jod deta hai.
     all_vr = bus ke poore vehicle records (shortfall ke liye)."""
     present_days    = len(vr_sub[vr_sub["Status"] == "Present"]) if not vr_sub.empty else 0
     leave_days      = len(vr_sub[vr_sub["Status"] == "On Leave"]) if not vr_sub.empty else 0
@@ -319,7 +243,7 @@ def _compute_period_metrics(vr_sub, fills_sub, exp_sub, sal_sub, bus_number,
     avg_via_diesel_km = round(total_diesel_km / diesel_for_km_calc, 2) if diesel_for_km_calc > 0 else 0.0
     avg_via_actual_km = round(total_actual_km / total_diesel, 2) if total_diesel > 0 else 0.0
 
-    # ── Payment (Vehicle Records jaisa) ──
+    # ── Payment (Vehicle Records jaisa — shared function) ──
     if year is not None and month is not None and period is not None:
         raw_payment, final_payment, tax_pct, method, pinfo = _payment_for_view(
             bus_number, vr_sub, total_income, total_actual_km, year, month, period, all_vr)
@@ -704,10 +628,9 @@ def _generate_bus_report_pdf(bus_number: str, label: str,
         pay_pairs.append(("Divyanjan (-)", f"Rs {full['divyanjan']:,.0f}"))
     if full.get("lf_cut", 0) > 0:
         pay_pairs.append(("75% LF cut", f"Rs {full['lf_cut']:,.0f}"))
-    if full.get("adj_add", 0) > 0 or full.get("adj_rec", 0) > 0:
-        pay_pairs.append(("Refund/Payback - Recovery", f"Rs {full.get('adj_add', 0) - full.get('adj_rec', 0):,.0f}"))
-    if full.get("leave_ded", 0) > 0:
-        pay_pairs.append(("Leave deduction (-)", f"Rs {full['leave_ded']:,.0f}"))
+    for _f, _lbl in ADJ_FIELDS:      # ✅ statement items — ADJ_FIELDS se apne aap (naya field bhi aa jayega)
+        if full.get(_f, 0) > 0:
+            pay_pairs.append((_lbl.replace("−", "-"), f"Rs {full[_f]:,.0f}"))
     _pdf_kv_section(pdf, "Payment", pay_pairs)
 
     _pdf_kv_section(pdf, "Expenses & Driver Salary", [
@@ -1502,9 +1425,9 @@ def _all_buses_view(accessible):
 
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
     # dkey = bus-wise data cache. date.today() key me hai kyunki chal rahe period ka tax roz badalta hai.
-    # ✅ v6: Vehicle Records ke payment rules (user tax / divyanjan / 75% LF / statement items) ke baad ka cache — purana cache na dikhe.
+    # ✅ v7: shared compute_payment_view ke baad ka cache — purana cache na dikhe.
     #    Vehicle Records me kuch badlo to yahan "🔄 Load All" dabao (cache naya ban jata hai).
-    dkey = f"br_all6_{from_date}_{to_date}_{rules_sig}_{use_dd}_{date.today()}"
+    dkey = f"br_all7_{from_date}_{to_date}_{rules_sig}_{use_dd}_{date.today()}"
     ckey = f"{dkey}_{'|'.join(selected)}"          # editor key — selection badle to edits reset
 
     # ── Data fetch (bus-wise cache) — "Load All" par sab dobara, warna sirf nayi chuni hui buses ──
@@ -1930,7 +1853,7 @@ def bus_report_view():
 
     # ── Period ka data fetch (cached) ──
     rules_sig = hash(tuple(sorted(_load_rules().items())))   # ✅ rules badlein to purana cache na dikhe
-    report_key = f"br_report_v7_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v7: Vehicle Records ke naye payment rules ke baad
+    report_key = f"br_report_v8_{bus_number}_{from_date}_{to_date}_{rules_sig}"   # ✅ v8: shared compute_payment_view ke baad
     if load or report_key not in st.session_state:
         all_vr = get_vehicle_records(bus_number)
         vr = _vr_for_segments(all_vr, segs)      # ✅ Next-flag aware, segments ka union
@@ -2157,12 +2080,9 @@ def bus_report_view():
         _applied.append(f"🧑‍🦽 Divyanjan −{fmt_rs(full['divyanjan'])}")
     if full["lf_cut"] > 0:
         _applied.append(f"✂️ 75% LF cut −{fmt_rs(full['lf_cut'])}")
-    if full["adj_add"] > 0:
-        _applied.append(f"➕ Refund / payback +{fmt_rs(full['adj_add'])}")
-    if full["adj_rec"] > 0:
-        _applied.append(f"➖ Last month due recovery −{fmt_rs(full['adj_rec'])}")
-    if full["leave_ded"] > 0:
-        _applied.append(f"🏖️ Leave deduction −{fmt_rs(full['leave_ded'])}")
+    for _f, _lbl in ADJ_FIELDS:      # ✅ statement items — ADJ_FIELDS se apne aap (naya field bhi aa jayega)
+        if full.get(_f, 0) > 0:
+            _applied.append(f"{_lbl}: {fmt_rs(full[_f])}")
     if _applied:
         st.caption("⚙️ Final Payment me lage hue (Vehicle Records ke Period adjustments se): " + " · ".join(_applied))
 
