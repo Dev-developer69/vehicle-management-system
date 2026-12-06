@@ -52,7 +52,7 @@ def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
 # ✅ HELPER: Load Factor (LF) — official payment statement se verify kiya hua formula:
 #     LF = (Income ÷ Actual KM) ÷ divisor      (% me, 2 decimal)
 #   • divisor 0.676 : sab buses (default)
-#   • divisor 0.663 : sirf CNG bus (66.3 = 100% LF par income/km) — statement ki har row se match
+#   • divisor 0.663 : LF_663_BUSES me jo buses hain (66.3 = 100% LF par income/km) — statement ki har row se match
 # Jis din KM ya Income 0/khali ho (On Leave, bus nahi chali), LF khali rehta hai.
 # TOTAL row ka LF = Total Income ÷ Total Actual KM ÷ divisor (KM-weighted).
 #
@@ -62,12 +62,13 @@ def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
 # ──────────────────────────────────────────────
 LF_DIVISOR = 0.676
 LF_DIVISOR_CNG = 0.663
+LF_663_BUSES = {"AT7389", "7389"}   # ✅ jin buses ka statement 0.663 divisor use karta hai — naya bus ho to yahan add karo
 LF_CAP_PCT = 75
 LF_EXCESS_SHARE = 0.0
 
 
 def _lf_divisor_for(bus_number) -> float:
-    return LF_DIVISOR_CNG if bus_number and fuel_label(bus_number) == "CNG" else LF_DIVISOR
+    return LF_DIVISOR_CNG if str(bus_number or "").strip().upper() in LF_663_BUSES else LF_DIVISOR
 
 
 def _load_factor(income, actual_km, bus_number=None):
@@ -362,7 +363,7 @@ def build_total_row(df: pd.DataFrame, numeric_cols: list, label_col: str = "Driv
             valid = pd.to_numeric(df["Avg"], errors="coerce").dropna()
             total[col] = round(float(valid.mean()), 2) if not valid.empty else 0.0
         elif col == "LF":
-            # ✅ LF ka total sum nahi hota — Total Income ÷ Total Actual KM ÷ 0.676
+            # ✅ LF ka total sum nahi hota — Total Income ÷ Total Actual KM ÷ divisor
             _inc = pd.to_numeric(df["Income"], errors="coerce").fillna(0).sum()
             _km  = pd.to_numeric(df["Actual KM"], errors="coerce").fillna(0).sum()
             _lf  = _load_factor(_inc, _km)
@@ -593,10 +594,10 @@ def save_period_tax(bus_number: str, cfg: dict, amount: float, from_date) -> boo
 # ✅ PERIOD ADJUSTMENTS — vehicle_payment_rate me 2 jsonb columns (har period ka alag, key = "YYYY-MM-<half>"):
 #   divyanjan     : {"2026-11-1-15": 10209}
 #   period_adjust : {"2026-11-16-31": {"inc_refund": 4795, "refund80": 69667, "lf_payback": 17538,
-#                                      "due_recovery": 56668, "leave_ded": 600}}
+#                                      "due_recovery": 56668, "leave_ded": 600, "penalty_arm": 200}}
 #   • Divyanjan            : Net Income = Income − Divyanjan (Standard me LF / 75% rule, IPKM me IPKM isi par)
 #   • Statement items (dono methods): Gross Payment = Payment + Income refund + Refund of 80% − Last month due recovery;
-#                            TDS isi gross par; Leave deduction TDS ke baad (OTHER DEDUCTION)
+#                            TDS isi gross par; Leave deduction aur Penalty by ARM TDS ke baad (OTHER DEDUCTION)
 #   • lf_payback           : 75% LF se upar ke income ka (poora usi period me kat-ta hai) aadha hissa baad ke period me payback (+)
 #   SQL (ek baar):  alter table vehicle_payment_rate add column if not exists divyanjan jsonb default '{}'::jsonb;
 #                   alter table vehicle_payment_rate add column if not exists period_adjust jsonb default '{}'::jsonb;
@@ -610,6 +611,7 @@ ADJ_FIELDS = [
     ("lf_payback",   "75% LF payback (+)"),
     ("due_recovery", "Last month due recovery (−)"),
     ("leave_ded",    "Leave deduction (−)"),
+    ("penalty_arm",  "Penalty by ARM (−)"),
 ]
 
 
@@ -1862,7 +1864,7 @@ def _editable_grid_impl(bus_number: str):
                                   "Avg", "Income", "Remark", "Next"]]
 
         # ── ✅ LF (Load Factor) — Income ke baad wala column. Har row ke liye
-        # (Income ÷ Actual KM) ÷ 0.676; jis din bus nahi chali / income 0 ho,
+        # (Income ÷ Actual KM) ÷ divisor; jis din bus nahi chali / income 0 ho,
         # khali. Combined groups ka LF neeche active_groups ke baad group-total
         # se override hota hai. ──
         display_df.insert(
@@ -2205,7 +2207,7 @@ def _editable_grid_impl(bus_number: str):
             elif _sec == _sec_opts[1]:
                 _leave_days = int((display_df["Status"] == "On Leave").sum())
                 st.caption("Gross Payment = Payment + Income refund + Refund of 80% + 75% LF payback − Last month due recovery (TDS isi gross par). "
-                           f"Leave deduction TDS ke baad katta hai. (Is view me On Leave / Absent: **{_leave_days} din**)")
+                           f"Leave deduction aur Penalty by ARM TDS ke baad katte hain. (Is view me On Leave / Absent: **{_leave_days} din**)")
                 _py, _pm, _ph, _pk = _pa_pick("adj")
                 _saved_a = _adj_cfg.get(_pk, {})
                 _has_a = any(float(_saved_a.get(_f, 0)) > 0 for _f, _ in ADJ_FIELDS)
@@ -2342,13 +2344,15 @@ def _editable_grid_impl(bus_number: str):
             _pre_by_group[-1] += _leftover
 
         # ── ✅ Statement items (Standard + IPKM dono): Gross Payment = payment + refunds − last month due recovery (TDS isse pehle);
-        # leave deduction TDS ke baad. ──
-        _adj_add_g, _adj_rec_g, _adj_leave_g = [], [], []
+        # leave deduction aur Penalty by ARM TDS ke baad (OTHER DEDUCTION). ──
+        _adj_add_g, _adj_rec_g, _adj_leave_g, _adj_pen_g = [], [], [], []
         for _gi, _gh in enumerate(_group_halves):
             _av  = _adj_vals.get(_gh, {})
             _add = float(_av.get("inc_refund", 0)) + float(_av.get("refund80", 0)) + float(_av.get("lf_payback", 0))
             _rec = float(_av.get("due_recovery", 0))
-            _adj_add_g.append(_add); _adj_rec_g.append(_rec); _adj_leave_g.append(float(_av.get("leave_ded", 0)))
+            _adj_add_g.append(_add); _adj_rec_g.append(_rec)
+            _adj_leave_g.append(float(_av.get("leave_ded", 0)))
+            _adj_pen_g.append(float(_av.get("penalty_arm", 0)))
             _pre_by_group[_gi] = _pre_by_group[_gi] - _add + _rec
 
         # ── ✅ Standard method: Net Income = Income − Divyanjan, phir 75% LF rule (LF 75% se upar ho to cap se upar ke hisse par
@@ -2375,7 +2379,7 @@ def _editable_grid_impl(bus_number: str):
         final_deduction_total = final_deduction * _n_periods
         raw_payment           = sum(r["raw"] for r in _res)
         tax_amount            = sum(r["tax_amount"] for r in _res)     # shortfall ke baad bache payment par (loss par 0)
-        final_payment         = sum(r["final"] for r in _res) - sum(_adj_leave_g)   # shortfall + tax + fixed deduction + leave deduction sab minus ho chuke
+        final_payment         = sum(r["final"] for r in _res) - sum(_adj_leave_g) - sum(_adj_pen_g)   # shortfall + tax + fixed deduction + leave + penalty sab minus ho chuke
         tax_pct               = _res[0]["tax_pct"]
         _per_note             = (" (" + " + ".join(f"₹{_t:,.0f}" for *_, _t in _groups) + ")") if _n_periods > 1 else ""
 
@@ -2452,11 +2456,11 @@ def _editable_grid_impl(bus_number: str):
                 ("Slab Used", slab_used), ("Payment (before final cut)", f"Rs {raw_payment:,.0f}"),
             ]
 
-        # ── ✅ Divyanjan / Refund − Recovery / Leave deduction cards (Standard + IPKM dono) ──
+        # ── ✅ Divyanjan / Refund − Recovery / Leave deduction / Penalty by ARM cards (Standard + IPKM dono) ──
         _multi_c = len(_group_halves) > 1
         _lbl_c   = lambda h: (f"**{h}:** " if _multi_c else "")
         _div_tot = sum(r["div"] for r in _lf_rows)
-        _adds, _recs, _leaves = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g)
+        _adds, _recs, _leaves, _pens = sum(_adj_add_g), sum(_adj_rec_g), sum(_adj_leave_g), sum(_adj_pen_g)
         _h_div_c = ("Net Income = Income − Divyanjan\n\n" + "\n\n".join(
             f"{_lbl_c(_group_halves[i])}₹{r['gross']:,.0f} − ₹{r['div']:,.0f} = **₹{r['inc']:,.0f}**" for i, r in enumerate(_lf_rows))
             + ("\n\nIPKM isi Net Income se nikalta hai." if method == "ipkm_slab" else "\n\nLF aur 75% LF rule isi Net Income par lagta hai.")
@@ -2469,17 +2473,21 @@ def _editable_grid_impl(bus_number: str):
         _h_adj = ("Gross Payment = Payment + Income refund + Refund of 80% − Last month due recovery\n\n"
                   + "\n\n".join(_lines_adj)
                   + f"\n\n+ ₹{_adds:,.0f} − ₹{_recs:,.0f} = **₹{_adds - _recs:,.0f}**  (TDS isi gross par lagta hai)")
-        cc1, cc2, cc3 = st.columns(3)
+        cc1, cc2, cc3, cc4 = st.columns(4)
         cc1.metric("🧑‍🦽 Divyanjan (−)", f"₹{_div_tot:,.0f}" if _div_tot > 0 else "—", help=_h_div_c)
         cc2.metric("🧾 Refund − Recovery", f"₹{_adds - _recs:,.0f}" if (_adds or _recs) else "—", help=_h_adj)
         cc3.metric("🏖️ Leave deduction (−)", f"₹{_leaves:,.0f}" if _leaves > 0 else "—",
                    help="TDS ke baad (OTHER DEDUCTION) me katta hai. Amount ⚙️ Period adjustments → Statement items me daalo.")
+        cc4.metric("⚖️ Penalty by ARM (−)", f"₹{_pens:,.0f}" if _pens > 0 else "—",
+                   help="TDS ke baad (OTHER DEDUCTION) me katta hai — TDS penalty se pehle wale payment par lagta hai. Amount ⚙️ Period adjustments → Statement items me daalo.")
         if method == "ipkm_slab" and _div_tot > 0:
             pdf_cards += [("Divyanjan (-)", f"Rs {_div_tot:,.0f}")]
         if _adds or _recs:
             pdf_cards += [("Refund - Recovery", f"Rs {_adds - _recs:,.0f}")]
         if _leaves > 0:
             pdf_cards += [("Leave deduction (-)", f"Rs {_leaves:,.0f}")]
+        if _pens > 0:
+            pdf_cards += [("Penalty by ARM (-)", f"Rs {_pens:,.0f}")]
 
         # ── Fuel cost — fuel_fills (Diesel View tab) se, is period ke saare fills ka Amount.
         # Fill nahi hai to "—" dikhega, fill add hote hi apne aap aa jayega. ──
@@ -2616,7 +2624,7 @@ def _editable_grid_impl(bus_number: str):
 
         # ══════════════════════════════════════════════════════════════
         # 📄 PAYMENT BREAKDOWN — statement jaisa step-by-step. Har line ke saath "Kahan se" — kaun si cheez kahan se judi / kati,
-        # aur jo abhi add nahi hui (Divyanjan / refund / recovery / leave) uske saamne dikhega ki kahan se add hogi.
+        # aur jo abhi add nahi hui (Divyanjan / refund / recovery / leave / penalty) uske saamne dikhega ki kahan se add hogi.
         # ══════════════════════════════════════════════════════════════
         _S      = lambda v: f"₹{v:,.0f}"
         _plus   = lambda v: f"+ ₹{abs(v):,.0f}"
@@ -2664,6 +2672,8 @@ def _editable_grid_impl(bus_number: str):
         _add_row("− Software charges", _minus(final_deduction_total), "Final Fixed Deduction")
         if _leaves > 0:
             _add_row("− Leave deduction", _minus(_leaves), "Period adjustments")
+        if _pens > 0:
+            _add_row("− Penalty by ARM", _minus(_pens), "Period adjustments")
         if fuel_deducted > 0:
             _add_row(f"− {fuel_label(bus_number)}", _minus(fuel_deducted), "Diesel View")
         with st.expander("📄 Payment breakdown", expanded=True):
