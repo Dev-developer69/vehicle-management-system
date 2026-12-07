@@ -43,6 +43,26 @@ def _db_retry(fn, *args, tries=3, **kwargs):
             time.sleep(0.5 * (attempt + 1))
 
 
+def _diesel_from_fills(df: pd.DataFrame, bus_number: str) -> pd.DataFrame:
+    """Records table ke 'Diesel' column ka source of truth = fuel_fills (Diesel View). vehicle_records.diesel me sync
+    kabhi miss ho sakta hai (jaise fill us date ka record banne se PEHLE add hua ho) — isliye jis date ka fill maujood hai
+    uska total yahin se aata hai; fill na ho to purani vehicle_records value waisi hi rehti hai.
+    df me 'Date' (YYYY-MM-DD string) aur 'Diesel' columns chahiye."""
+    if df is None or df.empty or "Diesel" not in df.columns:
+        return df
+    try:
+        ff = get_fuel_fills(bus_number, str(df["Date"].min()), str(df["Date"].max()))
+    except Exception:
+        return df
+    if ff is None or ff.empty:
+        return df
+    fsum = (pd.to_numeric(ff["Quantity"], errors="coerce").fillna(0)
+            .groupby(pd.to_datetime(ff["Date"]).dt.strftime("%Y-%m-%d")).sum())
+    df = df.copy()
+    df["Diesel"] = [fsum[d] if d in fsum.index else v for d, v in zip(df["Date"], df["Diesel"])]
+    return df
+
+
 def _bust_bus_cache(bus_number: str):
     """Diesel/CNG fill badalte hi is bus ke SAB cached views taaza karo — Vehicle Records ka Diesel column / Avg / fuel cards,
     View-only records, Bus Report (Single + All Buses). Pehle sirf Diesel View ka apna cache saaf hota tha, isliye baaki
@@ -1368,6 +1388,7 @@ def _view_only_records(bus_number: str):
     df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
     if "Diesel KM" not in df.columns:
         df["Diesel KM"] = 0
+    df = _diesel_from_fills(df, bus_number)
     df["Avg"] = [_avg_value(_d, _dk, _ak) for _d, _dk, _ak in zip(df["Diesel"], df["Diesel KM"], df["Actual KM"])]
     if "Remark" not in df.columns:
         df["Remark"] = ""
@@ -2011,6 +2032,7 @@ def _editable_grid_impl(bus_number: str):
         display_df["Date"]   = display_df["Date"].dt.strftime("%Y-%m-%d")
         if "Diesel KM" not in display_df.columns:
             display_df["Diesel KM"] = 0
+        display_df = _diesel_from_fills(display_df, bus_number)   # ✅ Diesel = fuel_fills se (sync miss ho to bhi sahi)
         # ✅ Avg: Diesel KM bhara ho to Diesel KM ÷ Diesel, warna Actual KM ÷ Diesel (combined groups neeche override)
         display_df["Avg"] = [
             _avg_value(_dsl, _dkm, _akm)
