@@ -43,6 +43,22 @@ def _db_retry(fn, *args, tries=3, **kwargs):
             time.sleep(0.5 * (attempt + 1))
 
 
+def _bust_bus_cache(bus_number: str):
+    """Diesel/CNG fill badalte hi is bus ke SAB cached views taaza karo — Vehicle Records ka Diesel column / Avg / fuel cards,
+    View-only records, Bus Report (Single + All Buses). Pehle sirf Diesel View ka apna cache saaf hota tha, isliye baaki
+    tabs purana diesel dikhate rahte the jab tak 'Load' na dabao."""
+    ss = st.session_state
+    for k in (f"fetched_{bus_number}", f"vo_fetched_{bus_number}", f"fills_df_{bus_number}"):
+        ss.pop(k, None)
+    for k in list(ss.keys()):
+        if not isinstance(k, str):
+            continue
+        if k.startswith("br_report_") and f"_{bus_number}_" in k:      # Bus Report (single bus) cache
+            ss.pop(k, None)
+        elif k.startswith("br_all") and not k.endswith("_saved") and isinstance(ss.get(k), dict):
+            ss[k].pop(bus_number, None)                                # All Buses: sirf is bus ki row dobara banegi
+
+
 # ──────────────────────────────────────────────
 # HELPER: Diesel vs CNG label (AT7389 is CNG)
 # ──────────────────────────────────────────────
@@ -1680,6 +1696,7 @@ def _editable_grid_impl(bus_number: str):
                     replace_fuel_fill_for_date(bus_number, item["date"], item["qty"], rate_data["rate"])
                 st.session_state.pop(diesel_confirm_key, None)
                 st.session_state.pop(diesel_pending_key, None)
+                _bust_bus_cache(bus_number)
                 st.success(f"✅ {fuel_label(bus_number)} data update ho gaya (purani saari entries replace ho gayi)!")
                 st.rerun()
         with dc2:
@@ -1689,6 +1706,7 @@ def _editable_grid_impl(bus_number: str):
                     save_fuel_fill(bus_number, item["date"], item["qty"], rate_data["rate"])
                 st.session_state.pop(diesel_confirm_key, None)
                 st.session_state.pop(diesel_pending_key, None)
+                _bust_bus_cache(bus_number)
                 st.success(f"✅ Naya {fuel_label(bus_number)} fill add ho gaya (purani entries wahi rahengi)!")
                 st.rerun()
         with dc3:
@@ -1716,6 +1734,7 @@ def _editable_grid_impl(bus_number: str):
         # 4. Explicitly 0 → all existing fills for that date are cleared
         # save_fuel_fill()/clear_fuel_fills_for_date()/replace_fuel_fill_for_date()
         # internally also sync that date's vehicle_records.diesel total. ──
+        _bust_bus_cache(bus_number)   # ✅ fills badalne wale hain — Records / Bus Report ka purana cache hatao
         new_fill_count      = 0
         cleared_date_count  = 0
         diesel_conflict_pending = []
@@ -3108,7 +3127,7 @@ def diesel_view(bus_number: str = ""):
             if save_qty and save_qty > 0:
                 save_fuel_fill(bus_number, str(fill_date), save_qty, fill_rate)
                 st.session_state[_rk_key] = _rk + 1   # inputs reset
-                st.session_state.pop(f"fills_df_{bus_number}", None)
+                _bust_bus_cache(bus_number)
                 st.success("✅ Entry added!")
                 st.rerun()
             elif fill_amount > 0:
@@ -3136,7 +3155,7 @@ def diesel_view(bus_number: str = ""):
             st.write(sorted(unmigrated_dates))
         if st.button(f"📦 Purana {fuel} data migrate karo ({len(unmigrated_dates)} din)", key=f"migrate_{bus_number}"):
             count = migrate_diesel_to_fuel_fills(bus_number)
-            st.session_state.pop(fetch_key, None)
+            _bust_bus_cache(bus_number)
             if count:
                 st.success(f"✅ {count} purani entries migrate ho gayi! Refresh ho raha hai...")
             else:
@@ -3172,7 +3191,7 @@ def diesel_view(bus_number: str = ""):
                 update_fuel_fill(bus_number, df.iloc[row_idx]["id"], changes)
                 changed = True
         if changed:
-            st.session_state.pop(fetch_key, None)
+            _bust_bus_cache(bus_number)
             st.session_state.pop(ed_key, None)
             st.rerun()
 
@@ -3189,7 +3208,7 @@ def diesel_view(bus_number: str = ""):
             if st.button("Delete this entry", key=f"del_fill_btn_{bus_number}"):
                 delete_fuel_fill(bus_number, options[selected_label])
                 st.success("✅ Entry delete ho gayi!")
-                st.session_state.pop(fetch_key, None)
+                _bust_bus_cache(bus_number)
                 st.session_state.pop(ed_key, None)
                 st.rerun()
         else:
