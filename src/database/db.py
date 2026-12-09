@@ -1,9 +1,47 @@
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
 from src.database.config import supabase, supabase_admin
+
+
+# ══════════════════════════════════════════════
+# vehicle_records SESSION CACHE
+# ══════════════════════════════════════════════
+
+_VR_TTL_SECONDS = 30   # same bus ka data itni der tak dobara DB se nahi mangta (write pe turant clear)
+
+
+def invalidate_vehicle_records() -> None:
+    """vehicle_records me koi bhi write hone ke baad call karo — is session ka cache saaf."""
+    st.session_state.pop("_vr_cache", None)
+
+
+def _invalidates_vr(fn):
+    """Decorator: function ke baad (error pe bhi) vehicle_records cache saaf."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        finally:
+            invalidate_vehicle_records()
+    return wrapper
+
+
+def get_vehicle_records(bus_number: str) -> pd.DataFrame:
+    """Per-session short TTL cache (st.cache_data nahi — wo users ke beech shared hota hai
+    aur RLS bypass kar deta). Har rerun pe poori table fetch hona band."""
+    cache = st.session_state.setdefault("_vr_cache", {})
+    hit = cache.get(bus_number)
+    if hit and (time.time() - hit[0]) < _VR_TTL_SECONDS:
+        return hit[1].copy()
+    df = _fetch_vehicle_records(bus_number)
+    cache[bus_number] = (time.time(), df)
+    return df.copy()
 
 
 # ══════════════════════════════════════════════
@@ -140,10 +178,12 @@ def delete_km_combine(bus_number: str, group_id) -> None:
     supabase_admin.table("vehicle_km_combines").delete().eq("bus_number", bus_number).eq("id", group_id).execute()
 
 
+@_invalidates_vr
 def delete_vehicle_record(bus_number: str, date_str: str) -> None:
     supabase.table("vehicle_records").delete().eq("bus_number", bus_number).eq("date", date_str).execute()
 
 
+@_invalidates_vr
 def save_vehicle_records(bus_number: str, df: pd.DataFrame, fields_to_update: list = None) -> None:
     """`fields_to_update` (optional): jab conflict-resolution me user sirf
     kuch specific fields hi update karna chahta hai (jaise 'Sirf Driver
@@ -220,7 +260,7 @@ def save_vehicle_records(bus_number: str, df: pd.DataFrame, fields_to_update: li
             supabase.table("vehicle_records").insert(new_data).execute()
 
 
-def get_vehicle_records(bus_number: str) -> pd.DataFrame:
+def _fetch_vehicle_records(bus_number: str) -> pd.DataFrame:
     res = supabase.table("vehicle_records").select("*").eq("bus_number", bus_number).order("date", desc=True).execute()
     cols = ["Date", "Status", "Driver Name", "Conductor Name", "Scheduled KM", "Actual KM",
             "Diesel", "Diesel KM", "Income", "Gross Income", "Remark", "Next"]
@@ -391,12 +431,14 @@ def save_diesel_row_rate(bus_number: str, row_date: str, rate: float) -> None:
 # FUEL FILLS (CNG/Diesel — multiple entries per date allowed)
 # ══════════════════════════════════════════════
 
+@_invalidates_vr
 def _sync_diesel_if_fills(bus_number: str, date_str: str) -> None:
     rows = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute().data or []
     if rows:
         total = sum(float(r["quantity"] or 0) for r in rows)
         supabase.table("vehicle_records").update({"diesel": total}).eq("bus_number", bus_number).eq("date", date_str).execute()
 
+@_invalidates_vr
 def _sync_vehicle_record_diesel(bus_number: str, date_str: str) -> None:
     """Us din ka fuel_fills total nikal ke vehicle_records.diesel (agar row exist kare) me sync karta hai."""
     fills = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute()
@@ -689,6 +731,7 @@ def get_drivers_for_buses(bus_numbers: list = None) -> list:
     return sorted(names)
 
 
+@_invalidates_vr
 def rename_driver(old_name: str, new_name: str) -> dict:
     """Ek driver ka naam saari tables (vehicle_records, salary, rate, license) me merge karta hai — typo/duplicate fix ke liye."""
     old_name, new_name = old_name.strip(), new_name.strip()
@@ -1201,5 +1244,3 @@ def save_ledger_manual(bus_number: str, entry_date, category: str, description: 
 
 def delete_ledger_manual(entry_id) -> None:
     supabase_admin.table("ledger_manual").delete().eq("id", entry_id).execute()
-
-
