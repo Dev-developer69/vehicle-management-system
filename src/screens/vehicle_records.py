@@ -674,13 +674,33 @@ def quick_overview(bus_list: list):
         st.session_state["ai_provider"] = provider
 
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+    _overview_tabs(
+        summary=summary,
+        df=df,
+        mileage_baseline=mileage_baseline,
+        bus_color_map=bus_color_map,
+        df_by_day=df_by_day,
+        df_all=df_all,
+        income_baseline=income_baseline,
+        period_label=period_label,
+        bus_list=bus_list,
+        cache_key=cache_key,
+    )
+
+
+@st.fragment
+def _overview_tabs(summary, df, mileage_baseline, bus_color_map, df_by_day, df_all, income_baseline, period_label, bus_list, cache_key):
+    _TAB_LABELS = [
         "📈 Daily KM Trend", "📊 Scheduled vs Actual", "🎯 KM Efficiency",
         "🥧 Driver Distribution", "👤 Driver Performance", "⛽ Diesel & Income",
         "🚨 Mileage Alert", "💰 Income per KM", "📋 Monthly Summary",
-    ])
+    ]
+    # Lazy tabs: sirf selected section render hota hai (st.tabs har rerun pe saare 9 charts banata tha)
+    _sel = st.segmented_control("Overview section", _TAB_LABELS, default=_TAB_LABELS[0],
+                                key="qo_tab", label_visibility="collapsed") or _TAB_LABELS[0]
 
-    with tab1:
+
+    if _sel == _TAB_LABELS[0]:
         # ✅ df_all use karo — isme On Leave dates bhi shamil hain (Actual KM=0
         # ke saath), taaki graph pe woh din poori tarah gayab hone ke bajaye
         # sahi se "0" pe dip dikhaye, na ki line interpolate ho ke smooth dikhe.
@@ -817,7 +837,7 @@ Every bullet must reference a specific number (cv_pct, zero_km_days, or the flee
 Keep each bullet to 1 line. Max 2 bullets per section.
 """)
 
-    with tab2:
+    if _sel == _TAB_LABELS[1]:
         fig = go.Figure()
         fig.add_trace(go.Bar(
             name="Scheduled KM", x=summary["Bus"].tolist(), y=summary["Scheduled_KM"],
@@ -867,7 +887,7 @@ Analyze schedule adherence and respond in this exact format:
 Every bullet must cite the Gap_Pct number and the fleet average, not just say 'meeting schedule'. Max 2 bullets per section.
 """)
 
-    with tab3:
+    if _sel == _TAB_LABELS[2]:
         eff_pivot = df.pivot_table(
             index="date", columns="bus_number",
             values="efficiency_pct", aggfunc="mean"
@@ -978,7 +998,7 @@ Analyze efficiency and respond in this exact format:
 Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bullets per section. Plain text only.
 """)
 
-    with tab4:
+    if _sel == _TAB_LABELS[3]:
         donut_cols = st.columns(len(bus_list))
         for i, bus in enumerate(bus_list):
             bus_df = df_by_day[df_by_day["bus_number"] == bus]
@@ -995,7 +1015,7 @@ Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bull
                 _render_chart(_plotly_dark(fig), key=f"qo_chart_donut_{bus}")
         st.caption("Har bus mein driver duty distribution")
 
-    with tab5:
+    if _sel == _TAB_LABELS[4]:
         driver_perf = (df_by_day.assign(driver_name=df_by_day["driver_name"].str.strip().str.lower())
             .groupby("driver_name")
             .agg(
@@ -1061,7 +1081,7 @@ Analyze driver performance and respond in this exact format:
 Every bullet must cite the deviation number, not just call someone 'top' or 'low'. Max 2 bullets per section. Mention driver names specifically.
 """)
 
-    with tab6:
+    if _sel == _TAB_LABELS[5]:
         has_diesel = summary["Diesel"].sum() > 0
         has_income = df["income"].sum() > 0
 
@@ -1205,7 +1225,7 @@ Analyze profitability and respond in this exact format:
 Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet average. Max 2 bullets per section.
 """)
 
-    with tab7:
+    if _sel == _TAB_LABELS[6]:
         alert_df = df[df["diesel"] > 0][
             ["date_str", "bus_number", "driver_name", "actual_km", "diesel_km", "diesel", "km_per_litre", "mileage_zscore", "alert_status"]
         ].rename(columns={
@@ -1354,7 +1374,7 @@ Analyze fuel alerts and respond in this exact format:
 Every bullet must cite alert_rate_pct or mileage_vs_fleet_avg, not just describe a bus as having issues. Max 2 bullets per section. Name specific buses and drivers.
 """)
 
-    with tab8:
+    if _sel == _TAB_LABELS[7]:
         # ✅ Combine-groups ko collapse karo — taaki income/km group ke TOTAL
         # income aur TOTAL actual_km se aaye, na ki kisi ek (raw, display-merge
         # se pehle waali) individual date se — jahan pura income ek date pe
@@ -1482,7 +1502,7 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
         else:
             st.caption("Koi income anomaly nahi mila is period me.")
 
-    with tab9:
+    if _sel == _TAB_LABELS[8]:
         total_payment  = summary["Payment"].sum()
         total_est_cost = summary["Est_Diesel_Cost"].sum()
         net_profit     = total_payment - total_est_cost
