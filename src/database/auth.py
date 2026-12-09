@@ -331,7 +331,7 @@ def perform_logout() -> None:
         pass
     for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client",
                 "_session_token", "_saved_refresh_token", "_role_checked_at", "_view_only_checked_at",
-                "_session_checked_at", "_auth_debug"]:
+                "_session_checked_at", "_auth_debug", "_access_buses", "_vr_cache"]:
         st.session_state.pop(key, None)
     st.session_state["_logged_out"] = True
     st.rerun()
@@ -375,8 +375,17 @@ def get_accessible_vehicles() -> list:
     role = get_current_role()
     if role in ("admin", "manager"):
         return ALL_VEHICLES
-    res = supabase.table("vehicle_access").select("bus_number").eq("user_id", user.id).execute()
-    return [r["bus_number"] for r in res.data] if res.data else []
+    # Per-session cache (role jaisa hi ROLE_CACHE_SECONDS) — routing/pages har rerun pe DB hit na karein
+    cached = st.session_state.get("_access_buses")
+    if cached is not None and cached[0] == user.id and (time.time() - cached[1]) < ROLE_CACHE_SECONDS:
+        return list(cached[2])
+    try:
+        res = supabase.table("vehicle_access").select("bus_number").eq("user_id", user.id).execute()
+    except Exception:
+        return list(cached[2]) if cached and cached[0] == user.id else []   # DB error: purana access, naya nahi
+    buses = [r["bus_number"] for r in res.data] if res.data else []
+    st.session_state["_access_buses"] = (user.id, time.time(), buses)
+    return list(buses)
 
 
 def is_admin_or_manager() -> bool:
