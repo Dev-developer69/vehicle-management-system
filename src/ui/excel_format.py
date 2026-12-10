@@ -82,8 +82,7 @@ def _bust_bus_cache(bus_number: str):
 # ──────────────────────────────────────────────
 # HELPER: Diesel vs CNG label (AT7389 is CNG)
 # ──────────────────────────────────────────────
-def fuel_label(bus_number: str) -> str:
-    return "CNG" if bus_number == "AT7389" else "Diesel"
+from src.config.vehicles import fuel_label, lf_663_buses  # noqa: E402  (registry se)
 
 
 def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
@@ -112,7 +111,7 @@ def _guard_bus(bus_number: str = "", finance: bool = False) -> bool:
 # ──────────────────────────────────────────────
 LF_DIVISOR = 0.676
 LF_DIVISOR_CNG = 0.663
-LF_663_BUSES = {"AT7389", "7389"}   # ✅ jin buses ka statement 0.663 divisor use karta hai — naya bus ho to yahan add karo
+LF_663_BUSES = lf_663_buses()   # ✅ src/config/vehicles.py me "lf_663": True wali buses
 LF_CAP_PCT = 75
 LF_EXCESS_SHARE = 0.0
 
@@ -2836,6 +2835,7 @@ def _editable_grid_impl(bus_number: str):
 # ──────────────────────────────────────────────
 # 2. DRIVER SALARY
 # ──────────────────────────────────────────────
+@st.fragment   # section ke andar ka click sirf isi section ko rerun karta hai (poora page nahi)
 def driver_salary(bus_number: str = ""):
     if not _guard_bus(bus_number, finance=True):
         return
@@ -2945,6 +2945,7 @@ def driver_salary(bus_number: str = ""):
 # ──────────────────────────────────────────────
 # 3. VEHICLE EXPENSES
 # ──────────────────────────────────────────────
+@st.fragment   # section ke andar ka click sirf isi section ko rerun karta hai (poora page nahi)
 def expenses(bus_number: str = ""):
     if not _guard_bus(bus_number, finance=True):
         return
@@ -3064,6 +3065,7 @@ def expenses(bus_number: str = ""):
 # ──────────────────────────────────────────────
 # 4. DIESEL / CNG VIEW — multiple fills per date allowed
 # ──────────────────────────────────────────────
+@st.fragment   # section ke andar ka click sirf isi section ko rerun karta hai (poora page nahi)
 def diesel_view(bus_number: str = ""):
     if not _guard_bus(bus_number):
         return
