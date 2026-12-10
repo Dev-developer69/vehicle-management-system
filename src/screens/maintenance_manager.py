@@ -11,7 +11,9 @@ from src.database.db import (
 from src.ml.maintenance_predictor import predict_service_due
 from src.database.auth import get_accessible_vehicles, is_admin_or_manager
 
-BUS_NUMBERS = ["0303", "2350", "7389", "3131", "AT7389"]
+from src.config.vehicles import all_buses
+
+BUS_NUMBERS = all_buses()
 
 
 def _compute_row_km(bus_number: str, service_type: str, record_date, is_latest: bool):
