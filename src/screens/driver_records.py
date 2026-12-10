@@ -567,7 +567,7 @@ def add_driver_salary_view():
                     "Transaction": transaction.lower(),
                 }])
                 save_driver_salary(df, bus_number=bus_number)
-                st.success(f"₹{amount:,.2f} {driver_name} ko diya gaya — record ho gaya.")
+                st.toast(f"₹{amount:,.2f} {driver_name} ko diya gaya — record ho gaya.")
                 st.rerun()
 
 
@@ -649,7 +649,7 @@ def driver_report_view():
         phone = st.text_input("Phone (optional)", value=lic.get("phone", ""), key="dr_lic_phone")
     if st.button("💾 Save License Info", key="dr_save_lic"):
         save_driver_license(driver_name, lic_num, lic_validity, phone)
-        st.success("✅ License info saved!")
+        st.toast("✅ License info saved!")
         st.rerun()
 
     if lic["license_validity"]:
@@ -719,5 +719,3 @@ def driver_report_view():
                 st.rerun()
             else:
                 st.warning("⚠️ Naya naam khaali ya same nahi hona chahiye.")
-
-
