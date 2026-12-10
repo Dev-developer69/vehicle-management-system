@@ -57,7 +57,11 @@ _COMMON = """
 [data-testid="stMarkdownContainer"], [data-testid="stMarkdownContainer"] div,
 [data-testid="stMetricValue"], [data-testid="stMetricValue"] div { color: var(--fg); }
 h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; font-weight: 500 !important; letter-spacing: -.01em; }
-#MainMenu, header, footer, [data-testid="stDecoration"] { display: none !important; }
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stAppDeployButton"] { display: none !important; }
+/* header ko hide NAHI karte — sidebar ka open/close toggle isi ke andar hota hai */
+header[data-testid="stHeader"] { background: transparent !important; box-shadow: none !important; }
+[data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"], [data-testid="stExpandSidebarButton"] {
+    display: flex !important; visibility: visible !important; z-index: 999991 !important; }
 .block-container { max-width: 1150px; padding: 2.6rem 1.5rem 3rem !important; }
 [data-testid="stHorizontalBlock"], [data-testid="stVerticalBlock"] { gap: 12px !important; }
 
@@ -143,6 +147,16 @@ input, textarea, div[data-baseweb="select"] div { color: var(--fg) !important; }
 .stTabs [data-baseweb="tab"] { color: var(--muted); }
 .stTabs [aria-selected="true"] { background: var(--tab-on); border-radius: 999px; color: var(--fg) !important; }
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+/* ---- mobile ---- */
+@media (max-width: 768px) {
+  .block-container { padding: 1.2rem .75rem 2.5rem !important; max-width: 100% !important; }
+  button[kind="primary"], button[kind="secondary"], button[kind="tertiary"] { min-height: 44px; }
+  h1 { font-size: 1.6rem !important; } h2 { font-size: 1.35rem !important; } h3 { font-size: 1.15rem !important; }
+  [data-testid="stDataFrame"], [data-testid="stPlotlyChart"], .stTabs [data-baseweb="tab-list"] { overflow-x: auto; }
+  .st-key-theme_toggle { top: 4px !important; right: 8px !important; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
 """
 
 
