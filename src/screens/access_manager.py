@@ -14,8 +14,11 @@ def _get_all_users():
     return res.data or []
 
 
+from src.config.vehicles import all_buses
+
+
 def _get_all_vehicles():
-    return ["7389", "2350", "0303", "3131", "AT7389"]
+    return all_buses()
 
 
 def _get_user_vehicles(user_id: str):
