@@ -8,19 +8,41 @@ from src.database.config import supabase, supabase_admin
 
 
 # ══════════════════════════════════════════════
-# vehicle_records SESSION CACHE
+# PER-SESSION READ CACHE (vehicle_records / fuel_fills / expenses / salary)
 # ══════════════════════════════════════════════
+# st.cache_data nahi — wo users ke beech shared hota hai aur RLS bypass kar deta.
+# Yahan cache sirf is browser-session ka hai; write hote hi poora saaf, warna TTL ke baad expire.
 
-_VR_TTL_SECONDS = 30   # same bus ka data itni der tak dobara DB se nahi mangta (write pe turant clear)
-
-
-def invalidate_vehicle_records() -> None:
-    """vehicle_records me koi bhi write hone ke baad call karo — is session ka cache saaf."""
-    st.session_state.pop("_vr_cache", None)
+_READ_TTL_SECONDS = 30
 
 
-def _invalidates_vr(fn):
-    """Decorator: function ke baad (error pe bhi) vehicle_records cache saaf."""
+def invalidate_reads() -> None:
+    """Koi bhi write hone ke baad call karo — is session ka read-cache saaf."""
+    st.session_state.pop("_db_cache", None)
+
+
+invalidate_vehicle_records = invalidate_reads   # purana naam (compat)
+
+
+def _session_cached(fn):
+    """Reader decorator: same args pe TTL ke andar DB dobara nahi jaata; df ki copy lautata hai."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        cache = st.session_state.setdefault("_db_cache", {})
+        key = (fn.__name__, repr(a), repr(sorted(kw.items())))
+        hit = cache.get(key)
+        if hit and (time.time() - hit[0]) < _READ_TTL_SECONDS:
+            return hit[1].copy()
+        out = fn(*a, **kw)
+        cache[key] = (time.time(), out)
+        return out.copy()
+    return wrapper
+
+
+def _invalidates_reads(fn):
+    """Writer decorator: function ke baad (error pe bhi) read-cache saaf."""
     import functools
 
     @functools.wraps(fn)
@@ -28,20 +50,8 @@ def _invalidates_vr(fn):
         try:
             return fn(*a, **kw)
         finally:
-            invalidate_vehicle_records()
+            invalidate_reads()
     return wrapper
-
-
-def get_vehicle_records(bus_number: str) -> pd.DataFrame:
-    """Per-session short TTL cache (st.cache_data nahi — wo users ke beech shared hota hai
-    aur RLS bypass kar deta). Har rerun pe poori table fetch hona band."""
-    cache = st.session_state.setdefault("_vr_cache", {})
-    hit = cache.get(bus_number)
-    if hit and (time.time() - hit[0]) < _VR_TTL_SECONDS:
-        return hit[1].copy()
-    df = _fetch_vehicle_records(bus_number)
-    cache[bus_number] = (time.time(), df)
-    return df.copy()
 
 
 # ══════════════════════════════════════════════
@@ -178,12 +188,12 @@ def delete_km_combine(bus_number: str, group_id) -> None:
     supabase_admin.table("vehicle_km_combines").delete().eq("bus_number", bus_number).eq("id", group_id).execute()
 
 
-@_invalidates_vr
+@_invalidates_reads
 def delete_vehicle_record(bus_number: str, date_str: str) -> None:
     supabase.table("vehicle_records").delete().eq("bus_number", bus_number).eq("date", date_str).execute()
 
 
-@_invalidates_vr
+@_invalidates_reads
 def save_vehicle_records(bus_number: str, df: pd.DataFrame, fields_to_update: list = None) -> None:
     """`fields_to_update` (optional): jab conflict-resolution me user sirf
     kuch specific fields hi update karna chahta hai (jaise 'Sirf Driver
@@ -260,7 +270,8 @@ def save_vehicle_records(bus_number: str, df: pd.DataFrame, fields_to_update: li
             supabase.table("vehicle_records").insert(new_data).execute()
 
 
-def _fetch_vehicle_records(bus_number: str) -> pd.DataFrame:
+@_session_cached
+def get_vehicle_records(bus_number: str) -> pd.DataFrame:
     res = supabase.table("vehicle_records").select("*").eq("bus_number", bus_number).order("date", desc=True).execute()
     cols = ["Date", "Status", "Driver Name", "Conductor Name", "Scheduled KM", "Actual KM",
             "Diesel", "Diesel KM", "Income", "Gross Income", "Remark", "Next"]
@@ -431,14 +442,14 @@ def save_diesel_row_rate(bus_number: str, row_date: str, rate: float) -> None:
 # FUEL FILLS (CNG/Diesel — multiple entries per date allowed)
 # ══════════════════════════════════════════════
 
-@_invalidates_vr
+@_invalidates_reads
 def _sync_diesel_if_fills(bus_number: str, date_str: str) -> None:
     rows = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute().data or []
     if rows:
         total = sum(float(r["quantity"] or 0) for r in rows)
         supabase.table("vehicle_records").update({"diesel": total}).eq("bus_number", bus_number).eq("date", date_str).execute()
 
-@_invalidates_vr
+@_invalidates_reads
 def _sync_vehicle_record_diesel(bus_number: str, date_str: str) -> None:
     """Us din ka fuel_fills total nikal ke vehicle_records.diesel (agar row exist kare) me sync karta hai."""
     fills = supabase.table("fuel_fills").select("quantity").eq("bus_number", bus_number).eq("date", date_str).execute()
@@ -448,6 +459,7 @@ def _sync_vehicle_record_diesel(bus_number: str, date_str: str) -> None:
         supabase.table("vehicle_records").update({"diesel": total_qty}).eq("bus_number", bus_number).eq("date", date_str).execute()
 
 
+@_invalidates_reads
 def save_fuel_fill(bus_number: str, fill_date: str, quantity: float, rate: float) -> None:
     """Naya fill insert (same date pe dobara call = alag row, overwrite nahi)."""
     supabase.table("fuel_fills").insert(
@@ -455,6 +467,7 @@ def save_fuel_fill(bus_number: str, fill_date: str, quantity: float, rate: float
     _sync_vehicle_record_diesel(bus_number, fill_date)
 
 
+@_session_cached
 def get_fuel_fills(bus_number: str, from_date: str, to_date: str) -> pd.DataFrame:
     res = supabase.table("fuel_fills").select("*").eq("bus_number", bus_number) \
         .gte("date", from_date).lte("date", to_date).order("date").order("created_at").execute()
@@ -462,6 +475,7 @@ def get_fuel_fills(bus_number: str, from_date: str, to_date: str) -> pd.DataFram
                   ["id", "Date", "Quantity", "Rate", "Amount"])
 
 
+@_invalidates_reads
 def update_fuel_fill(bus_number: str, fill_id, updates: dict) -> None:
     existing = supabase.table("fuel_fills").select("date").eq("id", fill_id).execute()
     old_date = existing.data[0]["date"] if existing.data else None
@@ -476,6 +490,7 @@ def update_fuel_fill(bus_number: str, fill_id, updates: dict) -> None:
         _sync_vehicle_record_diesel(bus_number, new_date)
 
 
+@_invalidates_reads
 def delete_fuel_fill(bus_number: str, fill_id) -> None:
     existing = supabase.table("fuel_fills").select("date").eq("id", fill_id).execute()
     fill_date = existing.data[0]["date"] if existing.data else None
@@ -549,6 +564,7 @@ def migrate_diesel_to_fuel_fills(bus_number: str) -> int:
 # DRIVER SALARY
 # ══════════════════════════════════════════════
 
+@_invalidates_reads
 def save_driver_salary(df: pd.DataFrame, bus_number: str = "") -> None:
     user = st.session_state.get("user")
     updated_by = user.email if user else "unknown"
@@ -574,6 +590,7 @@ def save_driver_salary(df: pd.DataFrame, bus_number: str = "") -> None:
         st.error("⚠️ Save failed — error logged.")
 
 
+@_session_cached
 def get_driver_salary(bus_number: str = "") -> pd.DataFrame:
     query = supabase.table("driver_salary").select("*").order("date", desc=True)
     if bus_number:
@@ -731,7 +748,7 @@ def get_drivers_for_buses(bus_numbers: list = None) -> list:
     return sorted(names)
 
 
-@_invalidates_vr
+@_invalidates_reads
 def rename_driver(old_name: str, new_name: str) -> dict:
     """Ek driver ka naam saari tables (vehicle_records, salary, rate, license) me merge karta hai — typo/duplicate fix ke liye."""
     old_name, new_name = old_name.strip(), new_name.strip()
@@ -905,6 +922,7 @@ def get_driver_report(driver_name: str, from_date: str, to_date: str) -> dict:
 # VEHICLE EXPENSES
 # ══════════════════════════════════════════════
 
+@_invalidates_reads
 def save_vehicle_expenses(bus_number: str, df: pd.DataFrame) -> None:
     records = [{
         "bus_number": bus_number, "date": str(row["Date"]), "category": row["Category"].strip(),
@@ -913,17 +931,20 @@ def save_vehicle_expenses(bus_number: str, df: pd.DataFrame) -> None:
     supabase.table("vehicle_expenses").insert(records).execute()
 
 
+@_session_cached
 def get_vehicle_expenses(bus_number: str) -> pd.DataFrame:
     res = supabase.table("vehicle_expenses").select("*").eq("bus_number", bus_number).order("date", desc=True).execute()
     return _to_df(res.data or [], {"date": "Date", "category": "Category", "amount": "Amount", "description": "Description"},
                   ["id", "Date", "Category", "Amount", "Description"])
 
 
+@_invalidates_reads
 def update_vehicle_expense(expense_id: str, updates: dict) -> None:
     rename = {"Date": "date", "Category": "category", "Amount": "amount", "Description": "description"}
     supabase.table("vehicle_expenses").update({rename.get(k, k): v for k, v in updates.items()}).eq("id", expense_id).execute()
 
 
+@_invalidates_reads
 def delete_vehicle_expense(expense_id: str) -> None:
     supabase.table("vehicle_expenses").delete().eq("id", expense_id).execute()
 
@@ -938,11 +959,13 @@ def log_error(function_name: str, error_message: str, bus_number: str = "", extr
         pass
 
 
+@_invalidates_reads
 def update_driver_salary(record_id: str, updates: dict) -> None:
     rename = {"Date": "date", "Driver Name": "driver_name", "Salary": "salary", "Transaction": "transaction"}
     supabase.table("driver_salary").update({rename.get(k, k): v for k, v in updates.items()}).eq("id", record_id).execute()
 
 
+@_invalidates_reads
 def delete_driver_salary(record_id: str) -> None:
     supabase.table("driver_salary").delete().eq("id", record_id).execute()
 
@@ -1162,6 +1185,7 @@ def get_dated_diesel_records_raw(bus_numbers: list) -> list:
 
 
 
+@_session_cached
 def get_all_fuel_fills(bus_number: str) -> pd.DataFrame:
     """Saari (ever, date-range-limited nahi) fuel_fills entries — interval-
     mileage computation ke liye poori history chahiye hoti hai, kyunki
