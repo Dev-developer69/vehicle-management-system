@@ -1,5 +1,6 @@
 import pandas as pd
 import streamlit as st
+from src.ui.confirm import confirm_button
 from datetime import date
 
 from src.database.auth import get_accessible_vehicles, get_current_role
@@ -168,7 +169,7 @@ def bus_ledger_view():
                 lbl = {r["id"]: f"{r['entry_date']} · {r['category']} · ₹{(r['income'] or r['expense']):,.0f}"
                        for r in man.to_dict("records")}
                 pick = st.selectbox("Entry", list(lbl), format_func=lbl.get, key="bl_pick")
-                if st.button("Delete", key="bl_del"):
+                if confirm_button("Delete", key="bl_del"):
                     delete_ledger_manual(pick)
                     st.session_state.pop(key, None)
                     st.rerun()
