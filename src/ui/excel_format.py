@@ -1406,6 +1406,40 @@ def _view_only_records(bus_number: str):
 # ──────────────────────────────────────────────
 # 1. VEHICLE RECORDS
 # ──────────────────────────────────────────────
+def _is_mobile_client() -> bool:
+    """User-Agent se phone detect (Streamlit server-side) — phone pe entry Form default, desktop pe Grid."""
+    try:
+        ua = (st.context.headers.get("User-Agent") or "").lower()
+    except Exception:
+        return False
+    return any(k in ua for k in ("mobile", "android", "iphone", "ipod"))
+
+
+def _entry_form_df(bus_number, cols, rk, scheduled_km, driver_options, driver_new):
+    """Ek record ke liye vertical form (har field ek ke neeche ek). Grid wale edited_df jaisa 1-row DataFrame lautata hai,
+    isliye neeche ka poora Save / conflict / diesel pipeline waisa hi chalta hai."""
+    fuel = fuel_label(bus_number)
+    k = lambda n: f"ef_{n}_{bus_number}_{rk}"
+    f_date   = st.date_input("Date", value=date.today(), key=k("date"))
+    f_status = st.selectbox("Status", ["Present", "On Leave"], key=k("status"))
+    f_drv    = st.selectbox("Driver Name", driver_options, index=None, placeholder="Driver chuno", key=k("drv"))
+    driver   = f_drv
+    if f_drv == driver_new:
+        driver = (st.text_input("New driver name", key=k("newdrv")) or "").strip() or None
+    f_cond   = (st.text_input("Conductor Name", key=k("cond")) or "").strip() or None
+    f_sched  = st.number_input("Scheduled KM", min_value=0, value=int(scheduled_km or 0), step=1, key=k("sched"))
+    f_actual = st.number_input("Actual KM", min_value=0, value=int(scheduled_km or 0), step=1, key=k("actual"))
+    f_diesel = st.number_input(f"{fuel} (naya fill, L/kg)", min_value=0.0, value=None, step=0.01, format="%.2f", key=k("diesel"))
+    f_dkm    = st.number_input(f"{fuel} KM", min_value=0, value=None, step=1, key=k("dkm"))
+    f_income = st.number_input("Income", min_value=0, value=None, step=100, key=k("income"))
+    f_remark = st.text_input("Remark", key=k("remark"))
+    f_next   = st.checkbox("Next", value=False, key=k("next"))
+    row = {"Date": f_date, "Status": f_status, "Driver Name": driver, "Conductor Name": f_cond,
+           "Scheduled KM": f_sched, "Actual KM": f_actual, "Diesel": f_diesel, "Diesel KM": f_dkm,
+           "Income": f_income, "Remark": f_remark or "", "Next": f_next}
+    return pd.DataFrame([row], columns=cols)
+
+
 def editable_grid(bus_number: str):
     # ✅ is bus ka LF divisor session me rakho (table/merged groups/TOTAL/PDF ka _load_factor yahi padhta hai);
     # grid se nikalte hi default par reset, taaki dusre pages ko is bus ka divisor na lage.
@@ -1624,29 +1658,42 @@ def _editable_grid_impl(bus_number: str):
         f"Yes Update (purana replace), Add Diesel (naya add), Cancel. **Explicitly '0'** "
         f"bharoge to us date ki saari existing fills clear ho jaayengi."
     )
-    st.data_editor(
-        st.session_state[key],
-        num_rows="dynamic",
-        width='stretch',
-        hide_index=True,
-        key=ed_key,
-        column_config={
-            "Date":           st.column_config.DateColumn("Date", default=date.today()),
-            "Status":         st.column_config.SelectboxColumn("Status", options=["Present", "On Leave"], default="Present"),
-            "Driver Name":    st.column_config.SelectboxColumn("Driver Name", options=driver_options),  # dropdown + "Add New Driver" option
-            "Conductor Name": st.column_config.TextColumn("Conductor Name"),
-            "Scheduled KM":   st.column_config.NumberColumn("Scheduled KM", min_value=0, default=scheduled_km),
-            "Actual KM":      st.column_config.NumberColumn("Actual KM", min_value=0, default=scheduled_km),
-            "Diesel":         st.column_config.NumberColumn(f"{fuel_label(bus_number)} (naya fill)", min_value=0.0, step=0.01, format="%.2f"),
-            "Diesel KM":      st.column_config.NumberColumn(f"{fuel_label(bus_number)} KM", min_value=0),
-            "Income":         st.column_config.NumberColumn("Income", min_value=0),
-            "Remark":         st.column_config.TextColumn("Remark"),
-            "Next":           st.column_config.CheckboxColumn("Next", default=False),
-        },
-    )
+    # ── Entry mode: phone pe Form (vertical), desktop pe Grid (table). User badal bhi sakta hai ──
+    mode_key = f"entry_mode_{bus_number}"
+    if mode_key not in st.session_state:
+        st.session_state[mode_key] = "📱 Form" if _is_mobile_client() else "🧮 Grid"
+    st.radio("Entry mode", ["📱 Form", "🧮 Grid"], key=mode_key, horizontal=True,
+             help="Form: ek field ke neeche ek (phone ke liye). Grid: table jaisa (desktop ke liye).")
+    form_mode = st.session_state[mode_key] == "📱 Form"
 
-    editor_state  = st.session_state.get(ed_key, {})
-    edited_df     = _apply_editor_state(st.session_state[key], editor_state)
+    if not form_mode:
+        st.data_editor(
+            st.session_state[key],
+            num_rows="dynamic",
+            width='stretch',
+            hide_index=True,
+            key=ed_key,
+            column_config={
+                "Date":           st.column_config.DateColumn("Date", default=date.today()),
+                "Status":         st.column_config.SelectboxColumn("Status", options=["Present", "On Leave"], default="Present"),
+                "Driver Name":    st.column_config.SelectboxColumn("Driver Name", options=driver_options),  # dropdown + "Add New Driver" option
+                "Conductor Name": st.column_config.TextColumn("Conductor Name"),
+                "Scheduled KM":   st.column_config.NumberColumn("Scheduled KM", min_value=0, default=scheduled_km),
+                "Actual KM":      st.column_config.NumberColumn("Actual KM", min_value=0, default=scheduled_km),
+                "Diesel":         st.column_config.NumberColumn(f"{fuel_label(bus_number)} (naya fill)", min_value=0.0, step=0.01, format="%.2f"),
+                "Diesel KM":      st.column_config.NumberColumn(f"{fuel_label(bus_number)} KM", min_value=0),
+                "Income":         st.column_config.NumberColumn("Income", min_value=0),
+                "Remark":         st.column_config.TextColumn("Remark"),
+                "Next":           st.column_config.CheckboxColumn("Next", default=False),
+            },
+        )
+
+    if form_mode:
+        edited_df = _entry_form_df(bus_number, list(st.session_state[key].columns),
+                                   st.session_state[reset_key], scheduled_km, driver_options, DRIVER_NEW)
+    else:
+        editor_state = st.session_state.get(ed_key, {})
+        edited_df    = _apply_editor_state(st.session_state[key], editor_state)
     on_leave_mask = edited_df["Status"] == "On Leave"
     edited_df.loc[on_leave_mask, ["Scheduled KM", "Actual KM", "Income"]] = 0
 
@@ -1734,7 +1781,7 @@ def _editable_grid_impl(bus_number: str):
             if st.button("❌ Cancel", key=f"diesel_cancel_{bus_number}", width='stretch'):
                 st.session_state.pop(diesel_confirm_key, None)
                 st.session_state.pop(diesel_pending_key, None)
-                st.info(f"{fuel_label(bus_number)} change cancel ho gaya.")
+                st.toast(f"{fuel_label(bus_number)} change cancel ho gaya.")
                 st.rerun()
 
     driver_clash_confirm_key = f"driver_clash_confirm_{bus_number}"
@@ -1839,9 +1886,9 @@ def _editable_grid_impl(bus_number: str):
             if cleared_date_count:
                 msg_parts.append(f"{cleared_date_count} date(s) {fuel_label(bus_number)} entries cleared")
             if msg_parts:
-                st.success("✅ " + ", ".join(msg_parts) + ".")
+                st.toast("✅ " + ", ".join(msg_parts) + ".")
             if diesel_conflict_pending:
-                st.info(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
+                st.toast(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
             st.session_state.pop(fetch_key, None)
             st.rerun()
         else:
@@ -1850,9 +1897,9 @@ def _editable_grid_impl(bus_number: str):
                 msg_parts.append(f"({new_fill_count} new {fuel_label(bus_number)} fill also added)")
             if cleared_date_count:
                 msg_parts.append(f"({cleared_date_count} date(s) {fuel_label(bus_number)} entries cleared)")
-            st.success(" ".join(msg_parts))
+            st.toast(" ".join(msg_parts))
             if diesel_conflict_pending:
-                st.info(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
+                st.toast(f"ℹ️ {len(diesel_conflict_pending)} date(s) need {fuel_label(bus_number)} confirmation — see below.")
             st.session_state[reset_key] += 1
             st.session_state.pop(key, None)
             st.session_state.pop(ed_key, None)
@@ -1884,7 +1931,7 @@ def _editable_grid_impl(bus_number: str):
             if st.button("❌ Cancel", key=f"clash_cancel_{bus_number}", width='stretch'):
                 for k in [driver_clash_confirm_key, driver_clash_pending_key, f"{driver_clash_pending_key}_clashes"]:
                     st.session_state.pop(k, None)
-                st.info("Save cancelled.")
+                st.toast("Save cancelled.")
                 st.rerun()
     elif st.session_state.get(confirm_key):
         conflict_df = st.session_state.get(pending_key)
@@ -1935,7 +1982,7 @@ def _editable_grid_impl(bus_number: str):
             with cols[i]:
                 if st.button(label, key=btn_key, width='stretch'):
                     save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
-                    st.success(success_msg)
+                    st.toast(success_msg)
                     st.session_state[reset_key] += 1
                     for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
                         st.session_state.pop(k, None)
@@ -1943,7 +1990,7 @@ def _editable_grid_impl(bus_number: str):
         with cols[len(btn_specs)]:
             if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
                 save_vehicle_records(bus_number, conflict_df)
-                st.success("✅ Saari fields update ho gayi!")
+                st.toast("✅ Saari fields update ho gayi!")
                 st.session_state[reset_key] += 1
                 for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
                     st.session_state.pop(k, None)
@@ -1995,7 +2042,7 @@ def _editable_grid_impl(bus_number: str):
                 st.warning("⚠️ Pehle ek date chuno.")
             else:
                 delete_vehicle_record(bus_number, str(del_date))
-                st.success(f"✅ Deleted record for {del_date}")
+                st.toast(f"✅ Deleted record for {del_date}")
                 st.session_state.pop(fetch_key, None)
                 st.rerun()
 
@@ -2879,7 +2926,7 @@ def driver_salary(bus_number: str = ""):
             st.warning("⚠️ No valid rows to save.")
             return
         save_driver_salary(cleaned_df, bus_number=bus_number)
-        st.success("✅ Saved!")
+        st.toast("✅ Saved!")
         st.session_state.pop(key, None)
         st.session_state.pop(ed_key, None)  
         st.session_state.pop(fetch_key, None)
@@ -2933,7 +2980,7 @@ def driver_salary(bus_number: str = ""):
                 update_driver_salary(disp.iloc[row_idx]["id"], changes)
             for row_idx in sorted(sal_state.get("deleted_rows", []), reverse=True):
                 delete_driver_salary(disp.iloc[row_idx]["id"])
-            st.success("✅ Updated!")
+            st.toast("✅ Updated!")
             st.session_state.pop(fetch_key, None)
             st.rerun()
 
@@ -2989,7 +3036,7 @@ def expenses(bus_number: str = ""):
             st.warning("⚠️ No valid rows to save.")
             return
         save_vehicle_expenses(bus_number, cleaned_df)
-        st.success("✅ Saved!")
+        st.toast("✅ Saved!")
         st.session_state.pop(key, None)
         st.session_state.pop(ed_key, None)  
         st.session_state.pop(fetch_key, None)
@@ -3041,7 +3088,7 @@ def expenses(bus_number: str = ""):
                 update_vehicle_expense(display_exp.iloc[row_idx]["id"], changes)
             for row_idx in sorted(exp_state.get("deleted_rows", []), reverse=True):
                 delete_vehicle_expense(display_exp.iloc[row_idx]["id"])
-            st.success("✅ Updated!")
+            st.toast("✅ Updated!")
             st.session_state.pop(fetch_key, None)
             st.rerun()
 
@@ -3232,7 +3279,7 @@ def diesel_view(bus_number: str = ""):
             selected_label = st.selectbox("Entry chuno", options=list(options.keys()), key=f"del_fill_select_{bus_number}")
             if confirm_button("Delete this entry", key=f"del_fill_btn_{bus_number}"):
                 delete_fuel_fill(bus_number, options[selected_label])
-                st.success("✅ Entry delete ho gayi!")
+                st.toast("✅ Entry delete ho gayi!")
                 _bust_bus_cache(bus_number)
                 st.session_state.pop(ed_key, None)
                 st.rerun()
