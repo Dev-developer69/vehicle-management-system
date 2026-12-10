@@ -231,7 +231,7 @@ def render():
             try:
                 save_loss_reasons(to_save, email)
                 _build.clear()
-                st.success(f"{len(to_save)} entries save ho gayi.")
+                st.toast(f"{len(to_save)} entries save ho gayi.")
                 st.rerun()
             except Exception as e:
                 st.error(f"Save failed: {e}")
