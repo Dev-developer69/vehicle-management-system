@@ -272,7 +272,7 @@ def access_manager_page():
                 try:
                     uid = _add_user(new_email.strip(), new_pass, new_role)
                     _audit("create_user", new_email.strip(), {"role": new_role})
-                    st.success(f"✅ User `{new_email}` created as `{new_role}`!")
+                    st.toast(f"✅ User `{new_email}` created as `{new_role}`!")
                     st.rerun()
                 except Exception as e:
                     st.error(f"❌ Error: {e}")
@@ -417,5 +417,5 @@ def access_manager_page():
                         _audit("access_update", u["email"], {
                             "vehicles": sorted(to_grant), "view_only": vo, "products": pa, "maintenance": ma, "bus_report": ba,
                         })
-                        st.success("✅ Access updated! (User ko naya access ~1 min me ya refresh/dobara login par milega)")
+                        st.toast("✅ Access updated! (User ko naya access ~1 min me ya refresh/dobara login par milega)")
                         st.rerun()
