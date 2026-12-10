@@ -15,7 +15,8 @@ from src.screens.profit_per_bus import (
     _load_rules, _rule_for, _split_expenses, _FREQ_UI, _UI_TO_FREQ,
 )
 
-ALL_BUSES = [("3131", "3131_E"), ("0303", "0303_E"), ("7389", "7389_E"), ("2350", "2350_E"), ("AT7389", "AT7389_E")]
+from src.config.vehicles import all_buses, expense_state, fuel_label as _fuel_label
+ALL_BUSES = [(b, expense_state(b)) for b in all_buses()]
 _FUEL_CATS = {"fuel", "diesel", "cng"}
 
 
@@ -156,7 +157,7 @@ def _show_bus_detail(bus: str, start, end, month: int, period: str, distribute: 
         </div>
     """, unsafe_allow_html=True)
 
-    fuel = "CNG" if bus == "AT7389" else "Diesel"
+    fuel = _fuel_label(bus)
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("🧾 Vehicle Exp",  f"₹{vehicle_exp_total:,.0f}")
     c2.metric(f"⛽ {fuel}",       f"₹{diesel_cost:,.0f}")
@@ -304,7 +305,7 @@ def expenses():
         d = bus_data[bus]
         with card_cols[i]:
             is_open = st.session_state.get("open_bus_detail") == bus
-            fuel = "CNG" if bus == "AT7389" else "Diesel"
+            fuel = _fuel_label(bus)
 
             # Card HTML
             border = "2px solid #7B8CFF" if is_open else "1px solid #2D2D5E"
