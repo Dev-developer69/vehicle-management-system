@@ -54,6 +54,17 @@ def _invalidates_reads(fn):
     return wrapper
 
 
+@_session_cached
+def get_recent_entry_dates(bus_numbers: tuple, since: str) -> pd.DataFrame:
+    """Home dashboard: given buses ki `since` ke baad ki entry dates — ek hi query (bus_number, date)."""
+    cols = ["bus_number", "date"]
+    if not bus_numbers:
+        return pd.DataFrame(columns=cols)
+    res = supabase.table("vehicle_records").select("bus_number, date") \
+        .in_("bus_number", list(bus_numbers)).gte("date", since).execute()
+    return pd.DataFrame(res.data or [], columns=cols)
+
+
 # ══════════════════════════════════════════════
 # SHARED HELPERS
 # ══════════════════════════════════════════════
