@@ -16,11 +16,8 @@ from src.screens.expanses import expenses
 from src.screens.vehicle_records import vehicle_records
 from src.screens.access_manager import access_manager_page
 from src.screens.maintenance_manager import maintenance_page
-from src.vehicle_records.vehicle_0303 import page_0303, expense_0303
-from src.vehicle_records.vehicle_31 import page_3131, expense_3131
-from src.vehicle_records.vehicle_89 import page_7389, expense_7389
-from src.vehicle_records.vehicle_50 import page_2350, expense_2350
-from src.vehicle_records.vehicle_at7389 import page_AT7389, expense_AT7389
+from src.ui.bus_pages_common import render_vehicle_page, render_expense_page
+from src.config.vehicles import all_buses, expense_state, parse_bus_route
 from src.screens.products_manager import products_page
 from src.screens.chat_assistant import chat_assistant_dialog
 from src.screens.ai_analyst import ai_analyst_page  # ✅ NEW — AI Analyst (digest + agent)
@@ -132,7 +129,7 @@ ANALYTICS_PAGES = {
 FINANCE_ONLY_PAGES = {
     'expenses', 'bus_report', 'bus_ledger', 'access_manager', 'km_loss', 'analytics',
     *ANALYTICS_PAGES,  # ✅ profit_bus, mileage_alert, staff_score, fleet_dash
-    '0303_E', '2350_E', '7389_E', '3131_E', 'AT7389_E',
+    *[expense_state(b) for b in all_buses()],   # ✅ har bus ka expense page (registry se)
 }
 
 
@@ -173,54 +170,10 @@ def main():
             driver_records()
         case 'expenses':
             expenses()
-        case 'page_0303':
-            if '0303' in get_accessible_vehicles():
-                page_0303()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case 'page_2350':
-            if '2350' in get_accessible_vehicles():
-                page_2350()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case 'page_7389':
-            if '7389' in get_accessible_vehicles():
-                page_7389()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case 'page_3131':
-            if '3131' in get_accessible_vehicles():
-                page_3131()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case 'page_AT7389':
-            if 'AT7389' in get_accessible_vehicles():
-                page_AT7389()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case 'AT7389_E':
-            if 'AT7389' in get_accessible_vehicles():
-                expense_AT7389()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case '3131_E':
-            if '3131' in get_accessible_vehicles():
-                expense_3131()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case '0303_E':
-            if '0303' in get_accessible_vehicles():
-                expense_0303()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case '7389_E':
-            if '7389' in get_accessible_vehicles():
-                expense_7389()
-            else:
-                st.error("❌ You don't have access. Contact Admin.")
-        case '2350_E':
-            if '2350' in get_accessible_vehicles():
-                expense_2350()
+        case route if (bus_route := parse_bus_route(route)) is not None:
+            _bus, _kind = bus_route
+            if _bus in get_accessible_vehicles():
+                (render_vehicle_page if _kind == "page" else render_expense_page)(_bus)
             else:
                 st.error("❌ You don't have access. Contact Admin.")
         case 'products':
