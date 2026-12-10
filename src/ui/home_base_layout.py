@@ -47,7 +47,11 @@ _GLASS = """
 h1, h2, h3, h4 { font-family: 'Outfit', sans-serif !important; }
 __EXTRA__
 
-#MainMenu, header, [data-testid="stDecoration"] { visibility: hidden; display: none !important; }
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stAppDeployButton"] { display: none !important; }
+/* header ko hide NAHI karte — sidebar ka open/close toggle isi ke andar hota hai */
+header[data-testid="stHeader"] { background: transparent !important; box-shadow: none !important; }
+[data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"], [data-testid="stExpandSidebarButton"] {
+    display: flex !important; visibility: visible !important; z-index: 999991 !important; }
 .block-container { padding-top: 1.5rem !important; max-height: none !important; }
 
 /* glass surfaces */
@@ -106,6 +110,16 @@ div[data-baseweb="textarea"], textarea {
 .stTabs [data-baseweb="tab-list"] { padding: 4px; gap: 4px; }
 .stTabs [aria-selected="true"] { background: rgba(255,255,255,.18); border-radius: 16px; }
 .stTabs [data-baseweb="tab-highlight"] { display: none; }
+
+/* ---- mobile ---- */
+@media (max-width: 768px) {
+  .block-container { padding: 1.2rem .75rem 2.5rem !important; max-width: 100% !important; }
+  button[kind="primary"], button[kind="secondary"], button[kind="tertiary"] { min-height: 44px; }
+  h1 { font-size: 1.6rem !important; } h2 { font-size: 1.35rem !important; } h3 { font-size: 1.15rem !important; }
+  [data-testid="stDataFrame"], [data-testid="stPlotlyChart"], .stTabs [data-baseweb="tab-list"] { overflow-x: auto; }
+  .st-key-theme_toggle { top: 4px !important; right: 8px !important; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 """
 
