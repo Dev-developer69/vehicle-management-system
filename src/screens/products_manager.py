@@ -1,4 +1,5 @@
 import streamlit as st
+from src.ui.confirm import confirm_button
 import pandas as pd
 from datetime import date
 from src.ui.home_base_layout import home_layout, page_bg
@@ -340,7 +341,7 @@ def _product_details_tab():
             )
         with st.expander("🗑️ Delete a product"):
             del_name = st.selectbox("Select a product", filtered["Name"].tolist(), key="del_prod_select")
-            if st.button("Delete", key="del_prod_btn", type="primary"):
+            if confirm_button("Delete", key="del_prod_btn", type="primary"):
                 pid = filtered[filtered["Name"] == del_name]["id"].values[0]
                 delete_product(pid)
                 st.success(f"✅ Deleted: {del_name}")
@@ -521,7 +522,7 @@ def _supplier_details_tab():
 
         with st.expander("🗑️ Delete a supplier"):
             del_sup = st.selectbox("Select karo", filtered_sup["Name"].tolist(), key="del_sup_sel")
-            if st.button("Delete Supplier", key="del_sup_btn", type="primary"):
+            if confirm_button("Delete Supplier", key="del_sup_btn", type="primary"):
                 sid = filtered_sup[filtered_sup["Name"] == del_sup]["id"].values[0]
                 delete_supplier(sid)
                 st.success(f"✅ Deleted: {del_sup}")
@@ -714,7 +715,7 @@ def _requirements_tab():
                             st.session_state.pop(f"fmodal_{row['id']}", None)
                             st.session_state.pop("req_df", None)
                             st.session_state.pop("products_df", None)
-                            st.success(f"✅ {row['Product Name']} saved!")
+                            st.toast(f"✅ {row['Product Name']} saved!")
                             st.rerun()
                     with ok2:
                         if st.button("❌ Cancel", key=f"fcancel_{row['id']}", width='stretch'):
