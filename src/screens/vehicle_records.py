@@ -40,7 +40,7 @@ from src.ml.festival_aware_income import (
 )
 from src.ui.excel_format import shift_period_back, _get_date_range, year_selectbox
 
-from src.config.vehicles import all_buses, page_state
+from src.config.vehicles import all_buses, page_state, theme as _bus_theme, VEHICLES
 VEHICLE_MAP = {b: page_state(b) for b in all_buses()}
 
 # FALLBACK_MIN_MILEAGE aur MIN_HISTORY_FOR_ML ab src/ml/mileage_anomaly.py se import hote hain
@@ -653,7 +653,8 @@ def quick_overview(bus_list: list):
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    bus_color_map = {bus: COLORS[i % len(COLORS)] for i, bus in enumerate(bus_list)}
+    bus_color_map = {bus: (_bus_theme(bus)["accent"] if bus in VEHICLES else COLORS[i % len(COLORS)])
+                     for i, bus in enumerate(bus_list)}   # cards ke dot jaisa hi rang
 
     # ── Global AI provider toggle ──
     ai_col1, ai_col2 = st.columns([3, 1])
@@ -717,6 +718,7 @@ def _overview_tabs(summary, df, mileage_baseline, bus_color_map, df_by_day, df_a
         ).sort_index()
 
         fig = go.Figure()
+        multi = len(pivot.columns) > 1
 
         for i, col in enumerate(pivot.columns):
             color = bus_color_map.get(str(col), COLORS[i % len(COLORS)])
@@ -727,69 +729,80 @@ def _overview_tabs(summary, df, mileage_baseline, bus_color_map, df_by_day, df_a
             days_series  = pivot_days[col].reindex(series.index).fillna(1)
             label_series = pivot_labels[col].reindex(series.index).fillna("")
             customdata   = list(zip(sched_series.values, days_series.values, label_series.values))
+            name = str(col)
 
-            # convert hex to rgba for soft fill
-            h = color.lstrip("#")
-            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-            fill_color = f"rgba({r},{g},{b},0.12)"
-
-            # Glowing gradient area under the line
+            # Line — saaf, patli-moti; area fill sirf tab jab ek hi bus ho (5 overlapping fills = gandla look)
             fig.add_trace(go.Scatter(
                 x=series.index, y=series.values,
-                mode="lines", name=col, legendgroup=col,
-                line=dict(color=color, width=3, shape="spline", smoothing=0.4),
-                fill="tozeroy", fillcolor=fill_color,
+                mode="lines", name=name, legendgroup=name,
+                line=dict(color=color, width=2.6, shape="spline", smoothing=0.45),
+                fill=None if multi else "tozeroy",
+                fillcolor=f"rgba({_hex_rgb(color)},0.14)",
                 customdata=customdata,
                 hovertemplate=(
-                    "<b>%{fullData.name}</b><br>%{x|%d %b}<br>"
-                    "Actual: %{y:.0f} km<br>"
-                    "Scheduled: %{customdata[0]:.0f} km<br>"
-                    "Days: %{customdata[1]:.0f} (%{customdata[2]})<extra></extra>"
+                    "<b>%{fullData.name}</b>  %{y:.0f} km"
+                    "  <span style='opacity:.7'>(sched %{customdata[0]:.0f})</span><extra></extra>"
                 ),
             ))
 
-            # Markers on top (separate trace so fill doesn't clip them)
+            # 0-KM / On-Leave din: chhota ✕ (line ka achanak dip samajh aaye)
+            zero = series[series == 0]
+            if not zero.empty:
+                fig.add_trace(go.Scatter(
+                    x=zero.index, y=zero.values, mode="markers", legendgroup=name, showlegend=False,
+                    marker=dict(symbol="x", size=9, color=color, line=dict(width=2, color=color)),
+                    hovertemplate=f"<b>{name}</b>  On leave / 0 km<extra></extra>",
+                ))
+
+            # Sirf latest point pe dot — har point pe marker nahi
             fig.add_trace(go.Scatter(
-                x=series.index, y=series.values,
-                mode="markers", name=col, legendgroup=col, showlegend=False,
-                marker=dict(size=7, color=color, line=dict(width=1.5, color="#0d2626")),
-                hoverinfo="skip",
+                x=[series.index[-1]], y=[series.values[-1]], mode="markers",
+                legendgroup=name, showlegend=False, hoverinfo="skip",
+                marker=dict(size=10, color=color, line=dict(width=2.5, color="rgba(255,255,255,0.9)")),
             ))
 
-            # Highlight ring on the latest point
+        # Fleet average — dotted reference line
+        if multi:
+            fleet_avg = pivot.mean(axis=1)
             fig.add_trace(go.Scatter(
-                x=[series.index[-1]], y=[series.values[-1]],
-                mode="markers", legendgroup=col, showlegend=False,
-                marker=dict(size=16, color="rgba(0,0,0,0)",
-                            line=dict(width=2, color=color)),
-                hoverinfo="skip",
+                x=fleet_avg.index, y=fleet_avg.values, mode="lines", name="Fleet avg",
+                line=dict(color="rgba(255,255,255,0.55)", width=1.8, dash="dot"),
+                hovertemplate="<b>Fleet avg</b>  %{y:.0f} km<extra></extra>",
             ))
 
-            # Callout on the best day
-            best_idx = series.idxmax()
+        # Ek hi callout — poore fleet ka best din (pehle har bus ka 🏆 overlap hota tha)
+        stacked = pivot.stack()
+        if not stacked.empty:
+            best_date, best_bus = stacked.idxmax()
+            best_km = float(stacked.max())
             fig.add_annotation(
-                x=best_idx, y=series[best_idx],
-                text=f"🏆 {int(series[best_idx])} km",
-                showarrow=True, arrowhead=0, arrowcolor=color,
-                ax=0, ay=-30,
-                font=dict(size=11, color=color),
-                bgcolor="rgba(13,38,38,0.85)", bordercolor=color, borderwidth=1, borderpad=4,
+                x=best_date, y=best_km, text=f"🏆 {best_bus} · {best_km:.0f} km",
+                showarrow=True, arrowhead=0, arrowcolor="rgba(255,255,255,0.4)", ax=0, ay=-34,
+                font=dict(size=11, color="#fff"),
+                bgcolor="rgba(20,24,48,0.85)", bordercolor=bus_color_map.get(str(best_bus), "#fff"),
+                borderwidth=1, borderpad=5,
             )
 
         fig = _plotly_dark(fig)
         fig.update_layout(
-            xaxis=dict(type="date", tickformat="%d %b", gridcolor="rgba(255,255,255,0.06)",
-                       showspikes=True, spikemode="across", spikecolor="rgba(255,255,255,0.2)", spikethickness=1,
-                       tickangle=-40, tickfont=dict(size=10), automargin=True),
-            yaxis=dict(rangemode="tozero", gridcolor="rgba(255,255,255,0.06)", tickfont=dict(size=10)),
-            xaxis_title="Date", yaxis_title="Actual KM",
+            height=400,
+            margin=dict(t=48, b=10, l=10, r=14),
             hovermode="x unified",
-            height=420,
-            margin=dict(t=20, b=10, l=10, r=10),
-            legend=dict(orientation="h", yanchor="top", y=-0.3, xanchor="center", x=0.5, font=dict(size=10)),
+            hoverlabel=dict(bgcolor="rgba(20,24,48,0.92)", font=dict(size=12)),
             plot_bgcolor="rgba(0,0,0,0)",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
+                        font=dict(size=11), bgcolor="rgba(0,0,0,0)"),
+            xaxis=dict(type="date", tickformat="%d %b", showgrid=False, tickangle=0,
+                       tickfont=dict(size=10), automargin=True,
+                       showspikes=True, spikemode="across", spikecolor="rgba(255,255,255,0.25)",
+                       spikethickness=1, spikedash="dot"),
+            yaxis=dict(rangemode="tozero", gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+                       tickfont=dict(size=10), title=None, ticksuffix=" km"),
         )
         _render_chart(fig, key="qo_chart_daily_trend")
+        if not stacked.empty:
+            st.caption(f"🏆 Best day: **{best_bus}** · {best_km:.0f} km ({pd.to_datetime(best_date):%d %b})"
+                       f"   ·   Fleet avg: **{pivot.mean(axis=1).mean():.0f} km/day**   ·   ✕ = On leave / 0 km")
 
         # ── Consistency stats — coefficient of variation (std/mean) taaki
         #    "kaun consistent hai" sirf eyeballing se nahi, number se pata chale ──
