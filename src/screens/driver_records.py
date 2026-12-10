@@ -522,7 +522,7 @@ def set_driver_rate_view():
         if same_for_all:
             st.success(f"{driver_name} ka rate ₹{new_rate:,.2f} SABHI vehicles ke liye set ho gaya.")
         else:
-            st.success(f"{driver_name} ka rate ₹{new_rate:,.2f} bus {bus_number} ke liye set ho gaya.")
+            st.toast(f"{driver_name} ka rate ₹{new_rate:,.2f} bus {bus_number} ke liye set ho gaya.")
         st.rerun()
 
 
