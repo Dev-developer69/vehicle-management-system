@@ -77,8 +77,6 @@ def home_page():
         if st.button("Logout", key="home_logout", icon=":material/logout:", width='stretch'):
             perform_logout()
 
-    _entry_status()
-
     # ── Tiles ──
     if is_admin_or_manager():
         show_products = True
@@ -115,6 +113,10 @@ def home_page():
     grid(core, 'secondary')
     st.subheader("Manage & analyze")
     grid(more, 'primary')
+
+    # Entry status sabse neeche — tiles pehle, status baad me
+    st.divider()
+    _entry_status()
 
     st.markdown(
         "<div style='text-align:center;color:white;opacity:.75;font-size:.85rem;margin:2.5rem 0 1rem;'>"
