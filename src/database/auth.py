@@ -1,4 +1,5 @@
 import time
+from src.config.vehicles import all_buses
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -331,7 +332,7 @@ def perform_logout() -> None:
         pass
     for key in ["user", "access_token", "login_state", "role", "view_only", "_sb_client",
                 "_session_token", "_saved_refresh_token", "_role_checked_at", "_view_only_checked_at",
-                "_session_checked_at", "_auth_debug", "_access_buses", "_vr_cache"]:
+                "_session_checked_at", "_auth_debug", "_access_buses", "_db_cache"]:
         st.session_state.pop(key, None)
     st.session_state["_logged_out"] = True
     st.rerun()
@@ -363,7 +364,7 @@ def get_current_role() -> str:
     return role
 
 
-ALL_VEHICLES = ["7389", "2350", "0303", "3131", "AT7389"]
+ALL_VEHICLES = all_buses()   # src/config/vehicles.py se
 
 
 def get_accessible_vehicles() -> list:
