@@ -1,21 +1,10 @@
 import streamlit as st
 from src.ui.excel_format import editable_grid, expenses, driver_salary, diesel_view, fuel_label
 from src.ui.bento_ui import bento_layout, title_tile
+from src.config.vehicles import theme as _theme
 
 # Har bus ka apna theme — accent = glow + title dot (Quick Overview ke cards wala hi rang),
 # bg = dark mode ka halka tinted base. Rang badalna ho to sirf yahin badlo.
-BUS_THEME = {
-    "0303":   {"accent": "#38BDF8", "bg": "#0C1624"},   # sky
-    "2350":   {"accent": "#A78BFA", "bg": "#14112A"},   # violet
-    "3131":   {"accent": "#F472B6", "bg": "#220F1C"},   # pink
-    "7389":   {"accent": "#FFB347", "bg": "#1E160A"},   # amber
-    "AT7389": {"accent": "#7B8CFF", "bg": "#101230"},   # indigo
-}
-_DEFAULT_THEME = {"accent": "#8FD6B0", "bg": "#0E1220"}
-
-
-def _theme(bus_number: str) -> dict:
-    return BUS_THEME.get(bus_number, _DEFAULT_THEME)
 
 
 def _header(back_target: str, label: str = None, title: str = None):
