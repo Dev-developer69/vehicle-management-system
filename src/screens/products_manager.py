@@ -344,7 +344,7 @@ def _product_details_tab():
             if confirm_button("Delete", key="del_prod_btn", type="primary"):
                 pid = filtered[filtered["Name"] == del_name]["id"].values[0]
                 delete_product(pid)
-                st.success(f"✅ Deleted: {del_name}")
+                st.toast(f"✅ Deleted: {del_name}")
                 st.session_state.pop("products_df", None)
                 st.rerun()
     else:
@@ -441,7 +441,7 @@ def _product_details_tab():
                                          str(row.get("Quantity") or ""),
                                          str(row.get("Remark") or ""))
                             saved += 1
-                        st.success(f"✅ {saved} products saved!" + (f" ({skipped} skip)" if skipped else ""))
+                        st.toast(f"✅ {saved} products saved!" + (f" ({skipped} skip)" if skipped else ""))
                         st.session_state.pop("img_products_list", None)
                         st.session_state.pop("products_df", None)
                         st.session_state["img_reset_key"] = img_reset_key + 1
@@ -486,7 +486,7 @@ def _product_details_tab():
                     else:
                         save_product(p_name, p_price, p_mrp, sup_options[p_sup],
                                      str(p_date), p_qty, p_remark)
-                        st.success(f"✅ Saved: {p_name}")
+                        st.toast(f"✅ Saved: {p_name}")
                         st.session_state.pop("products_df", None)
                         st.rerun()
             with bc2:
@@ -525,7 +525,7 @@ def _supplier_details_tab():
             if confirm_button("Delete Supplier", key="del_sup_btn", type="primary"):
                 sid = filtered_sup[filtered_sup["Name"] == del_sup]["id"].values[0]
                 delete_supplier(sid)
-                st.success(f"✅ Deleted: {del_sup}")
+                st.toast(f"✅ Deleted: {del_sup}")
                 st.session_state.pop("suppliers_df", None)
                 st.rerun()
     else:
@@ -610,7 +610,7 @@ def _supplier_details_tab():
                             if duplicate: msg += f" | ⚠️ {duplicate} duplicate skip"
                             if no_phone:  msg += f" | ❌ {no_phone} phone nahi tha skip"
                             if skipped:   msg += f" | {skipped} empty rows skip"
-                            st.success(msg)
+                            st.toast(msg)
                             st.session_state.pop("sup_extracted", None)
                             st.session_state.pop("suppliers_df", None)
                             st.session_state["sup_img_reset"] = sup_img_reset + 1
@@ -647,7 +647,7 @@ def _supplier_details_tab():
                     else:
                         result, reason = save_supplier(s_name, s_phone, s_address, s_remark)
                         if result:
-                            st.success(f"✅ Saved: {s_name}")
+                            st.toast(f"✅ Saved: {s_name}")
                             st.session_state.pop("suppliers_df", None)
                             st.rerun()
                         elif reason == "duplicate":
@@ -680,7 +680,7 @@ def _requirements_tab():
                         if st.button("✅ Fulfill", key=f"fulfill_{row['id']}", width='stretch'):
                             st.session_state[f"fmodal_{row['id']}"] = True
                     else:
-                        st.success("Fulfilled")
+                        st.toast("Fulfilled")
                 with c3:
                     if st.button("🗑️", key=f"del_req_{row['id']}", width='stretch'):
                         delete_requirement(row["id"])
@@ -742,7 +742,7 @@ def _requirements_tab():
                     st.warning("⚠️ Product name required.")
                 else:
                     save_requirement(r_name, r_qty, r_rem)
-                    st.success(f"✅ Added: {r_name}")
+                    st.toast(f"✅ Added: {r_name}")
                     st.session_state.pop("req_df", None)
                     st.rerun()
         with bc2:
