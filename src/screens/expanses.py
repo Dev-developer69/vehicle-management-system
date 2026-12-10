@@ -69,7 +69,7 @@ def _rules_editor(buses: list):
                     # cached bus totals purane rules ke hisaab se the — hata do
                     for k in [k for k in st.session_state if str(k).startswith("exp_cache_")]:
                         st.session_state.pop(k, None)
-                    st.success(f"{len(changed)} rule save ho gaye.")
+                    st.toast(f"{len(changed)} rule save ho gaye.")
                     st.rerun()
                 except Exception as ex:
                     st.error(f"Save nahi hua: {ex}")
@@ -364,6 +364,6 @@ def expenses():
     _rules_editor([b for b, _ in visible_buses])
 
     st.markdown("""
-    <div style='position:fixed;bottom:20px;width:100%;text-align:center;color:white;font-size:0.9rem;'>
+    <div style='text-align:center;color:white;font-size:0.9rem;margin:48px 0 24px;'>
         <p>Created with ❤️ by Dev-developer69</p>
     </div>""", unsafe_allow_html=True)
