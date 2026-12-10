@@ -5,6 +5,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from datetime import date
 from src.ui.bento_ui import bento_layout, is_light
 from src.database.auth import get_accessible_vehicles
@@ -247,11 +248,147 @@ def _render_chart(fig, key: str):
         fig.update_layout(font=dict(color="#1B2030"))
         fig.update_xaxes(gridcolor="rgba(30,40,80,0.10)")
         fig.update_yaxes(gridcolor="rgba(30,40,80,0.10)")
-        fig.update_annotations(bgcolor="rgba(255,255,255,0.85)")
+        fig.update_annotations(bgcolor="rgba(255,255,255,0.85)", font_color="#1B2030")
+        fig.update_shapes(line_color="rgba(30,40,80,0.45)")                       # target / avg reference lines
+        fig.update_traces(line_color="rgba(30,40,80,0.55)", selector=dict(name="Fleet avg"))
     st.plotly_chart(
         fig, width='stretch', key=key,
         config={"displayModeBar": False, "responsive": True},
     )
+
+
+# ══════════════════════════════════════════════
+# QUICK OVERVIEW — shared chart look (saare tabs ek jaise dikhein)
+# ══════════════════════════════════════════════
+C_GOOD, C_BAD, C_WARN, C_ACCENT = "#34D399", "#FF6B6B", "#FFB347", "#7B8CFF"
+_DRIVER_PALETTE = ["#7B8CFF", "#34D399", "#FFB347", "#F472B6", "#38BDF8", "#A78BFA", "#FF6B6B", "#FACC15"]
+_GRID = "rgba(255,255,255,0.07)"
+
+
+def _rgba(color: str, a: float) -> str:
+    return f"rgba({_hex_rgb(color)},{a})"
+
+
+def _bars(x, series, *, orientation="v", prefix="", suffix="", fmt="{:,.0f}", height=360,
+          ref_line=None, ref_label=None):
+    """Saaf bar chart: rounded bars, value label bar ke bahar, patla horizontal grid, axis-title nahi.
+    series = [dict(name, y, color (ek ya per-bar list), text=optional custom labels)]."""
+    fig = go.Figure()
+    horiz = orientation == "h"
+    all_vals = []
+    for s in series:
+        vals = [float(v) if pd.notna(v) else 0.0 for v in s["y"]]
+        all_vals += vals
+        text = s.get("text") or [f"{prefix}{fmt.format(v)}{suffix}" for v in vals]
+        common = dict(name=s["name"], marker=dict(color=s["color"], line=dict(width=0)),
+                      text=text, textposition="outside", cliponaxis=False, textfont=dict(size=11),
+                      hovertemplate=("<b>%{y}</b><br>" if horiz else "<b>%{x}</b><br>") + s["name"] + ": %{text}<extra></extra>")
+        fig.add_trace(go.Bar(x=vals, y=list(x), orientation="h", **common) if horiz
+                      else go.Bar(x=list(x), y=vals, **common))
+    try:
+        fig.update_traces(marker_cornerradius=8)     # plotly >= 5.20; purane version me bas skip
+    except Exception:
+        pass
+    lo, hi = min(0.0, min(all_vals or [0])), max(all_vals or [0], default=0)
+    hi = hi if hi > 0 else 1.0
+    val_axis = dict(range=[lo * 1.35 if lo < 0 else 0, hi * 1.25], gridcolor=_GRID, zeroline=False,
+                    tickfont=dict(size=10), title=None, tickangle=0)
+    cat_axis = dict(type="category", showgrid=False, tickangle=0, tickfont=dict(size=11), title=None,
+                    **({"autorange": "reversed"} if horiz else {}))
+    fig = _plotly_dark(fig)
+    fig.update_layout(
+        barmode="group", bargap=0.38, bargroupgap=0.08, height=height,
+        margin=dict(t=36 if len(series) > 1 else 16, b=10, l=10, r=18),
+        showlegend=len(series) > 1,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=11)),
+        hoverlabel=dict(bgcolor="rgba(20,24,48,0.92)", font=dict(size=12)),
+        **({"xaxis": {**val_axis, "type": "linear"}, "yaxis": cat_axis} if horiz
+           else {"yaxis": val_axis, "xaxis": cat_axis}),
+    )
+    if ref_line is not None:
+        kw = dict(line_dash="dot", line_color="rgba(255,255,255,0.5)", line_width=1.4, annotation_text=ref_label,
+                  annotation_position="top right", annotation_font=dict(size=10, color="rgba(255,255,255,0.75)"))
+        (fig.add_vline(x=ref_line, **kw) if horiz else fig.add_hline(y=ref_line, **kw))
+    return fig
+
+
+def _trend_chart(pivot, bus_color_map, *, y_suffix="", dec=0, target=None, target_label=None, band=None, height=420):
+    """Multi-bus line chart (Daily KM Trend jaisa look). Lautata hai (fig, (date, bus, value) best point ya None)."""
+    fig = go.Figure()
+    multi = len(pivot.columns) > 1
+    if band:
+        fig.add_hrect(y0=band[0], y1=band[1], fillcolor="rgba(52,211,153,0.07)", line_width=0, layer="below")
+    for i, col in enumerate(pivot.columns):
+        color = bus_color_map.get(str(col), COLORS[i % len(COLORS)])
+        s = pivot[col].dropna()
+        if s.empty:
+            continue
+        name = str(col)
+        fig.add_trace(go.Scatter(
+            x=s.index, y=s.values, mode="lines", name=name, legendgroup=name,
+            line=dict(color=color, width=2.6, shape="spline", smoothing=0.45),
+            fill=None if multi else "tozeroy", fillcolor=_rgba(color, 0.14),
+            hovertemplate=f"<b>%{{fullData.name}}</b>  %{{y:.{dec}f}}{y_suffix}<extra></extra>",
+        ))
+        low = s[s <= 0]
+        if not low.empty:
+            fig.add_trace(go.Scatter(
+                x=low.index, y=low.values, mode="markers", legendgroup=name, showlegend=False,
+                marker=dict(symbol="x", size=9, color=color, line=dict(width=2, color=color)),
+                hovertemplate=f"<b>{name}</b>  0 / On leave<extra></extra>"))
+        fig.add_trace(go.Scatter(
+            x=[s.index[-1]], y=[s.values[-1]], mode="markers", legendgroup=name, showlegend=False, hoverinfo="skip",
+            marker=dict(size=10, color=color, line=dict(width=2.5, color="rgba(255,255,255,0.9)"))))
+    if multi:
+        avg = pivot.mean(axis=1)
+        fig.add_trace(go.Scatter(x=avg.index, y=avg.values, mode="lines", name="Fleet avg",
+                                 line=dict(color="rgba(255,255,255,0.55)", width=1.8, dash="dot"),
+                                 hovertemplate=f"<b>Fleet avg</b>  %{{y:.{dec}f}}{y_suffix}<extra></extra>"))
+    if target is not None:
+        fig.add_hline(y=target, line_dash="dash", line_color="rgba(255,255,255,0.45)", line_width=1.4,
+                      annotation_text=target_label or str(target), annotation_position="top right",
+                      annotation_font=dict(size=10, color="rgba(255,255,255,0.75)"))
+    stacked = pivot.stack()
+    best = None
+    if not stacked.empty:
+        bd, bb = stacked.idxmax()
+        best = (bd, bb, float(stacked.max()))
+        fig.add_annotation(
+            x=bd, y=best[2], text=f"🏆 {bb} · {best[2]:.{dec}f}{y_suffix}", showarrow=True, arrowhead=0,
+            arrowcolor="rgba(255,255,255,0.4)", ax=0, ay=-34, font=dict(size=11, color="#fff"),
+            bgcolor="rgba(20,24,48,0.85)", bordercolor=bus_color_map.get(str(bb), "#fff"), borderwidth=1, borderpad=5)
+    fig = _plotly_dark(fig)
+    fig.update_layout(
+        height=height, margin=dict(t=48, b=10, l=10, r=14), hovermode="x unified",
+        hoverlabel=dict(bgcolor="rgba(20,24,48,0.92)", font=dict(size=12)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=11), bgcolor="rgba(0,0,0,0)"),
+        xaxis=dict(type="date", tickformat="%d %b", showgrid=False, tickangle=0, tickfont=dict(size=10), automargin=True,
+                   showspikes=True, spikemode="across", spikecolor="rgba(255,255,255,0.25)", spikethickness=1, spikedash="dot"),
+        yaxis=dict(gridcolor=_GRID, zeroline=False, tickfont=dict(size=10), title=None, ticksuffix=y_suffix),
+    )
+    return fig, best
+
+
+def _donut(driver_days: pd.DataFrame, height=270):
+    """Ek bus ka driver-duty donut: beech me total din, patli ring, legend neeche."""
+    d = driver_days.copy()
+    d["Driver"] = d["Driver"].astype(str).str.title()
+    d = d.sort_values("Days", ascending=False)
+    total = int(d["Days"].sum())
+    fig = go.Figure(go.Pie(
+        labels=d["Driver"], values=d["Days"], hole=0.64, sort=False,
+        marker=dict(colors=_DRIVER_PALETTE[:len(d)] if len(d) <= len(_DRIVER_PALETTE)
+                    else [_DRIVER_PALETTE[i % len(_DRIVER_PALETTE)] for i in range(len(d))],
+                    line=dict(color="rgba(15,18,40,0.9)", width=2)),
+        textinfo="percent", textposition="inside", insidetextorientation="horizontal", textfont=dict(size=11),
+        hovertemplate="<b>%{label}</b><br>%{value} din · %{percent}<extra></extra>"))
+    fig = _plotly_dark(fig)
+    fig.update_layout(
+        height=height, margin=dict(t=6, b=6, l=6, r=6), showlegend=True,
+        legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5, font=dict(size=10)),
+        annotations=[dict(text=f"<b style='font-size:22px'>{total}</b><br><span style='font-size:10px;opacity:.7'>days</span>",
+                          x=0.5, y=0.5, showarrow=False, font=dict(size=12))])
+    return fig
 
 
 def _maintenance_overdue_days(bus_number: str) -> int:
@@ -686,11 +823,19 @@ def quick_overview(bus_list: list):
 
 @st.fragment
 def _overview_tabs(summary, df, mileage_baseline, bus_color_map, df_by_day, df_all, income_baseline, period_label, bus_list, cache_key):
+    # Chhote labels — saare 9 ek hi line me aayein (pehle 7 + 2 wrap hote the)
     _TAB_LABELS = [
-        "📈 Daily KM Trend", "📊 Scheduled vs Actual", "🎯 KM Efficiency",
-        "🥧 Driver Distribution", "👤 Driver Performance", "⛽ Diesel & Income",
-        "🚨 Mileage Alert", "💰 Income per KM", "📋 Monthly Summary",
+        "📈 KM Trend", "📊 Sched vs Actual", "🎯 Efficiency",
+        "🥧 Drivers", "👤 Performance", "⛽ Diesel & Income",
+        "🚨 Mileage", "💰 Income/KM", "📋 Summary",
     ]
+    # Tabs ek hi row me rahein: jagah kam ho (chhoti screen/phone) to wrap ke bajaye swipe-scroll
+    st.markdown("""<style>
+    .st-key-qo_tab [data-testid="stButtonGroup"], .st-key-qo_tab [role="radiogroup"] {
+        flex-wrap: nowrap !important; overflow-x: auto; width: 100%; padding-bottom: 4px;
+        scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+    .st-key-qo_tab button { flex: 1 0 auto !important; white-space: nowrap; padding: .45rem .8rem; font-size: .92rem; }
+    </style>""", unsafe_allow_html=True)
     # Lazy tabs: sirf selected section render hota hai (st.tabs har rerun pe saare 9 charts banata tha)
     _sel = st.segmented_control("Overview section", _TAB_LABELS, default=_TAB_LABELS[0],
                                 key="qo_tab", label_visibility="collapsed") or _TAB_LABELS[0]
@@ -846,25 +991,16 @@ Keep each bullet to 1 line. Max 2 bullets per section.
 """)
 
     if _sel == _TAB_LABELS[1]:
-        fig = go.Figure()
-        fig.add_trace(go.Bar(
-            name="Scheduled KM", x=summary["Bus"].tolist(), y=summary["Scheduled_KM"],
-            marker_color="#7B8CFF",
-            text=summary["Scheduled_KM"].astype(int), textposition="outside",
-        ))
-        fig.add_trace(go.Bar(
-            name="Actual KM", x=summary["Bus"].tolist(), y=summary["Actual_KM"],
-            marker_color="#14A085",
-            text=summary["Actual_KM"].astype(int), textposition="outside",
-        ))
-        max_val = max(summary["Scheduled_KM"].max(), summary["Actual_KM"].max())
-        fig.update_layout(
-            barmode="group", xaxis_title="Bus", yaxis_title="KM",
-            yaxis=dict(range=[0, max_val * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-            xaxis=dict(type="category", gridcolor="rgba(255,255,255,0.08)"),
-            bargap=0.25, bargroupgap=0.05,
-        )
-        _render_chart(_plotly_dark(fig), key="qo_chart_sched_vs_actual")
+        x_bus = summary["Bus"].tolist()
+        _att = (summary["Actual_KM"] / summary["Scheduled_KM"].replace(0, float("nan")) * 100)
+        fig = _bars(x_bus, [
+            dict(name="Scheduled KM", y=summary["Scheduled_KM"], color="rgba(138,147,201,0.45)"),
+            dict(name="Actual KM", y=summary["Actual_KM"], color=C_GOOD,
+                 text=[f"{a:,.0f} km" + (f"<br><b>{p:.0f}%</b>" if pd.notna(p) else "")
+                       for a, p in zip(summary["Actual_KM"], _att)]),
+        ], suffix=" km", height=400)
+        _render_chart(fig, key="qo_chart_sched_vs_actual")
+        st.caption("Neeche % = Actual KM / Scheduled KM (schedule achievement)")
 
         # ── Schedule-adherence gap % vs fleet average ──
         sched_gap = summary[["Bus", "Scheduled_KM", "Actual_KM"]].copy()
@@ -901,69 +1037,17 @@ Every bullet must cite the Gap_Pct number and the fleet average, not just say 'm
             values="efficiency_pct", aggfunc="mean"
         ).sort_index()
 
-        fig = go.Figure()
-
-        for i, col in enumerate(eff_pivot.columns):
-            color = bus_color_map.get(str(col), COLORS[i % len(COLORS)])
-            series = eff_pivot[col].dropna()
-            if series.empty:
-                continue
-
-            h = color.lstrip("#")
-            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-            fill_color = f"rgba({r},{g},{b},0.12)"
-
-            # Glowing gradient area under the line
-            fig.add_trace(go.Scatter(
-                x=series.index, y=series.values,
-                mode="lines", name=col, legendgroup=col,
-                line=dict(color=color, width=3, shape="spline", smoothing=0.4),
-                fill="tozeroy", fillcolor=fill_color,
-                hovertemplate="<b>%{fullData.name}</b><br>%{x|%d %b}<br>%{y:.1f}%<extra></extra>",
-            ))
-
-            # Markers on top
-            fig.add_trace(go.Scatter(
-                x=series.index, y=series.values,
-                mode="markers", name=col, legendgroup=col, showlegend=False,
-                marker=dict(size=7, color=color, line=dict(width=1.5, color="#0d2626")),
-                hoverinfo="skip",
-            ))
-
-            # Highlight ring on the latest point
-            fig.add_trace(go.Scatter(
-                x=[series.index[-1]], y=[series.values[-1]],
-                mode="markers", legendgroup=col, showlegend=False,
-                marker=dict(size=16, color="rgba(0,0,0,0)",
-                            line=dict(width=2, color=color)),
-                hoverinfo="skip",
-            ))
-
-            # Callout on the best (highest efficiency) day
-            best_idx = series.idxmax()
-            fig.add_annotation(
-                x=best_idx, y=series[best_idx],
-                text=f"🏆 {series[best_idx]:.1f}%",
-                showarrow=True, arrowhead=0, arrowcolor=color,
-                ax=0, ay=-30,
-                font=dict(size=11, color=color),
-                bgcolor="rgba(13,38,38,0.85)", bordercolor=color, borderwidth=1, borderpad=4,
-            )
-
-        fig.add_hline(y=100, line_dash="dash", line_color="gray", annotation_text="100% target")
-
-        fig = _plotly_dark(fig)
-        fig.update_layout(
-            xaxis=dict(type="date", tickformat="%d %b", gridcolor="rgba(255,255,255,0.06)",
-                       showspikes=True, spikemode="across", spikecolor="rgba(255,255,255,0.2)", spikethickness=1),
-            yaxis=dict(rangemode="tozero", gridcolor="rgba(255,255,255,0.06)"),
-            xaxis_title="Date", yaxis_title="Efficiency %",
-            hovermode="x unified",
-            height=480,
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            plot_bgcolor="rgba(0,0,0,0)",
-        )
+        fig, _eff_best = _trend_chart(
+            eff_pivot, bus_color_map, y_suffix="%", dec=1, target=100, target_label="100% target",
+            band=(95, 105), height=440)
+        _vals = eff_pivot.stack()
+        if not _vals.empty:
+            _lo = max(0, int((_vals.min() - 10) // 10 * 10)); _hi = int(max(110, _vals.max() + 10) // 10 * 10 + 10)
+            fig.update_yaxes(range=[_lo, _hi])
         _render_chart(fig, key="qo_chart_efficiency")
+        if _eff_best:
+            st.caption(f"🏆 Best day: **{_eff_best[1]}** · {_eff_best[2]:.1f}% ({pd.to_datetime(_eff_best[0]):%d %b})"
+                       f"   ·   Hari band = 95–105% (on target)   ·   ✕ = On leave / 0%")
 
         st.markdown("**Best & Worst Day per Bus:**")
         bw_cols = st.columns(len(summary))
@@ -1016,11 +1100,7 @@ Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bull
             driver_days.columns = ["Driver", "Days"]
             with donut_cols[i]:
                 st.markdown(f"**🚌 {bus}**")
-                fig = px.pie(driver_days, names="Driver", values="Days", hole=0.4,
-                             color_discrete_sequence=["#14A085","#7B8CFF","#FFB347","#FF5252","#00D4FF","#FF69B4"])
-                fig.update_traces(textposition="inside", textinfo="percent+label")
-                fig.update_layout(showlegend=False, margin=dict(t=10, b=10, l=10, r=10))
-                _render_chart(_plotly_dark(fig), key=f"qo_chart_donut_{bus}")
+                _render_chart(_donut(driver_days), key=f"qo_chart_donut_{bus}")
         st.caption("Har bus mein driver duty distribution")
 
     if _sel == _TAB_LABELS[4]:
@@ -1043,19 +1123,13 @@ Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bull
         driver_perf = cluster_drivers(driver_perf)
         st.dataframe(driver_perf, width='stretch', hide_index=True)
 
-        bar_colors = [COLORS[i % len(COLORS)] for i in range(len(driver_perf))]
-        fig = go.Figure(go.Bar(
-            x=driver_perf["Driver"], y=driver_perf["Total_KM"],
-            marker_color=bar_colors,
-            text=driver_perf["Total_KM"].astype(int), textposition="outside",
-        ))
-        max_val = driver_perf["Total_KM"].max()
-        fig.update_layout(
-            xaxis_title="Driver", yaxis_title="Total KM",
-            xaxis=dict(type="category"),
-            yaxis=dict(range=[0, max_val * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-        )
-        _render_chart(_plotly_dark(fig), key="qo_chart_driver_perf")
+        _dp = driver_perf.sort_values("Total_KM", ascending=False)
+        fig = _bars(
+            _dp["Driver"].astype(str).str.title().tolist(),
+            [dict(name="Total KM", y=_dp["Total_KM"], color=[C_GOOD if i == 0 else C_ACCENT for i in range(len(_dp))])],
+            orientation="h", suffix=" km", height=max(300, 40 * len(_dp) + 90),
+            ref_line=float(_dp["Total_KM"].mean()), ref_label="avg")
+        _render_chart(fig, key="qo_chart_driver_perf")
 
         # ── Driver ratios vs all-drivers average — Category (cluster) tells WHAT,
         #    these deviation numbers tell WHY ──
@@ -1098,19 +1172,11 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
         else:
             if has_diesel:
                 st.markdown("**⛽ Diesel — Bus wise**")
-                fig = go.Figure(go.Bar(
-                    x=summary["Bus"].tolist(), y=summary["Diesel"],
-                    marker_color=[bus_color_map.get(b, "#FFB347") for b in summary["Bus"]],
-                    text=summary["Diesel"].round(1), textposition="outside",
-                    texttemplate="%{text:.1f} L",
-                ))
-                max_d = summary["Diesel"].max()
-                fig.update_layout(
-                    showlegend=False, yaxis_title="Diesel (L)",
-                    xaxis=dict(type="category"),
-                    yaxis=dict(range=[0, max_d * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-                )
-                _render_chart(_plotly_dark(fig), key="qo_chart_diesel_bus")
+                _bx = summary["Bus"].tolist()
+                fig = _bars(_bx, [dict(name="Diesel", y=summary["Diesel"],
+                                       color=[bus_color_map.get(b, C_WARN) for b in _bx])],
+                            suffix=" L", fmt="{:,.1f}", height=340)
+                _render_chart(fig, key="qo_chart_diesel_bus")
 
                 mileage = df[df["diesel"] > 0].groupby("bus_number").apply(
                     lambda x: (x["diesel_km"].sum() / x["diesel"].sum()).round(2)
@@ -1139,19 +1205,11 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
 
             if has_income:
                 st.markdown("**💰 Payment — Bus wise**")
-                fig = go.Figure(go.Bar(
-                    x=summary["Bus"].tolist(), y=summary["Payment"],
-                    marker_color=[bus_color_map.get(b, "#14A085") for b in summary["Bus"]],
-                    text=summary["Payment"].astype(int), textposition="outside",
-                    texttemplate="₹%{text:,}",
-                ))
-                max_i = summary["Payment"].max()
-                fig.update_layout(
-                    showlegend=False, yaxis_title="Payment (₹)",
-                    xaxis=dict(type="category"),
-                    yaxis=dict(range=[0, max_i * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-                )
-                _render_chart(_plotly_dark(fig), key="qo_chart_income_bus")
+                _bx = summary["Bus"].tolist()
+                fig = _bars(_bx, [dict(name="Payment", y=summary["Payment"],
+                                       color=[bus_color_map.get(b, C_GOOD) for b in _bx])],
+                            prefix="₹", height=340)
+                _render_chart(fig, key="qo_chart_income_bus")
 
                 # ── Income forecast — agle 15 din ka expected revenue.
                 # ✅ Yahan bhi combine-group dates ka income/actual_km barabar
@@ -1183,25 +1241,11 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
 
             if has_diesel and has_income:
                 st.markdown("**💰 Payment vs ⛽ Est. Diesel Cost:**")
-                fig = go.Figure()
-                fig.add_trace(go.Bar(
-                    name="Payment", x=summary["Bus"].tolist(), y=summary["Payment"],
-                    marker_color="#14A085",
-                    text=summary["Payment"].astype(int), textposition="outside",
-                ))
-                fig.add_trace(go.Bar(
-                    name="Est Diesel Cost", x=summary["Bus"].tolist(), y=summary["Est_Diesel_Cost"],
-                    marker_color="#FF5252",
-                    text=summary["Est_Diesel_Cost"].astype(int), textposition="outside",
-                ))
-                max_v = max(summary["Payment"].max(), summary["Est_Diesel_Cost"].max())
-                fig.update_layout(
-                    barmode="group", yaxis_title="₹",
-                    xaxis=dict(type="category"),
-                    yaxis=dict(range=[0, max_v * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-                    bargap=0.25, bargroupgap=0.05,
-                )
-                _render_chart(_plotly_dark(fig), key="qo_chart_income_vs_diesel")
+                fig = _bars(summary["Bus"].tolist(), [
+                    dict(name="Payment", y=summary["Payment"], color=C_GOOD),
+                    dict(name="Est. Diesel Cost", y=summary["Est_Diesel_Cost"], color=C_BAD),
+                ], prefix="₹", height=380)
+                _render_chart(fig, key="qo_chart_income_vs_diesel")
 
                 # ── Diesel cost as % of payment vs fleet average — margin-health ratio,
                 #    isse "high payment lekin high cost bhi" wala hidden problem dikhta hai ──
@@ -1264,39 +1308,42 @@ Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet a
         buses_with_baseline = [b for b in alert_df["Bus"].unique() if b in mileage_baseline and mileage_baseline[b]["count"] >= MIN_HISTORY_FOR_ML]
         if buses_with_baseline:
             st.markdown("**📉 Mileage Trend vs Learned Baseline**")
-            band_fig = go.Figure()
-            for i, bus in enumerate(buses_with_baseline):
+            _nb = len(buses_with_baseline)
+            band_fig = make_subplots(rows=_nb, cols=1, shared_xaxes=True, vertical_spacing=min(0.12, 0.5 / max(_nb, 1)),
+                                     subplot_titles=[f"🚌 {b}" for b in buses_with_baseline])
+            for r, bus in enumerate(buses_with_baseline, start=1):
                 bus_data = alert_df[alert_df["Bus"] == bus].sort_values("Date")
                 base = mileage_baseline[bus]
                 mean, std = base["mean"], base["std"]
-                color = bus_color_map.get(str(bus), COLORS[i % len(COLORS)])
-
-                # Shaded band: mean ± 1 std deviation
+                color = bus_color_map.get(str(bus), COLORS[(r - 1) % len(COLORS)])
+                xs = list(pd.to_datetime(bus_data["Date"]))
+                # normal band (mean ± 1 std) — bus ke apne rang ki halki patti
+                band_fig.add_trace(go.Scatter(x=xs, y=[mean - std] * len(xs), mode="lines", line=dict(width=0),
+                                              showlegend=False, hoverinfo="skip"), row=r, col=1)
+                band_fig.add_trace(go.Scatter(x=xs, y=[mean + std] * len(xs), mode="lines", line=dict(width=0),
+                                              fill="tonexty", fillcolor=_rgba(color, 0.16),
+                                              showlegend=False, hoverinfo="skip"), row=r, col=1)
+                band_fig.add_trace(go.Scatter(x=xs, y=[mean] * len(xs), mode="lines", showlegend=False, hoverinfo="skip",
+                                              line=dict(color=_rgba(color, 0.55), width=1, dash="dot")), row=r, col=1)
                 band_fig.add_trace(go.Scatter(
-                    x=list(bus_data["Date"]) + list(bus_data["Date"])[::-1],
-                    y=[mean + std] * len(bus_data) + [mean - std] * len(bus_data),
-                    fill="toself", fillcolor="rgba(255,255,255,0.06)",
-                    line=dict(color="rgba(0,0,0,0)"), showlegend=False,
-                    hoverinfo="skip", name=f"{bus} band",
-                ))
-                # Actual mileage line
-                band_fig.add_trace(go.Scatter(
-                    x=bus_data["Date"], y=bus_data["Mileage (KM/L)"],
-                    mode="lines+markers", name=bus,
-                    line=dict(color=color, width=2),
-                    marker=dict(
-                        size=7,
-                        color=["#FF5252" if s == "🚨 Red flag" else "#FFB347" if s == "⚠️ Check" else color
-                               for s in bus_data["Status"]],
-                    ),
-                    hovertemplate="<b>%{fullData.name}</b><br>%{x}<br>%{y:.2f} km/L<extra></extra>",
-                ))
-            band_fig.update_layout(
-                xaxis_title="Date", yaxis_title="Mileage (KM/L)",
-                margin=dict(t=20, b=10, l=10, r=10),
-            )
-            _render_chart(_plotly_dark(band_fig), key="qo_chart_mileage_band")
-            st.caption("Halki shaded band = bus ka normal range (mean ± 1 std dev). Red/orange dots = flagged din.")
+                    x=xs, y=bus_data["Mileage (KM/L)"], mode="lines", name=str(bus), showlegend=False,
+                    line=dict(color=color, width=2.4, shape="spline", smoothing=0.35),
+                    hovertemplate=f"<b>{bus}</b>  %{{x|%d %b}}<br>%{{y:.2f}} km/L<extra></extra>"), row=r, col=1)
+                _fl = bus_data[bus_data["Status"].isin(["🚨 Red flag", "⚠️ Check"])]
+                if not _fl.empty:
+                    band_fig.add_trace(go.Scatter(
+                        x=list(pd.to_datetime(_fl["Date"])), y=_fl["Mileage (KM/L)"], mode="markers", showlegend=False,
+                        marker=dict(size=11, line=dict(width=2, color="rgba(255,255,255,0.9)"),
+                                    color=[C_BAD if s_ == "🚨 Red flag" else C_WARN for s_ in _fl["Status"]]),
+                        text=_fl["Status"], hovertemplate="%{text}<br>%{y:.2f} km/L<extra></extra>"), row=r, col=1)
+            band_fig = _plotly_dark(band_fig)
+            band_fig.update_layout(height=max(320, 200 * _nb), margin=dict(t=30, b=10, l=10, r=14), hovermode="closest",
+                                   hoverlabel=dict(bgcolor="rgba(20,24,48,0.92)", font=dict(size=12)), showlegend=False)
+            band_fig.update_xaxes(type="date", tickformat="%d %b", showgrid=False, tickangle=0, tickfont=dict(size=10))
+            band_fig.update_yaxes(gridcolor=_GRID, zeroline=False, tickfont=dict(size=10), title=None)
+            band_fig.update_annotations(font=dict(size=12))
+            _render_chart(band_fig, key="qo_chart_mileage_band")
+            st.caption("Halki patti = bus ka normal range (mean ± 1 std dev), dotted line = average. Laal/narangi dot = sirf flagged din.")
 
         # ── Vehicle Health Score — mileage + income + maintenance ek saath combine ──
         st.markdown("**🏥 Fleet Health Score**")
@@ -1406,20 +1453,13 @@ Every bullet must cite alert_rate_pct or mileage_vs_fleet_avg, not just describe
         if ipk_conductor.empty:
             st.info("Conductor data available nahi hai — vehicle records mein conductor fill karo.")
         else:
-            bar_colors = [COLORS[i % len(COLORS)] for i in range(len(ipk_conductor))]
-            fig = go.Figure(go.Bar(
-                x=ipk_conductor["Conductor"], y=ipk_conductor["Income_per_KM"],
-                marker_color=bar_colors,
-                text=ipk_conductor["Income_per_KM"], textposition="outside",
-                texttemplate="₹%{text}",
-            ))
-            max_v = ipk_conductor["Income_per_KM"].max()
-            fig.update_layout(
-                xaxis_title="Conductor", yaxis_title="Income per KM (₹)",
-                xaxis=dict(type="category"),
-                yaxis=dict(range=[0, max_v * 1.2], gridcolor="rgba(255,255,255,0.08)"),
-            )
-            _render_chart(_plotly_dark(fig), key="qo_chart_income_per_km")
+            fig = _bars(
+                ipk_conductor["Conductor"].astype(str).str.title().tolist(),
+                [dict(name="Income per KM", y=ipk_conductor["Income_per_KM"],
+                      color=[C_GOOD if i == 0 else C_ACCENT for i in range(len(ipk_conductor))])],
+                orientation="h", prefix="₹", suffix="/km", fmt="{:,.2f}", height=max(300, 40 * len(ipk_conductor) + 90),
+                ref_line=float(ipk_conductor["Income_per_KM"].mean()), ref_label="avg")
+            _render_chart(fig, key="qo_chart_income_per_km")
 
             # ── Conductor income/km deviation vs all-conductors average — ye
             #    fare-leakage wala hidden pattern nikaalta hai (high KM, low IPK) ──
@@ -1539,6 +1579,10 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.markdown("**Bus wise net profit (Payment ke hisaab se):**")
+        _nx = summary["Bus"].tolist()
+        _render_chart(_bars(_nx, [dict(name="Net (est.)", y=summary["Net"],
+                                       color=[C_GOOD if v >= 0 else C_BAD for v in summary["Net"]])],
+                            prefix="₹", height=300), key="qo_chart_net_by_bus")
 
         # ── Bus profitability segmentation — High Profit / Moderate / Loss-making ──
         bus_perf = summary.copy()
