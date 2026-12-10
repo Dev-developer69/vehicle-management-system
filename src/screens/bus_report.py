@@ -133,7 +133,6 @@ def _page_style():
                     radial-gradient(900px 500px at 12% -10%, rgba(255,255,255,0.07), transparent 60%),
                     __BG__ !important;
             }
-            [data-testid="stHeader"],
             [data-testid="stToolbar"],
             [data-testid="stDecoration"],
             #MainMenu {
@@ -141,6 +140,9 @@ def _page_style():
                 height: 0 !important;
                 visibility: hidden !important;
             }
+            header[data-testid="stHeader"] { background: transparent !important; }
+            [data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"], [data-testid="stExpandSidebarButton"] {
+                display: flex !important; visibility: visible !important; z-index: 999991 !important; }
             .block-container {
                 padding-top: 1.5rem !important;
                 padding-left: 1rem !important;
@@ -1767,7 +1769,7 @@ def bus_report_view():
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button("💾 Save Avg", key=f"br_save_rate_{bus_number}", width='stretch'):
             save_vehicle_fuel_rate(bus_number, cng_rate_input, diesel_rate_input)
-            st.success("✅ Avg saved!")
+            st.toast("✅ Avg saved!")
             st.rerun()
 
     # ── ✅ NEW — Data-driven mileage toggle. Off rehne par sab kuch bilkul
@@ -1833,7 +1835,7 @@ def bus_report_view():
                 pollution_validity=str(pollution_validity),
                 road_tax_validity=str(road_tax_validity),
             )
-            st.success("✅ Vehicle info saved!")
+            st.toast("✅ Vehicle info saved!")
             st.rerun()
 
     # ── Validity Status: dropdown ke bahar hi rahega, taaki band
