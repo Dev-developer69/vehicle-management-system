@@ -240,7 +240,7 @@ def _maintenance_vehicle_page():
                         m_labour_cost, m_item_cost, m_notes,
                         m_next_date, m_next_km if m_next_km else None, current_email,
                     )
-                    st.success(f"✅ Saved: {m_type} on {m_date}")
+                    st.toast(f"✅ Saved: {m_type} on {m_date}")
     
                     # ── Clear form fields ──
                     for k in [f"m_date_{bus_number}", f"m_type_{bus_number}", f"m_garage_{bus_number}",
@@ -323,7 +323,7 @@ def _maintenance_vehicle_page():
         sel = st.selectbox("Select record to delete", list(options.keys()), key=f"m_del_sel_{bus_number}")
         if confirm_button("Delete this record", key=f"m_del_btn_{bus_number}", type="primary"):
             delete_maintenance_record(bus_number, options[sel])
-            st.success(f"✅ Deleted: {sel}")
+            st.toast(f"✅ Deleted: {sel}")
             st.session_state.pop(fetch_key, None)
             st.rerun()
 
