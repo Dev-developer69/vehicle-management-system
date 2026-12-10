@@ -3,6 +3,7 @@ import html as _html
 import math
 import time
 import streamlit as st
+from src.ui.confirm import confirm_button
 import pandas as pd
 from datetime import date, timedelta
 from fpdf import FPDF
@@ -1332,13 +1333,13 @@ def _split_duty_section(bus_number: str, date_options: list):
                 driver_1=d1, driver_1_km=d1km, driver_2=d2, driver_2_km=d2km,
                 conductor_1=c1, conductor_1_km=c1km, conductor_2=c2, conductor_2_km=c2km,
             )
-            st.success(f"✅ {split_date} ka split duty saved!")
+            st.toast(f"✅ {split_date} ka split duty saved!")
             st.rerun()
     with bc2:
         if not existing.empty:
             if st.button("🗑️ Remove Split (is date ki)", key=f"sd_del_{bus_number}_{split_date}", width='stretch'):
                 delete_duty_split(bus_number, split_date)
-                st.success(f"✅ {split_date} ka split duty hata diya — ab normal 1.0 duty (Driver/Conductor Name field wale) apply hoga.")
+                st.toast(f"✅ {split_date} ka split duty hata diya — ab normal 1.0 duty (Driver/Conductor Name field wale) apply hoga.")
                 st.rerun()
 
     all_splits = get_duty_splits(bus_number, date_options)
@@ -1613,7 +1614,7 @@ def _editable_grid_impl(bus_number: str):
                 new_df = new_df.dropna(subset=["Date"])
                 new_df["Date"] = new_df["Date"].dt.date
                 st.session_state[key] = new_df
-                st.success(f"✅ {len(new_df)} rows extracted — baaki fields bhar ke Save karo")
+                st.toast(f"✅ {len(new_df)} rows extracted — baaki fields bhar ke Save karo")
                 st.rerun()
             else:
                 st.warning("⚠️ Extraction failed, fill manually.")
@@ -1717,7 +1718,7 @@ def _editable_grid_impl(bus_number: str):
                 st.session_state.pop(diesel_confirm_key, None)
                 st.session_state.pop(diesel_pending_key, None)
                 _bust_bus_cache(bus_number)
-                st.success(f"✅ {fuel_label(bus_number)} data update ho gaya (purani saari entries replace ho gayi)!")
+                st.toast(f"✅ {fuel_label(bus_number)} data update ho gaya (purani saari entries replace ho gayi)!")
                 st.rerun()
         with dc2:
             if st.button("➕ Add Diesel", key=f"diesel_add_{bus_number}", width='stretch'):
@@ -1727,7 +1728,7 @@ def _editable_grid_impl(bus_number: str):
                 st.session_state.pop(diesel_confirm_key, None)
                 st.session_state.pop(diesel_pending_key, None)
                 _bust_bus_cache(bus_number)
-                st.success(f"✅ Naya {fuel_label(bus_number)} fill add ho gaya (purani entries wahi rahengi)!")
+                st.toast(f"✅ Naya {fuel_label(bus_number)} fill add ho gaya (purani entries wahi rahengi)!")
                 st.rerun()
         with dc3:
             if st.button("❌ Cancel", key=f"diesel_cancel_{bus_number}", width='stretch'):
@@ -1989,7 +1990,7 @@ def _editable_grid_impl(bus_number: str):
             "Select date to delete", value=None, format="DD-MM-YYYY",
             key=f"del_date_{bus_number}",
         )
-        if st.button("Delete this record", key=f"del_btn_{bus_number}"):
+        if confirm_button("Delete this record", key=f"del_btn_{bus_number}"):
             if del_date is None:
                 st.warning("⚠️ Pehle ek date chuno.")
             else:
@@ -2476,7 +2477,7 @@ def _editable_grid_impl(bus_number: str):
             st.session_state[cfg_key] = get_vehicle_payment_config(bus_number)
             if _ok_rules:
                 st.session_state[_rules_key] = {"rule80_on": rule80_on, "rule85_on": rule85_on}
-                st.success("✅ Saved!")
+                st.toast("✅ Saved!")
                 st.rerun()
 
         # ── ✅ Poora payment hisaab ek hi function se (Bus Report bhi yahi use karta hai) — live widget values pass hoti hain ──
@@ -3152,7 +3153,7 @@ def diesel_view(bus_number: str = ""):
                 save_fuel_fill(bus_number, str(fill_date), save_qty, fill_rate)
                 st.session_state[_rk_key] = _rk + 1   # inputs reset
                 _bust_bus_cache(bus_number)
-                st.success("✅ Entry added!")
+                st.toast("✅ Entry added!")
                 st.rerun()
             elif fill_amount > 0:
                 st.warning("⚠️ Rate 0 se zyada daalo, tabhi Amount se quantity nikal sakti hai.")
@@ -3229,7 +3230,7 @@ def diesel_view(bus_number: str = ""):
         }
         if options:
             selected_label = st.selectbox("Entry chuno", options=list(options.keys()), key=f"del_fill_select_{bus_number}")
-            if st.button("Delete this entry", key=f"del_fill_btn_{bus_number}"):
+            if confirm_button("Delete this entry", key=f"del_fill_btn_{bus_number}"):
                 delete_fuel_fill(bus_number, options[selected_label])
                 st.success("✅ Entry delete ho gayi!")
                 _bust_bus_cache(bus_number)
@@ -3299,7 +3300,7 @@ def diesel_view(bus_number: str = ""):
                 "rate": universal_rate, "paid_amount": paid_amount, "payment_done": payment_done
             }
             st.session_state[edit_mode_key] = False
-            st.success("✅ Saved!")
+            st.toast("✅ Saved!")
             st.rerun()
     with btn_col2:
         if saved["payment_done"] and not st.session_state[edit_mode_key]:
