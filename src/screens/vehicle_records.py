@@ -369,26 +369,46 @@ def _trend_chart(pivot, bus_color_map, *, y_suffix="", dec=0, target=None, targe
     return fig, best
 
 
-def _donut(driver_days: pd.DataFrame, height=270):
-    """Ek bus ka driver-duty donut: beech me total din, patli ring, legend neeche."""
+def _donut_prep(driver_days: pd.DataFrame) -> pd.DataFrame:
+    """Donut + legend dono ke liye ek hi order/naam (Title Case, zyada din upar)."""
     d = driver_days.copy()
     d["Driver"] = d["Driver"].astype(str).str.title()
-    d = d.sort_values("Days", ascending=False)
+    return d.sort_values("Days", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def _donut_color(i: int) -> str:
+    return _DRIVER_PALETTE[i % len(_DRIVER_PALETTE)]
+
+
+def _donut(driver_days: pd.DataFrame, height=250):
+    """Ek bus ka driver-duty donut: beech me total din. Legend yahan nahi — naam neeche vertical list me
+    (_donut_legend_html), taaki saare buses ke donuts ka size ek jaisa rahe chahe naam kitne bhi hon."""
+    d = _donut_prep(driver_days)
     total = int(d["Days"].sum())
     fig = go.Figure(go.Pie(
         labels=d["Driver"], values=d["Days"], hole=0.64, sort=False,
-        marker=dict(colors=_DRIVER_PALETTE[:len(d)] if len(d) <= len(_DRIVER_PALETTE)
-                    else [_DRIVER_PALETTE[i % len(_DRIVER_PALETTE)] for i in range(len(d))],
+        marker=dict(colors=[_donut_color(i) for i in range(len(d))],
                     line=dict(color="rgba(15,18,40,0.9)", width=2)),
         textinfo="percent", textposition="inside", insidetextorientation="horizontal", textfont=dict(size=11),
         hovertemplate="<b>%{label}</b><br>%{value} din · %{percent}<extra></extra>"))
     fig = _plotly_dark(fig)
     fig.update_layout(
-        height=height, margin=dict(t=6, b=6, l=6, r=6), showlegend=True,
-        legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5, font=dict(size=10)),
+        height=height, margin=dict(t=6, b=6, l=6, r=6), showlegend=False,
         annotations=[dict(text=f"<b style='font-size:22px'>{total}</b><br><span style='font-size:10px;opacity:.7'>days</span>",
                           x=0.5, y=0.5, showarrow=False, font=dict(size=12))])
     return fig
+
+
+def _donut_legend_html(driver_days: pd.DataFrame) -> str:
+    """Driver naam ek ke neeche ek: rang ka dot + naam + kitne din."""
+    rows = []
+    for i, r in _donut_prep(driver_days).iterrows():
+        rows.append(
+            "<div style='display:flex;align-items:center;gap:8px;font-size:.85rem;margin:3px 0;'>"
+            f"<span style='width:10px;height:10px;border-radius:3px;background:{_donut_color(i)};flex:none;'></span>"
+            f"<span style='line-height:1.2;'>{_html.escape(str(r['Driver']))}</span>"
+            f"<span style='margin-left:auto;opacity:.65;white-space:nowrap;'>{int(r['Days'])}d</span></div>")
+    return "<div style='padding:2px 4px 6px;'>" + "".join(rows) + "</div>"
 
 
 def _maintenance_overdue_days(bus_number: str) -> int:
@@ -1101,6 +1121,7 @@ Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bull
             with donut_cols[i]:
                 st.markdown(f"**🚌 {bus}**")
                 _render_chart(_donut(driver_days), key=f"qo_chart_donut_{bus}")
+                st.markdown(_donut_legend_html(driver_days), unsafe_allow_html=True)
         st.caption("Har bus mein driver duty distribution")
 
     if _sel == _TAB_LABELS[4]:
