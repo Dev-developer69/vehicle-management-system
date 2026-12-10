@@ -1,4 +1,5 @@
 import streamlit as st
+from src.ui.confirm import confirm_button
 import pandas as pd
 from datetime import date
 from src.ui.home_base_layout import home_layout, background
@@ -320,7 +321,7 @@ def _maintenance_vehicle_page():
             for _, row in records_df.iterrows()
         }
         sel = st.selectbox("Select record to delete", list(options.keys()), key=f"m_del_sel_{bus_number}")
-        if st.button("Delete this record", key=f"m_del_btn_{bus_number}", type="primary"):
+        if confirm_button("Delete this record", key=f"m_del_btn_{bus_number}", type="primary"):
             delete_maintenance_record(bus_number, options[sel])
             st.success(f"✅ Deleted: {sel}")
             st.session_state.pop(fetch_key, None)
