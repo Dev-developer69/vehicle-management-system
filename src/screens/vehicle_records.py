@@ -40,13 +40,8 @@ from src.ml.festival_aware_income import (
 )
 from src.ui.excel_format import shift_period_back, _get_date_range, year_selectbox
 
-VEHICLE_MAP = {
-    "7389": "page_7389",
-    "2350": "page_2350",
-    "0303": "page_0303",
-    "3131": "page_3131",
-    "AT7389": "page_AT7389",
-}
+from src.config.vehicles import all_buses, page_state
+VEHICLE_MAP = {b: page_state(b) for b in all_buses()}
 
 # FALLBACK_MIN_MILEAGE aur MIN_HISTORY_FOR_ML ab src/ml/mileage_anomaly.py se import hote hain
 DIESEL_PRICE_PER_L = 95.69
