@@ -39,6 +39,8 @@ _MULTI_DAY_WINDOWS = {
     "bakrid": 2, "eid": 2, "dussehra": 2, "durga puja": 2, "navratri": 1,
 }
 
+HISTORY_YEARS = 3   # itne purane saal tak ke festivals load hote hain
+
 # ✅ STATIC FALLBACK — sirf tab use hota hai jab `holidays` library installed
 # na ho (fresh environment me pip install hone se pehle). Best-effort dates.
 FESTIVALS_FALLBACK_2026 = [
@@ -76,8 +78,11 @@ def _get_festival_list() -> list:
         return FESTIVALS_FALLBACK_2026
 
     today = date.today()
+    # ✅ Pichle saalon ke festivals bhi chahiye — warna historical records (baseline fit,
+    # backtest) ke festival din "normal din" maane jaate the. Aage ka 1 saal bhi.
+    years = list(range(today.year - HISTORY_YEARS, today.year + 2))
     try:
-        in_holidays = _holidays_lib.India(years=[today.year, today.year + 1])
+        in_holidays = _holidays_lib.India(years=years)
     except Exception:
         return FESTIVALS_FALLBACK_2026
 
