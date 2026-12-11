@@ -11,7 +11,7 @@ from src.ui.bento_ui import bento_layout, is_light
 from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase
 from src.database.db import (
-    get_diesel_rate_payment, get_km_combines, get_diesel_records_raw,
+    fetch_all, get_diesel_rate_payment, get_km_combines, get_diesel_records_raw,
     get_income_records_raw, get_dated_diesel_records_raw, get_maintenance_records,
     get_vehicle_payment_config, get_fuel_fills,
     get_conductor_income_records_raw, get_dated_income_records_raw,
@@ -656,22 +656,23 @@ def quick_overview(bus_list: list):
         cols_sel = "bus_number, date, driver_name, conductor_name, actual_km, scheduled_km, income, gross_income, diesel, diesel_km, status, next_period"
         prev_start, prev_end = shift_period_back(year, sel_month, sel_period)
 
-        normal_res = supabase.table("vehicle_records") \
-            .select(cols_sel) \
-            .in_("bus_number", bus_list) \
-            .gte("date", str(start)) \
-            .lte("date", str(end)) \
-            .execute()
-        normal_rows = [r for r in (normal_res.data or []) if not r.get("next_period")]
+        # ✅ fetch_all: quarterly/half-yearly/yearly period me 5 buses ke 1000+ rows ho sakte hain —
+        # paginated fetch ke bina purane/naye rows chup-chaap cut ho jaate the.
+        normal_all = fetch_all(lambda: supabase.table("vehicle_records")
+                               .select(cols_sel)
+                               .in_("bus_number", bus_list)
+                               .gte("date", str(start))
+                               .lte("date", str(end))
+                               .order("date").order("bus_number"))
+        normal_rows = [r for r in normal_all if not r.get("next_period")]
 
-        shifted_res = supabase.table("vehicle_records") \
-            .select(cols_sel) \
-            .in_("bus_number", bus_list) \
-            .gte("date", str(prev_start)) \
-            .lte("date", str(prev_end)) \
-            .eq("next_period", True) \
-            .execute()
-        shifted_rows = shifted_res.data or []
+        shifted_rows = fetch_all(lambda: supabase.table("vehicle_records")
+                                 .select(cols_sel)
+                                 .in_("bus_number", bus_list)
+                                 .gte("date", str(prev_start))
+                                 .lte("date", str(prev_end))
+                                 .eq("next_period", True)
+                                 .order("date").order("bus_number"))
         st.session_state[cache_key] = normal_rows + shifted_rows
 
     rows = st.session_state[cache_key]
@@ -737,7 +738,7 @@ def quick_overview(bus_list: list):
         get_income_records_raw(list(df["bus_number"].unique()))
     )
     df["income_zscore"] = df.apply(
-        lambda r: income_zscore(r["bus_number"], r["income_per_km"], income_baseline), axis=1
+        lambda r: income_zscore(r["bus_number"], r["income_per_km"], income_baseline, r["date"]), axis=1
     )
 
     summary = df.groupby("bus_number").agg(
@@ -1250,14 +1251,15 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
                     # multiplier se ek adjusted heads-up bhi dikha do
                     fest_soon = get_upcoming_festivals(days_ahead=15)
                     if fest_soon:
-                        multipliers = estimate_festival_income_multiplier(income_raw)
-                        avg_mult = (sum(m["multiplier"] for m in multipliers.values()) / len(multipliers)) if multipliers else 1.3
+                        # ✅ Festival uplift sirf festival-window ke dino par lagta hai (poore
+                        # 15 din par nahi) — forecast_income(festival_aware=True) wahi karta hai.
+                        fest_forecast = forecast_income(income_raw, forecast_days=15, festival_aware=True)
                         total_forecast = sum(f["forecast_income"] for f in income_forecast.values())
-                        boosted = total_forecast * avg_mult
+                        boosted = sum(f["forecast_income"] for f in fest_forecast.values())
                         st.info(
-                            f"🎉 {fest_soon[0]['name']} isi window mein aa raha hai — historically income "
-                            f"~{avg_mult:.1f}x tak badhta hai. Adjusted estimate: ~₹{boosted:,.0f} "
-                            f"(plain trend forecast: ₹{total_forecast:,.0f})"
+                            f"🎉 {fest_soon[0]['name']} isi window mein aa raha hai — festival dino par income "
+                            f"historically badhta hai. Adjusted estimate: ~₹{boosted:,.0f} "
+                            f"(normal-din forecast: ₹{total_forecast:,.0f})"
                         )
 
             if has_diesel and has_income:
@@ -1385,9 +1387,9 @@ Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet a
 
         # ── Multivariate Anomaly Detection — mileage + income + KM ek saath dekh kar pattern pakadta hai ──
         st.markdown("**🧬 Combined (Multivariate) Anomaly Detection**")
-        st.caption("Mileage + Income + KM ek saath dekh kar pattern anomaly pakadta hai (Isolation Forest)")
+        st.caption("Mileage + Income + KM ek saath dekh kar pattern anomaly pakadta hai (Robust Mahalanobis distance; bus ke kam se kam 60 records chahiye)")
         mv_input = df[df["actual_km"] > 0][
-            ["bus_number", "date_str", "driver_name", "km_per_litre", "income_per_km", "actual_km"]
+            ["bus_number", "date", "date_str", "driver_name", "km_per_litre", "income_per_km", "actual_km"]
         ].copy()
         mv_result = detect_multivariate_anomalies(mv_input)
         mv_flags = mv_result[mv_result["is_anomaly"] == True].sort_values("anomaly_score")
@@ -1426,7 +1428,7 @@ Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet a
             )
 
         _show_insight(f"""
-Anomaly detection: per-bus ML baseline (mean ± std deviation), z-score <= -1.5 flags Check, <= -2.5 flags Red flag. Naye bus fallback reference: {FALLBACK_MIN_MILEAGE} km/L tak {MIN_HISTORY_FOR_ML} records na ho jaayein.
+Anomaly detection: per-bus robust ML baseline (median ± MAD), z-score <= -1.5 (ya bahut zyada high mileage) flags Check, <= -2.5 flags Red flag. Naye bus fallback reference: {FALLBACK_MIN_MILEAGE} km/L tak {MIN_HISTORY_FOR_ML} records na ho jaayein.
 Per-bus alert rate and mileage vs fleet average: {alert_rate_by_bus}
 Fleet average mileage: {fleet_avg_mileage} km/L
 Red flags (diesel taken, 0 KM): {len(red_flags)}
@@ -1541,10 +1543,10 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 
         # ── Income anomaly detection (baseline pehle se compute ho chuka hai upar) ──
         day_income = df[df["actual_km"] > 0][
-            ["date_str", "bus_number", "driver_name", "actual_km", "income", "income_per_km"]
+            ["date", "date_str", "bus_number", "driver_name", "actual_km", "income", "income_per_km"]
         ].copy()
         day_income["Alert"] = day_income.apply(
-            lambda r: income_alert_status(r["bus_number"], r["actual_km"], r["income_per_km"], income_baseline),
+            lambda r: income_alert_status(r["bus_number"], r["actual_km"], r["income_per_km"], income_baseline, r["date"]),
             axis=1,
         )
         income_flags = day_income[day_income["Alert"].isin(["🚨 Red flag", "⚠️ Check"])]
