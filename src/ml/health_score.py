@@ -5,6 +5,13 @@ Dashboard pe ek hi jagah fleet ki overall health dikhane ke liye.
 """
 
 
+# Tunable weights — yahin badlo, logic me haath mat lagao
+Z_PENALTY_PER_SIGMA   = 10    # har 1σ neeche => itne points kate
+MAX_Z_PENALTY         = 30    # mileage ya income ka max penalty
+OVERDUE_PENALTY_PER_DAY = 2
+MAX_OVERDUE_PENALTY   = 40
+
+
 def compute_health_score(avg_mileage_z, avg_income_z, maintenance_overdue_days: int = 0) -> dict:
     """avg_mileage_z / avg_income_z: us bus ke current period ke average
     z-scores (None ho sakta hai agar ML baseline abhi ready nahi).
@@ -15,19 +22,19 @@ def compute_health_score(avg_mileage_z, avg_income_z, maintenance_overdue_days: 
     reasons = []
 
     if avg_mileage_z is not None and avg_mileage_z < 0:
-        penalty = min(30, abs(avg_mileage_z) * 10)
+        penalty = min(MAX_Z_PENALTY, abs(avg_mileage_z) * Z_PENALTY_PER_SIGMA)
         score -= penalty
         if penalty > 5:
             reasons.append(f"Mileage average se {abs(avg_mileage_z):.1f}σ neeche hai")
 
     if avg_income_z is not None and avg_income_z < 0:
-        penalty = min(30, abs(avg_income_z) * 10)
+        penalty = min(MAX_Z_PENALTY, abs(avg_income_z) * Z_PENALTY_PER_SIGMA)
         score -= penalty
         if penalty > 5:
             reasons.append(f"Income average se {abs(avg_income_z):.1f}σ neeche hai")
 
     if maintenance_overdue_days and maintenance_overdue_days > 0:
-        penalty = min(40, maintenance_overdue_days * 2)
+        penalty = min(MAX_OVERDUE_PENALTY, maintenance_overdue_days * OVERDUE_PENALTY_PER_DAY)
         score -= penalty
         reasons.append(f"Maintenance {maintenance_overdue_days} din se overdue hai")
 
