@@ -96,6 +96,7 @@ def home_page():
         ("Bus Report",          ":material/directions_bus:", 'bus_report',   'btn_bus_report',  br),
         ("Bus Ledger",          ":material/menu_book:",    'bus_ledger',     'btn_bus_ledger',  br),
         ("Analytics",           ":material/analytics:",    'analytics',      'btn_analytics',   is_admin_or_manager()),
+        ("ML Hub",              ":material/model_training:", 'ml_hub',       'btn_ml_hub',      is_admin_or_manager()),
         ("AI Analyst",          ":material/psychology:",   'ai_analyst',     'btn_ai_analyst',  True),
     ]
 
