@@ -29,6 +29,7 @@ from src.screens.mileage_alert import render as mileage_alert_page  # ✅ NEW �
 from src.screens.staff_scorecard import render as staff_scorecard_page  # ✅ NEW — Staff Scorecard
 from src.screens.fleet_dashboard import render as fleet_dash_page  # ✅ NEW — Fleet Dashboard
 from src.screens.analytics_hub import render as analytics_hub_page  # ✅ NEW — Analytics hub
+from src.screens.ml_hub import render as ml_hub_page  # ✅ NEW — ML Hub (models + accuracy)
 from src.database.auth import (
     login_page, is_logged_in, get_current_role,
     get_accessible_vehicles, is_admin_or_manager,
@@ -123,6 +124,7 @@ ANALYTICS_PAGES = {
     'mileage_alert': mileage_alert_page,
     'staff_score': staff_scorecard_page,
     'fleet_dash': fleet_dash_page,  # ✅ NEW — Fleet Dashboard
+    'ml_hub': ml_hub_page,  # ✅ NEW — ML Hub (saare ML models + accuracy)
 }
 
 # ✅ Jo pages paisa (income/expense/salary/bachat) ke hain — view-only user ke liye band
