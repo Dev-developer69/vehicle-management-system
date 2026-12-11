@@ -30,8 +30,69 @@ import pandas as pd
 MIN_DAYS_FOR_FORECAST = 5  # itne diesel-days na ho to forecast unreliable hai
 
 
+RATE_WINDOW_DAYS = 30   # recent itne CALENDAR din ka total diesel / din = daily rate
+
+
 def forecast_diesel(raw_rows: list, forecast_days: int = 15) -> dict:
     """raw_rows: list of {"bus_number", "date", "diesel"} dicts, diesel > 0 wale.
+
+    Pehle: sirf diesel-bhare dino ka average x forecast_days — agar har din fill
+    nahi hota to forecast zyada aata tha (non-fill din ignore hote the) aur
+    polyfit lumpy fills par noisy tha. Ab: daily rate = last 30 CALENDAR din ka
+    total diesel / 30 (leave/non-fill din bhi count), forecast = rate x days.
+    Trend: window ke pichle aadhe hisse ka rate vs pehle aadhe ka (+-10% se zyada
+    => badh raha / ghat raha).
+    Returns: {bus: {"forecast_litres","avg_daily","trend","days_used"}}"""
+    if not raw_rows:
+        return {}
+
+    ddf = pd.DataFrame(raw_rows)
+    if ddf.empty or "diesel" not in ddf.columns or "date" not in ddf.columns:
+        return {}
+
+    ddf["diesel"] = pd.to_numeric(ddf["diesel"], errors="coerce")
+    ddf["date"]   = pd.to_datetime(ddf["date"], errors="coerce")
+    ddf = ddf.dropna(subset=["diesel", "date"])
+    ddf = ddf[ddf["diesel"] > 0]
+    if ddf.empty:
+        return {}
+
+    results = {}
+    for bus, g in ddf.groupby("bus_number"):
+        g = g.sort_values("date")
+        last = g["date"].max()
+        span = int(min(RATE_WINDOW_DAYS, (last - g["date"].min()).days + 1))
+        win = g[g["date"] > last - pd.Timedelta(days=span)]
+        avg_daily = float(win["diesel"].sum() / span)
+
+        if len(g) < MIN_DAYS_FOR_FORECAST or span < 14:
+            trend_label = "abhi seekh raha hai"
+        else:
+            half = span // 2
+            cut = last - pd.Timedelta(days=half)
+            recent_rate = win[win["date"] > cut]["diesel"].sum() / half
+            earlier_rate = win[win["date"] <= cut]["diesel"].sum() / (span - half)
+            if earlier_rate <= 0:
+                trend_label = "➡️ Stable"
+            elif recent_rate > earlier_rate * 1.10:
+                trend_label = "📈 Badh raha hai"
+            elif recent_rate < earlier_rate * 0.90:
+                trend_label = "📉 Ghat raha hai"
+            else:
+                trend_label = "➡️ Stable"
+
+        results[bus] = {
+            "forecast_litres": round(avg_daily * forecast_days, 1),
+            "avg_daily": round(avg_daily, 2),
+            "trend": trend_label,
+            "days_used": len(win),
+        }
+    return results
+
+
+def forecast_diesel_legacy(raw_rows: list, forecast_days: int = 15) -> dict:
+    """PURANA method (fill-days ka average + polyfit) — sirf backtest comparison ke liye.
+    raw_rows: list of {"bus_number", "date", "diesel"} dicts, diesel > 0 wale.
     Har bus ke liye agle `forecast_days` din ka expected total diesel (litres)
     forecast karta hai — linear trend (slope) + average ka combination.
     Returns: {bus_number: {"forecast_litres": float, "avg_daily": float,
