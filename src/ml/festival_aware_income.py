@@ -102,10 +102,11 @@ def estimate_festival_income_multiplier(raw_rows: list) -> dict:
 
     results = {}
     for bus, g in df.groupby("bus_number"):
-        normal_avg   = g.loc[~g["is_festival"], "income_per_km"].mean()
-        festival_avg = g.loc[g["is_festival"], "income_per_km"].mean()
+        # median (mean nahi) — ek galat/outlier din multiplier ko nahi bigaadta
+        normal_avg   = g.loc[~g["is_festival"], "income_per_km"].median()
+        festival_avg = g.loc[g["is_festival"], "income_per_km"].median()
         festival_n   = int(g["is_festival"].sum())
-        if pd.isna(normal_avg) or normal_avg <= 0 or pd.isna(festival_avg) or festival_n < 2:
+        if pd.isna(normal_avg) or normal_avg <= 0 or pd.isna(festival_avg) or festival_n < 3:
             results[bus] = {"multiplier": 1.3, "basis_records": festival_n}  # default assumption tak data na ho
             continue
         results[bus] = {
