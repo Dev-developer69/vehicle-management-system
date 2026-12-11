@@ -1,5 +1,6 @@
 import json
 import time
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -78,6 +79,22 @@ def _to_df(rows, rename: dict, cols: list) -> pd.DataFrame:
         if c not in df.columns:
             df[c] = None
     return df[cols]
+
+
+def fetch_all(make_query, page: int = 1000) -> list:
+    """Supabase/PostgREST ek call me default max 1000 rows deta hai — usse zyada
+    history wali tables (vehicle_records, fuel_fills) me purane/naye rows chup-chaap
+    cut ho jaate hain. Ye helper range() se saare pages fetch karke jod deta hai.
+    make_query: bina argument ka callable jo HAR BAAR fresh query-builder return kare
+    (jaise `lambda: supabase.table("t").select("*").order("date")`), kyunki
+    builder ko dobara use karna safe nahi hota."""
+    out, start = [], 0
+    while True:
+        batch = make_query().range(start, start + page - 1).execute().data or []
+        out.extend(batch)
+        if len(batch) < page:
+            return out
+        start += page
 
 
 def _safe_int(val):
@@ -283,10 +300,10 @@ def save_vehicle_records(bus_number: str, df: pd.DataFrame, fields_to_update: li
 
 @_session_cached
 def get_vehicle_records(bus_number: str) -> pd.DataFrame:
-    res = supabase.table("vehicle_records").select("*").eq("bus_number", bus_number).order("date", desc=True).execute()
+    _rows = fetch_all(lambda: supabase.table("vehicle_records").select("*").eq("bus_number", bus_number).order("date", desc=True))
     cols = ["Date", "Status", "Driver Name", "Conductor Name", "Scheduled KM", "Actual KM",
             "Diesel", "Diesel KM", "Income", "Gross Income", "Remark", "Next"]
-    df = _to_df(res.data or [], {
+    df = _to_df(_rows, {
         "date": "Date", "status": "Status", "driver_name": "Driver Name", "conductor_name": "Conductor Name",
         "scheduled_km": "Scheduled KM", "actual_km": "Actual KM", "diesel": "Diesel", "diesel_km": "Diesel KM",
         "income": "Income", "gross_income": "Gross Income", "remark": "Remark", "next_period": "Next",
@@ -615,11 +632,13 @@ def get_driver_salary(bus_number: str = "") -> pd.DataFrame:
 
 
 def get_salary_check(from_date: str = None, to_date: str = None, bus_numbers: list = None) -> pd.DataFrame:
-    query = supabase.table("vehicle_records").select("driver_name, bus_number, date, status")
-    if from_date: query = query.gte("date", from_date)
-    if to_date: query = query.lte("date", to_date)
-    if bus_numbers: query = query.in_("bus_number", bus_numbers)
-    res = query.execute()
+    def _q():
+        query = supabase.table("vehicle_records").select("driver_name, bus_number, date, status")
+        if from_date: query = query.gte("date", from_date)
+        if to_date: query = query.lte("date", to_date)
+        if bus_numbers: query = query.in_("bus_number", bus_numbers)
+        return query.order("date").order("bus_number")
+    res = SimpleNamespace(data=fetch_all(_q))   # ✅ 1000-row cap se bachne ke liye paginated
     empty = pd.DataFrame(columns=["Sr No", "Driver Name", "Bus Number", "Duties", "Salary Due", "Salary Given", "Remaining"])
     if not res.data:
         return empty
@@ -737,10 +756,13 @@ def get_all_driver_rates(bus_numbers: list = None) -> pd.DataFrame:
 
 
 def get_drivers_for_buses(bus_numbers: list = None) -> list:
-    query = supabase.table("vehicle_records").select("driver_name, bus_number")
-    if bus_numbers:
-        query = query.in_("bus_number", bus_numbers)
-    res = query.execute()
+    def _q():
+        query = supabase.table("vehicle_records").select("driver_name, bus_number")
+        if bus_numbers:
+            query = query.in_("bus_number", bus_numbers)
+        return query.order("date").order("bus_number")
+    # ✅ Paginated — pehle 1000-row cap ki wajah se kuch drivers dropdown se gayab ho sakte the
+    res = SimpleNamespace(data=fetch_all(_q))
     if not res.data:
         return []
     # ✅ Case-insensitive dedup — "Avdhesh" aur "avdhesh" alag-alag dropdown
@@ -1154,16 +1176,16 @@ def get_avg_daily_km(bus_number: str, days: int = 30) -> float:
 def get_diesel_records_raw(bus_numbers: list) -> list:
     if not bus_numbers:
         return []
-    return supabase.table("vehicle_records").select("bus_number, diesel, diesel_km") \
-        .in_("bus_number", bus_numbers).gt("diesel", 0).execute().data or []
+    return fetch_all(lambda: supabase.table("vehicle_records").select("bus_number, date, diesel, diesel_km")
+                     .in_("bus_number", bus_numbers).gt("diesel", 0).order("date").order("bus_number"))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_income_records_raw(bus_numbers: list) -> list:
     if not bus_numbers:
         return []
-    return supabase.table("vehicle_records").select("bus_number, income, actual_km") \
-        .in_("bus_number", bus_numbers).gt("actual_km", 0).execute().data or []
+    return fetch_all(lambda: supabase.table("vehicle_records").select("bus_number, date, income, actual_km")
+                     .in_("bus_number", bus_numbers).gt("actual_km", 0).order("date").order("bus_number"))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1173,8 +1195,8 @@ def get_conductor_income_records_raw(bus_numbers: list) -> list:
     liye — per-record conductor + date + income + actual_km."""
     if not bus_numbers:
         return []
-    return supabase.table("vehicle_records").select("bus_number, date, conductor_name, income, actual_km") \
-        .in_("bus_number", bus_numbers).gt("actual_km", 0).order("date").execute().data or []
+    return fetch_all(lambda: supabase.table("vehicle_records").select("bus_number, date, conductor_name, income, actual_km")
+                     .in_("bus_number", bus_numbers).gt("actual_km", 0).order("date").order("bus_number"))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1183,16 +1205,16 @@ def get_dated_income_records_raw(bus_numbers: list) -> list:
     baseline (src/ml/festival_aware_income.py) ke liye — per-day bus income."""
     if not bus_numbers:
         return []
-    return supabase.table("vehicle_records").select("bus_number, date, income, actual_km") \
-        .in_("bus_number", bus_numbers).gt("income", 0).order("date").execute().data or []
+    return fetch_all(lambda: supabase.table("vehicle_records").select("bus_number, date, income, actual_km")
+                     .in_("bus_number", bus_numbers).gt("income", 0).order("date").order("bus_number"))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_dated_diesel_records_raw(bus_numbers: list) -> list:
     if not bus_numbers:
         return []
-    return supabase.table("vehicle_records").select("bus_number, date, diesel") \
-        .in_("bus_number", bus_numbers).gt("diesel", 0).order("date").execute().data or []
+    return fetch_all(lambda: supabase.table("vehicle_records").select("bus_number, date, diesel")
+                     .in_("bus_number", bus_numbers).gt("diesel", 0).order("date").order("bus_number"))
 
 
 
@@ -1201,8 +1223,8 @@ def get_all_fuel_fills(bus_number: str) -> pd.DataFrame:
     """Saari (ever, date-range-limited nahi) fuel_fills entries — interval-
     mileage computation ke liye poori history chahiye hoti hai, kyunki
     interval kisi bhi period-boundary se pehle shuru ho sakta hai."""
-    res = supabase.table("fuel_fills").select("*").eq("bus_number", bus_number).order("date").order("created_at").execute()
-    return _to_df(res.data or [], {"date": "Date", "quantity": "Quantity", "rate": "Rate", "amount": "Amount"},
+    _fills = fetch_all(lambda: supabase.table("fuel_fills").select("*").eq("bus_number", bus_number).order("date").order("created_at"))
+    return _to_df(_fills, {"date": "Date", "quantity": "Quantity", "rate": "Rate", "amount": "Amount"},
                   ["id", "Date", "Quantity", "Rate", "Amount"])
 
 # ──────────────────────────────────────────────────────────────
