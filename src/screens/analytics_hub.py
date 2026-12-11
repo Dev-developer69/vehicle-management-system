@@ -13,6 +13,7 @@ CARDS = [
     ("💰 Profit per Bus", "Kis bus mein paisa bana, kis mein nahi, aur kyu", "hub_profit_bus", "profit_bus", "#34D399", "#16A34A"),
     ("⛽ Mileage Drop Alert", "Mileage girawat — driver ka asar ya maintenance?", "hub_mileage_alert", "mileage_alert", "#FFB347", "#d97706"),
     ("🧑‍✈️ Staff Scorecard", "Driver/Conductor ranking: income, KM, mileage, absence", "hub_staff_score", "staff_score", "#7B8CFF", "#4f46e5"),
+    ("🤖 ML Hub", "Saare ML models, forecast, anomalies aur accuracy — ek jagah", "hub_ml_hub", "ml_hub", "#C084FC", "#9333EA"),
 ]
 
 
