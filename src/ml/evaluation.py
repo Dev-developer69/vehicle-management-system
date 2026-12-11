@@ -1,0 +1,188 @@
+"""
+Model evaluation — ML Hub page aur scripts/backtest.py dono yahin se chalte hain.
+
+1) Forecast backtest (rolling-origin): har `step` din par origin chuno, sirf origin tak ka
+   data do, agle `horizon` din ka forecast lo aur asli total se compare karo.
+   WAPE = sum|err| / sum(actual)  (kam = behtar), Accuracy ~ (1 - WAPE) x 100.
+   Purana (legacy) aur naya method same windows par compare hote hain.
+
+2) Anomaly injection test: anomaly detectors ke paas "sahi/galat" labels nahi hote, isliye
+   accuracy ko is tarah naapte hain — har point ko walk-forward (sirf pichla history dekh ke)
+   score karo, phir wahi point `drop_pct` girawat ke saath dobara score karo:
+     false alarm = clean points jo flag hue,  detection = girawat wale points jo flag hue.
+   Purane (mean/std) aur naye (median/MAD) detector ko same points par compare karte hain.
+"""
+from datetime import timedelta
+
+import numpy as np
+import pandas as pd
+
+from src.ml.robust_stats import robust_center_scale
+from src.ml.income_forecast import forecast_income, forecast_income_legacy
+from src.ml.diesel_forecast import forecast_diesel, forecast_diesel_legacy
+from src.ml import mileage_anomaly as _mil
+from src.ml import income_anomaly as _inc
+
+
+# ══════════════════════════════════════════════
+# 1. FORECAST BACKTEST
+# ══════════════════════════════════════════════
+def run_forecast_backtest(df: pd.DataFrame, horizon: int = 15, step: int = 7, min_history_days: int = 60) -> pd.DataFrame:
+    """df columns: bus_number, date, income, actual_km, diesel (missing columns / NaN chalte hain).
+    Returns: ek row per (bus, origin) — actual vs legacy vs new forecast."""
+    df = df.copy()
+    for c in ("income", "actual_km", "diesel"):
+        if c not in df.columns:
+            df[c] = np.nan
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["bus_number"] = df["bus_number"].astype(str)
+    df = df.dropna(subset=["date"])
+
+    results = []
+    for bus, g in df.groupby("bus_number"):
+        first, last = g["date"].min(), g["date"].max()
+        origin = first + timedelta(days=min_history_days)
+        while origin + timedelta(days=horizon) <= last:
+            hist = g[g["date"] <= origin]
+            fut = g[(g["date"] > origin) & (g["date"] <= origin + timedelta(days=horizon))]
+            inc_rows = hist[hist["income"] > 0][["bus_number", "date", "income", "actual_km"]].astype({"date": str}).to_dict("records")
+            die_rows = hist[hist["diesel"] > 0][["bus_number", "date", "diesel"]].astype({"date": str}).to_dict("records")
+            rec = {
+                "bus": bus, "origin": origin.date(),
+                "actual_income": float(fut["income"].fillna(0).sum()),
+                "actual_diesel": float(fut["diesel"].fillna(0).sum()),
+            }
+            if inc_rows:
+                rec["income_new"] = forecast_income(inc_rows, horizon, start_date=origin.date()).get(bus, {}).get("forecast_income")
+                rec["income_legacy"] = forecast_income_legacy(inc_rows, horizon).get(bus, {}).get("forecast_income")
+            if die_rows:
+                rec["diesel_new"] = forecast_diesel(die_rows, horizon).get(bus, {}).get("forecast_litres")
+                rec["diesel_legacy"] = forecast_diesel_legacy(die_rows, horizon).get(bus, {}).get("forecast_litres")
+            results.append(rec)
+            origin += timedelta(days=step)
+    return pd.DataFrame(results)
+
+
+def wape(actual: pd.Series, pred: pd.Series):
+    m = actual.notna() & pred.notna()
+    if not m.any():
+        return None
+    return float((actual[m] - pred[m]).abs().sum() / max(actual[m].abs().sum(), 1e-9))
+
+
+def summarize_backtest(res: pd.DataFrame) -> pd.DataFrame:
+    """Per bus + ALL: windows, WAPE (legacy/new), accuracy %, winner."""
+    if res.empty:
+        return pd.DataFrame()
+    rows = []
+    for bus, g in list(res.groupby("bus")) + [("ALL", res)]:
+        row = {"bus": bus, "windows": len(g)}
+        for tgt, a in (("income", "actual_income"), ("diesel", "actual_diesel")):
+            w = {}
+            for m in ("legacy", "new"):
+                col = f"{tgt}_{m}"
+                w[m] = wape(g[a], g[col]) if col in g else None
+                row[f"{tgt}_{m}_wape"] = w[m]
+                row[f"{tgt}_{m}_acc"] = None if w[m] is None else max(0.0, (1 - w[m]) * 100)
+            if w["legacy"] is None or w["new"] is None:
+                row[f"{tgt}_winner"] = "—"
+            else:
+                row[f"{tgt}_winner"] = "✅ Naya" if w["new"] <= w["legacy"] else "⚠️ Purana"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# ══════════════════════════════════════════════
+# 2. ANOMALY INJECTION TEST
+# ══════════════════════════════════════════════
+def mileage_series(raw_rows: list) -> dict:
+    """{bus: np.array of km/L (chronological, physically-possible only)}"""
+    if not raw_rows:
+        return {}
+    df = pd.DataFrame(raw_rows)
+    if df.empty or not {"diesel", "diesel_km"}.issubset(df.columns):
+        return {}
+    df["diesel"] = pd.to_numeric(df["diesel"], errors="coerce")
+    df["diesel_km"] = pd.to_numeric(df["diesel_km"], errors="coerce")
+    df = df[(df["diesel"] > 0) & (df["diesel_km"] > 0)]
+    if "date" in df.columns:
+        df = df.assign(date=pd.to_datetime(df["date"], errors="coerce")).sort_values("date", kind="stable")
+    df["v"] = df["diesel_km"] / df["diesel"]
+    out = {}
+    for bus, g in df.groupby("bus_number"):
+        lo, hi = _mil._bounds(str(bus))
+        v = g["v"][(g["v"] >= lo) & (g["v"] <= hi)].values
+        if len(v):
+            out[str(bus)] = v
+    return out
+
+
+def income_per_km_series(raw_rows: list) -> dict:
+    if not raw_rows:
+        return {}
+    df = pd.DataFrame(raw_rows)
+    if df.empty or not {"income", "actual_km"}.issubset(df.columns):
+        return {}
+    df["income"] = pd.to_numeric(df["income"], errors="coerce")
+    df["actual_km"] = pd.to_numeric(df["actual_km"], errors="coerce")
+    df = df[(df["income"] > 0) & (df["actual_km"] > 0)]
+    if "date" in df.columns:
+        df = df.assign(date=pd.to_datetime(df["date"], errors="coerce")).sort_values("date", kind="stable")
+    df["v"] = df["income"] / df["actual_km"]
+    return {str(b): g["v"].values for b, g in df.groupby("bus_number") if len(g)}
+
+
+def _legacy_flag(prev: np.ndarray, x: float, thr: float):
+    """PURANA detector: poori history ka mean/std, kam se kam 5 records."""
+    if len(prev) < 5:
+        return None
+    sd = float(np.std(prev))
+    if sd <= 0:
+        return None
+    return (x - float(np.mean(prev))) / sd <= thr
+
+
+def _new_flag(prev: np.ndarray, x: float, thr: float, min_hist: int, window: int, min_rel: float):
+    """NAYA detector: recent window ka median/MAD, kam se kam `min_hist` records."""
+    prev = prev[-window:]
+    if len(prev) < min_hist:
+        return None
+    med, scale = robust_center_scale(prev, min_rel_spread=min_rel)
+    return (x - med) / scale <= thr
+
+
+def injection_test(series_by_bus: dict, kind: str = "mileage", drop_pct: float = 20.0, max_points: int = 300) -> pd.DataFrame:
+    """kind: "mileage" ya "income". Returns per-bus + ALL: Points, false-alarm % aur detection %
+    (legacy vs new) — dono sirf un points par jahan DONO detectors active hon (fair comparison)."""
+    if kind == "mileage":
+        thr, min_hist, window, min_rel = _mil.CHECK_Z_THRESHOLD, _mil.MIN_HISTORY_FOR_ML, _mil.WINDOW, _mil.MIN_REL_SPREAD
+    else:
+        thr, min_hist, window, min_rel = _inc.CHECK_Z_THRESHOLD, _inc.MIN_HISTORY_FOR_ML, _inc.WINDOW, _inc.MIN_REL_SPREAD
+    factor = 1 - drop_pct / 100.0
+
+    per_bus, all_counts = [], np.zeros(5)   # n, legacy_fa, new_fa, legacy_det, new_det
+    for bus, vals in sorted(series_by_bus.items()):
+        start = max(min_hist, len(vals) - max_points)
+        n = lfa = nfa = ldet = ndet = 0
+        for i in range(start, len(vals)):
+            prev, x = vals[:i], float(vals[i])
+            l_clean, n_clean = _legacy_flag(prev, x, thr), _new_flag(prev, x, thr, min_hist, window, min_rel)
+            l_inj, n_inj = _legacy_flag(prev, x * factor, thr), _new_flag(prev, x * factor, thr, min_hist, window, min_rel)
+            if None in (l_clean, n_clean, l_inj, n_inj):
+                continue
+            n += 1
+            lfa += l_clean; nfa += n_clean; ldet += l_inj; ndet += n_inj
+        if n:
+            per_bus.append((bus, n, lfa, nfa, ldet, ndet))
+            all_counts += np.array([n, lfa, nfa, ldet, ndet], dtype=float)
+
+    def _row(bus, n, lfa, nfa, ldet, ndet):
+        return {"Bus": bus, "Points": int(n),
+                "legacy_false_alarm": 100 * lfa / n, "new_false_alarm": 100 * nfa / n,
+                "legacy_detection": 100 * ldet / n, "new_detection": 100 * ndet / n}
+
+    rows = [_row(*r) for r in per_bus]
+    if all_counts[0] > 0:
+        rows.append(_row("ALL", *all_counts))
+    return pd.DataFrame(rows)
