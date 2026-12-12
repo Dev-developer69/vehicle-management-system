@@ -160,3 +160,20 @@ def test_driver_scoring_no_forced_bad_group():
 def test_health_score_unchanged_behaviour():
     h = compute_health_score(-2.0, -1.0, 5)
     assert h["score"] == 100 - 20 - 10 - 10
+
+
+def test_backtest_flags_data_entry_gaps_instead_of_fake_accuracy():
+    from src.ml.evaluation import run_forecast_backtest, summarize_backtest
+    rows = pd.DataFrame(make_fleet(n_days=300, seed=7, buses=("7389", "2350")))
+    rows["date"] = pd.to_datetime(rows["date"])
+    cutoff = rows["date"].max() - pd.Timedelta(days=150)
+    # bus 7389: pichle 150 din me 85% entries gayab (data-entry gap) — model ki galti nahi, data ki
+    drop = (rows["bus_number"] == "7389") & (rows["date"] > cutoff) & (np.arange(len(rows)) % 7 != 0)
+    s = summarize_backtest(run_forecast_backtest(rows[~drop], horizon=15, step=7))
+    gap, ok = s[s.bus == "7389"].iloc[0], s[s.bus == "2350"].iloc[0]
+    assert gap["income_gap"] and not ok["income_gap"]
+    assert gap["income_new_wape"] > ok["income_new_wape"] * 3
+    assert gap["income_legacy_wape"] >= 1                         # purana method gap me 100%+ galat
+    assert gap["income_new_wape"] < gap["income_legacy_wape"]    # naya availability se adapt karta hai
+    assert pd.isna(gap["income_legacy_acc"])                      # WAPE>=100% => accuracy None, '0%' nahi
+    assert "MEDIAN" in set(s.bus) and "ALL" in set(s.bus)
