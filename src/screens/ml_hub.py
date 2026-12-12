@@ -50,13 +50,14 @@ GREEN, RED, AMBER, BLUE = ("#34D399", "#16A34A"), ("#F87171", "#DC2626"), ("#FFB
 
 
 # ───────────────────────── data ─────────────────────────
-def _split_combines(rows: list, fields: list) -> list:
-    """Quick Overview jaisa hi: 'Kayi din ka KM combine' wali dates ka total barabar baant do."""
+def _split_combines(rows: list, fields: list):
+    """Quick Overview jaisa hi: 'Kayi Din Ka KM Combine' wali dates ka total group ke saare dino me barabar baant do.
+    Returns (rows, error_text|None) — error chup-chaap nahi nigalte, page par dikhate hain."""
     try:
         from src.screens.vehicle_records import _split_km_combines_for_forecast
-        return _split_km_combines_for_forecast(rows, fields)
-    except Exception:
-        return rows
+        return _split_km_combines_for_forecast(rows, fields), None
+    except Exception as e:
+        return rows, f"{type(e).__name__}: {e}"
 
 
 def _load_raw(buses: tuple) -> dict:
@@ -100,12 +101,14 @@ def _tab_accuracy(buses: tuple, raw: dict):
     cache_key = (buses, horizon, drop)
     if run:
         with st.spinner("Backtest chal raha hai… (kuch seconds lag sakte hain)"):
-            inc = _split_combines(raw["inc_dated"], ["income", "actual_km"])
-            die = _split_combines(raw["die_dated"], ["diesel"])
+            inc, err1 = _split_combines(raw["inc_dated"], ["income", "actual_km"])
+            die, err2 = _split_combines(raw["die_dated"], ["diesel"])
             frame = _bt_frame(inc, die)
             res = run_forecast_backtest(frame, horizon=horizon, step=7) if not frame.empty else pd.DataFrame()
             st.session_state["mlh_eval"] = {
                 "key": cache_key, "ts": datetime.now().strftime("%d %b %Y, %H:%M"),
+                "split_err": err1 or err2,
+                "split_added": {"income": len(inc) - len(raw["inc_dated"]), "diesel": len(die) - len(raw["die_dated"])},
                 "res": res, "summary": summarize_backtest(res),
                 "mil": injection_test(mileage_series(raw["diesel"]), "mileage", drop),
                 "inc": injection_test(income_per_km_series(raw["income"]), "income", drop),
@@ -118,6 +121,13 @@ def _tab_accuracy(buses: tuple, raw: dict):
         if ev["key"] != cache_key:
             st.warning("Ye result pichli settings/buses ka hai — naya result ke liye dobara chalao.")
         st.caption(f"Last run: {ev['ts']}")
+        if ev.get("split_err"):
+            st.error(f"⚠️ 'Kayi Din Ka KM Combine' groups apply nahi hue ({ev['split_err']}). Combined payments ek hi din ka "
+                     "lump maane jaayenge, isliye ye result kharab/sparse dikh sakta hai.")
+        else:
+            added = ev.get("split_added", {})
+            st.caption(f"✅ Combined-days groups apply hue — income ke liye {added.get('income', 0)} aur diesel ke liye "
+                       f"{added.get('diesel', 0)} extra din-rows banayi gayi (multi-day payment har din me barabar baanta).")
         _show_forecast_accuracy(ev)
         _show_injection(ev, drop)
     _show_data_quality(raw)
@@ -144,7 +154,7 @@ def _show_forecast_accuracy(ev: dict):
     kpi_row([
         ("Income forecast accuracy", _acc(med, "income", "new"), _sub(med, "income") + " · median bus", *GREEN),
         ("Diesel forecast accuracy", _acc(med, "diesel", "new"), _sub(med, "diesel") + " · median bus", *BLUE),
-        ("Test windows", f"{int(med['windows'])}", "rolling-origin, har 7 din", *AMBER),
+        ("Test windows", f"{int(med['income_windows'])}", f"income · diesel: {int(med['diesel_windows'])} (har 7 din)", *AMBER),
     ])
 
     bad = per_bus[(per_bus[["income_new_wape", "income_legacy_wape"]].min(axis=1) >= 1)
@@ -160,13 +170,14 @@ def _show_forecast_accuracy(ev: dict):
 
     t = pd.DataFrame({
         "Bus": s["bus"].replace({"ALL": "ALL (pooled)", "MEDIAN": "MEDIAN bus"}),
-        "Windows": s["windows"],
+        "Windows (income)": s["income_windows"],
         "Income WAPE (purana)": s["income_legacy_wape"] * 100,
         "Income WAPE (naya)": s["income_new_wape"] * 100,
         "Income": s["income_winner"],
         "Entry din /15 (history → asli)": [
             "—" if pd.isna(h) or pd.isna(f) else f"{h:.1f} → {f:.1f}" + (" ⚠️" if g else "")
             for h, f, g in zip(s["income_days_hist"], s["income_days_future"], s["income_gap"])],
+        "Windows (diesel)": s["diesel_windows"],
         "Diesel WAPE (purana)": s["diesel_legacy_wape"] * 100,
         "Diesel WAPE (naya)": s["diesel_new_wape"] * 100,
         "Diesel": s["diesel_winner"],
@@ -175,7 +186,7 @@ def _show_forecast_accuracy(ev: dict):
             for h, f, g in zip(s["diesel_days_hist"], s["diesel_days_future"], s["diesel_gap"])],
     })
     pct = lambda v: "" if pd.isna(v) else f"{v:.1f}%"
-    table(t, formats={"Windows": "{:,.0f}", "Income WAPE (purana)": pct, "Income WAPE (naya)": pct,
+    table(t, formats={"Windows (income)": "{:,.0f}", "Windows (diesel)": "{:,.0f}", "Income WAPE (purana)": pct, "Income WAPE (naya)": pct,
                       "Diesel WAPE (purana)": pct, "Diesel WAPE (naya)": pct})
     st.caption("WAPE = total galti ÷ total asli (kam = behtar; 100%+ matlab forecast bekaar). ALL pooled hai, isliye ek kharab bus "
                "poora number bigaad deta hai — MEDIAN bus ko dekho. Naya method tabhi rakho jab '✅ Naya' aaye.")
@@ -369,8 +380,10 @@ def _tab_anomalies(buses: tuple, raw: dict):
 # ───────────────────────── 🔮 Forecasts ─────────────────────────
 def _tab_forecasts(buses: tuple, raw: dict):
     st.markdown("### 🔮 Agle 15 din ka forecast")
-    inc = _split_combines(raw["inc_dated"], ["income", "actual_km"])
-    die = _split_combines(raw["die_dated"], ["diesel"])
+    inc, _e1 = _split_combines(raw["inc_dated"], ["income", "actual_km"])
+    die, _e2 = _split_combines(raw["die_dated"], ["diesel"])
+    if _e1 or _e2:
+        st.error(f"⚠️ Combined-days split fail hua ({_e1 or _e2}) — forecast sparse entries se bana hai.")
     fi = forecast_income(inc, 15)
     fd = forecast_diesel(die, 15)
     if not fi and not fd:
@@ -482,8 +495,8 @@ def _tab_models(buses: tuple, raw: dict):
     n = len(buses)
     mil_active = sum(1 for b in mb.values() if b["count"] >= MIL.MIN_HISTORY_FOR_ML)
     inc_active = sum(1 for b in ib.values() if b["count"] >= INC.MIN_HISTORY_FOR_ML)
-    fi = forecast_income(raw["inc_dated"], 15)
-    fd = forecast_diesel(raw["die_dated"], 15)
+    fi = forecast_income(_split_combines(raw["inc_dated"], ["income", "actual_km"])[0], 15)
+    fd = forecast_diesel(_split_combines(raw["die_dated"], ["diesel"])[0], 15)
     rows = [
         ("⛽ Mileage anomaly", "Statistical", "Median/MAD baseline + CUSUM drift", f"{MIL.MIN_HISTORY_FOR_ML}+ diesel records/bus", f"{mil_active}/{n} buses active", "Vehicle Records → ML"),
         ("💰 Income/KM anomaly", "Statistical", "Median/MAD, weekday factor, festival-excluded baseline", f"{INC.MIN_HISTORY_FOR_ML}+ records/bus", f"{inc_active}/{n} buses active", "Vehicle Records → ML"),
