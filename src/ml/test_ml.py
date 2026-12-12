@@ -177,3 +177,19 @@ def test_backtest_flags_data_entry_gaps_instead_of_fake_accuracy():
     assert gap["income_new_wape"] < gap["income_legacy_wape"]    # naya availability se adapt karta hai
     assert pd.isna(gap["income_legacy_acc"])                      # WAPE>=100% => accuracy None, '0%' nahi
     assert "MEDIAN" in set(s.bus) and "ALL" in set(s.bus)
+
+
+def test_backtest_income_windows_start_only_after_income_history():
+    """Diesel ka data income se pehle shuru ho (7389 jaisa) — income ki windows tab tak nahi chalni chahiye."""
+    from src.ml.evaluation import run_forecast_backtest, summarize_backtest
+    rows = pd.DataFrame(make_fleet(n_days=400, seed=11, buses=("7389",)))
+    rows["date"] = pd.to_datetime(rows["date"])
+    income_start = rows["date"].min() + pd.Timedelta(days=250)
+    rows.loc[rows["date"] < income_start, ["income", "actual_km"]] = np.nan        # sirf diesel purana
+    res = run_forecast_backtest(rows, horizon=15, step=7)
+    inc = res[res["income_new"].notna()]
+    assert pd.Timestamp(inc["origin"].min()) >= income_start + pd.Timedelta(days=60)
+    s = summarize_backtest(res).set_index("bus")
+    assert s.loc["7389", "income_windows"] < s.loc["7389", "diesel_windows"]       # diesel ki windows zyada
+    assert s.loc["7389", "income_days_hist"] > 9                                  # density ab sahi (pehle ~4 dikhta tha)
+    assert s.loc["7389", "income_new_wape"] < 0.3                                 # artifact hata to WAPE theek
