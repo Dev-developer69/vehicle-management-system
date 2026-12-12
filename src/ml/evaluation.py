@@ -48,10 +48,16 @@ def run_forecast_backtest(df: pd.DataFrame, horizon: int = 15, step: int = 7, mi
             fut = g[(g["date"] > origin) & (g["date"] <= origin + timedelta(days=horizon))]
             inc_rows = hist[hist["income"] > 0][["bus_number", "date", "income", "actual_km"]].astype({"date": str}).to_dict("records")
             die_rows = hist[hist["diesel"] > 0][["bus_number", "date", "diesel"]].astype({"date": str}).to_dict("records")
+            h60 = hist[hist["date"] > origin - timedelta(days=60)]
             rec = {
                 "bus": bus, "origin": origin.date(),
                 "actual_income": float(fut["income"].fillna(0).sum()),
                 "actual_diesel": float(fut["diesel"].fillna(0).sum()),
+                # data-entry density: pichle 60 din me per-horizon kitne din ki entry thi vs asli window me kitni mili
+                "income_days_hist": float((h60["income"] > 0).sum() / 60 * horizon),
+                "income_days_future": float((fut["income"] > 0).sum()),
+                "diesel_days_hist": float((h60["diesel"] > 0).sum() / 60 * horizon),
+                "diesel_days_future": float((fut["diesel"] > 0).sum()),
             }
             if inc_rows:
                 rec["income_new"] = forecast_income(inc_rows, horizon, start_date=origin.date()).get(bus, {}).get("forecast_income")
@@ -72,11 +78,18 @@ def wape(actual: pd.Series, pred: pd.Series):
 
 
 def summarize_backtest(res: pd.DataFrame) -> pd.DataFrame:
-    """Per bus + ALL: windows, WAPE (legacy/new), accuracy %, winner."""
+    """Per bus + ALL (pooled) + MEDIAN (bus-wise median): windows, WAPE (legacy/new), accuracy %, verdict.
+
+    - Accuracy = (1 - WAPE) x 100, lekin WAPE >= 100% par None (forecast asli se zyada galat hai —
+      isse '0%' dikhana bhi galat tha).
+    - ALL pooled hota hai, isliye ek kharab bus poore number ko kheench leta hai; MEDIAN uss se bachata hai.
+    - *_days_hist / *_days_future: entry ka density (har horizon me kitne din ki entry thi vs asli me mili).
+      *_gap = True jab >=25% windows me entries bus ke normal density ki 60% se kam hon — tab problem
+      forecast ki nahi, data-entry gaps ki hoti hai."""
     if res.empty:
         return pd.DataFrame()
-    rows = []
-    for bus, g in list(res.groupby("bus")) + [("ALL", res)]:
+
+    def _row(bus, g):
         row = {"bus": bus, "windows": len(g)}
         for tgt, a in (("income", "actual_income"), ("diesel", "actual_diesel")):
             w = {}
@@ -84,13 +97,39 @@ def summarize_backtest(res: pd.DataFrame) -> pd.DataFrame:
                 col = f"{tgt}_{m}"
                 w[m] = wape(g[a], g[col]) if col in g else None
                 row[f"{tgt}_{m}_wape"] = w[m]
-                row[f"{tgt}_{m}_acc"] = None if w[m] is None else max(0.0, (1 - w[m]) * 100)
+                row[f"{tgt}_{m}_acc"] = None if (w[m] is None or w[m] >= 1) else (1 - w[m]) * 100
+            for k in ("hist", "future"):
+                c = f"{tgt}_days_{k}"
+                row[c] = float(g[c].mean()) if c in g else None
+            # Gap: bus ke apne "poore density" (90th percentile) ke muqable kitni windows me entries bahut kam mili
+            fcol = g.get(f"{tgt}_days_future")
+            ref = float(fcol.quantile(0.9)) if fcol is not None and len(fcol) else 0.0
+            row[f"{tgt}_gap"] = bool(ref >= 3 and float((fcol < 0.6 * ref).mean()) >= 0.25)
             if w["legacy"] is None or w["new"] is None:
                 row[f"{tgt}_winner"] = "—"
+            elif min(w["legacy"], w["new"]) >= 1:
+                row[f"{tgt}_winner"] = "❌ Data check"
             else:
                 row[f"{tgt}_winner"] = "✅ Naya" if w["new"] <= w["legacy"] else "⚠️ Purana"
-        rows.append(row)
-    return pd.DataFrame(rows)
+        return row
+
+    rows = [_row(bus, g) for bus, g in res.groupby("bus")]
+    per_bus = pd.DataFrame(rows)
+    pooled = _row("ALL", res)
+    med = {"bus": "MEDIAN", "windows": int(per_bus["windows"].sum())}
+    for tgt in ("income", "diesel"):
+        for m in ("legacy", "new"):
+            v = per_bus[f"{tgt}_{m}_wape"].dropna()
+            med[f"{tgt}_{m}_wape"] = float(v.median()) if len(v) else None
+            med[f"{tgt}_{m}_acc"] = None if (med[f"{tgt}_{m}_wape"] is None or med[f"{tgt}_{m}_wape"] >= 1) \
+                else (1 - med[f"{tgt}_{m}_wape"]) * 100
+        for k in ("hist", "future"):
+            med[f"{tgt}_days_{k}"] = float(per_bus[f"{tgt}_days_{k}"].median())
+        med[f"{tgt}_gap"] = bool(per_bus[f"{tgt}_gap"].any())
+        lw, nw = med[f"{tgt}_legacy_wape"], med[f"{tgt}_new_wape"]
+        med[f"{tgt}_winner"] = "—" if lw is None or nw is None else (
+            "❌ Data check" if min(lw, nw) >= 1 else ("✅ Naya" if nw <= lw else "⚠️ Purana"))
+    return pd.concat([per_bus, pd.DataFrame([pooled, med])], ignore_index=True)
 
 
 # ══════════════════════════════════════════════
