@@ -27,9 +27,17 @@ from src.ml import income_anomaly as _inc
 # ══════════════════════════════════════════════
 # 1. FORECAST BACKTEST
 # ══════════════════════════════════════════════
+MIN_HISTORY_RECORDS = 10   # income/diesel ke kam se kam itne (split ke baad) din ki history ke baad hi window evaluate hogi
+
+
 def run_forecast_backtest(df: pd.DataFrame, horizon: int = 15, step: int = 7, min_history_days: int = 60) -> pd.DataFrame:
     """df columns: bus_number, date, income, actual_km, diesel (missing columns / NaN chalte hain).
-    Returns: ek row per (bus, origin) — actual vs legacy vs new forecast."""
+    Returns: ek row per (bus, origin) — actual vs legacy vs new forecast.
+
+    ✅ Income aur diesel ki windows ALAG-ALAG evaluate hoti hain: kisi target ki window tabhi gini jaati hai
+    jab uski apni history `min_history_days` din purani ho aur kam se kam MIN_HISTORY_RECORDS records ho.
+    (Pehle diesel ki purani dates ki wajah se income ki bahut saari windows us waqt chal jaati thin jab income
+    ka data shuru hi nahi hua tha ya sirf 2-3 din ka tha — isse WAPE aur entry-density dono kharab dikhte the.)"""
     df = df.copy()
     for c in ("income", "actual_km", "diesel"):
         if c not in df.columns:
@@ -41,30 +49,37 @@ def run_forecast_backtest(df: pd.DataFrame, horizon: int = 15, step: int = 7, mi
 
     results = []
     for bus, g in df.groupby("bus_number"):
-        first, last = g["date"].min(), g["date"].max()
-        origin = first + timedelta(days=min_history_days)
+        last = g["date"].max()
+        firsts = {t: g.loc[g[t] > 0, "date"].min() for t in ("income", "diesel")}
+        starts = [f + timedelta(days=min_history_days) for f in firsts.values() if pd.notna(f)]
+        if not starts:
+            continue
+        origin = min(starts)
         while origin + timedelta(days=horizon) <= last:
             hist = g[g["date"] <= origin]
             fut = g[(g["date"] > origin) & (g["date"] <= origin + timedelta(days=horizon))]
-            inc_rows = hist[hist["income"] > 0][["bus_number", "date", "income", "actual_km"]].astype({"date": str}).to_dict("records")
-            die_rows = hist[hist["diesel"] > 0][["bus_number", "date", "diesel"]].astype({"date": str}).to_dict("records")
             h60 = hist[hist["date"] > origin - timedelta(days=60)]
-            rec = {
-                "bus": bus, "origin": origin.date(),
-                "actual_income": float(fut["income"].fillna(0).sum()),
-                "actual_diesel": float(fut["diesel"].fillna(0).sum()),
-                # data-entry density: pichle 60 din me per-horizon kitne din ki entry thi vs asli window me kitni mili
-                "income_days_hist": float((h60["income"] > 0).sum() / 60 * horizon),
-                "income_days_future": float((fut["income"] > 0).sum()),
-                "diesel_days_hist": float((h60["diesel"] > 0).sum() / 60 * horizon),
-                "diesel_days_future": float((fut["diesel"] > 0).sum()),
-            }
-            if inc_rows:
-                rec["income_new"] = forecast_income(inc_rows, horizon, start_date=origin.date()).get(bus, {}).get("forecast_income")
-                rec["income_legacy"] = forecast_income_legacy(inc_rows, horizon).get(bus, {}).get("forecast_income")
-            if die_rows:
-                rec["diesel_new"] = forecast_diesel(die_rows, horizon).get(bus, {}).get("forecast_litres")
-                rec["diesel_legacy"] = forecast_diesel_legacy(die_rows, horizon).get(bus, {}).get("forecast_litres")
+            rec = {"bus": bus, "origin": origin.date()}
+
+            for tgt, a_col, fn_new, fn_old, cols in (
+                ("income", "actual_income", forecast_income, forecast_income_legacy, ["bus_number", "date", "income", "actual_km"]),
+                ("diesel", "actual_diesel", forecast_diesel, forecast_diesel_legacy, ["bus_number", "date", "diesel"]),
+            ):
+                f0 = firsts[tgt]
+                h_rows = hist[hist[tgt] > 0]
+                eligible = pd.notna(f0) and origin >= f0 + timedelta(days=min_history_days) and len(h_rows) >= MIN_HISTORY_RECORDS
+                rec[a_col] = float(fut[tgt].fillna(0).sum()) if eligible else np.nan
+                rec[f"{tgt}_days_hist"] = float((h60[tgt] > 0).sum() / 60 * horizon) if eligible else np.nan
+                rec[f"{tgt}_days_future"] = float((fut[tgt] > 0).sum()) if eligible else np.nan
+                if not eligible:
+                    continue
+                rows_ = h_rows[cols].astype({"date": str}).to_dict("records")
+                if tgt == "income":
+                    rec["income_new"] = fn_new(rows_, horizon, start_date=origin.date()).get(bus, {}).get("forecast_income")
+                    rec["income_legacy"] = fn_old(rows_, horizon).get(bus, {}).get("forecast_income")
+                else:
+                    rec["diesel_new"] = fn_new(rows_, horizon).get(bus, {}).get("forecast_litres")
+                    rec["diesel_legacy"] = fn_old(rows_, horizon).get(bus, {}).get("forecast_litres")
             results.append(rec)
             origin += timedelta(days=step)
     return pd.DataFrame(results)
@@ -92,6 +107,7 @@ def summarize_backtest(res: pd.DataFrame) -> pd.DataFrame:
     def _row(bus, g):
         row = {"bus": bus, "windows": len(g)}
         for tgt, a in (("income", "actual_income"), ("diesel", "actual_diesel")):
+            row[f"{tgt}_windows"] = int(g[f"{tgt}_new"].notna().sum()) if f"{tgt}_new" in g else 0
             w = {}
             for m in ("legacy", "new"):
                 col = f"{tgt}_{m}"
@@ -118,6 +134,7 @@ def summarize_backtest(res: pd.DataFrame) -> pd.DataFrame:
     pooled = _row("ALL", res)
     med = {"bus": "MEDIAN", "windows": int(per_bus["windows"].sum())}
     for tgt in ("income", "diesel"):
+        med[f"{tgt}_windows"] = int(per_bus[f"{tgt}_windows"].sum())
         for m in ("legacy", "new"):
             v = per_bus[f"{tgt}_{m}_wape"].dropna()
             med[f"{tgt}_{m}_wape"] = float(v.median()) if len(v) else None
