@@ -129,32 +129,62 @@ def _show_forecast_accuracy(ev: dict):
     if s is None or s.empty:
         st.info("Backtest ke liye kam se kam ~75 din ka data chahiye (60 din history + horizon).")
         return
-    allr = s[s["bus"] == "ALL"].iloc[0]
+    med = s[s["bus"] == "MEDIAN"].iloc[0]
+    per_bus = s[~s["bus"].isin(["ALL", "MEDIAN"])]
+
+    def _acc(row, tgt, m):
+        a = row[f"{tgt}_{m}_acc"]
+        return "—" if a is None or pd.isna(a) else _pct(a)
+
+    def _sub(row, tgt):
+        w = row[f"{tgt}_new_wape"]
+        extra = "" if w is None or pd.isna(w) or w < 1 else f" · WAPE {w * 100:.0f}% (bharosemand nahi)"
+        return f"Purana: {_acc(row, tgt, 'legacy')}{extra}"
+
     kpi_row([
-        ("Income forecast accuracy", _pct(allr["income_new_acc"]), f"Purana: {_pct(allr['income_legacy_acc'])}", *GREEN),
-        ("Diesel forecast accuracy", _pct(allr["diesel_new_acc"]), f"Purana: {_pct(allr['diesel_legacy_acc'])}", *BLUE),
-        ("Test windows", f"{int(allr['windows'])}", "rolling-origin, har 7 din", *AMBER),
+        ("Income forecast accuracy", _acc(med, "income", "new"), _sub(med, "income") + " · median bus", *GREEN),
+        ("Diesel forecast accuracy", _acc(med, "diesel", "new"), _sub(med, "diesel") + " · median bus", *BLUE),
+        ("Test windows", f"{int(med['windows'])}", "rolling-origin, har 7 din", *AMBER),
     ])
+
+    bad = per_bus[(per_bus[["income_new_wape", "income_legacy_wape"]].min(axis=1) >= 1)
+                  | (per_bus[["diesel_new_wape", "diesel_legacy_wape"]].min(axis=1) >= 1)
+                  | per_bus["income_gap"] | per_bus["diesel_gap"]]
+    if not bad.empty:
+        st.warning(
+            "⚠️ Ye buses forecast ke liye bharosemand nahi: **" + ", ".join(bad["bus"]) + "**. "
+            "Jab WAPE 100% se upar ho ya 'Entry din' history ke muqable asli window me bahut kam hon, "
+            "to problem model ki nahi, data ki hoti hai — entries bichh-bichh me bhari gayi, kai din chhoot gaye, "
+            "ya bus ka data do naam se bat gaya (jaise 7389 aur AT7389). Neeche 'Entry din' columns dekho."
+        )
+
     t = pd.DataFrame({
-        "Bus": s["bus"],
+        "Bus": s["bus"].replace({"ALL": "ALL (pooled)", "MEDIAN": "MEDIAN bus"}),
         "Windows": s["windows"],
         "Income WAPE (purana)": s["income_legacy_wape"] * 100,
         "Income WAPE (naya)": s["income_new_wape"] * 100,
         "Income": s["income_winner"],
+        "Entry din /15 (history → asli)": [
+            "—" if pd.isna(h) or pd.isna(f) else f"{h:.1f} → {f:.1f}" + (" ⚠️" if g else "")
+            for h, f, g in zip(s["income_days_hist"], s["income_days_future"], s["income_gap"])],
         "Diesel WAPE (purana)": s["diesel_legacy_wape"] * 100,
         "Diesel WAPE (naya)": s["diesel_new_wape"] * 100,
         "Diesel": s["diesel_winner"],
+        "Fill din /15 (history → asli)": [
+            "—" if pd.isna(h) or pd.isna(f) else f"{h:.1f} → {f:.1f}" + (" ⚠️" if g else "")
+            for h, f, g in zip(s["diesel_days_hist"], s["diesel_days_future"], s["diesel_gap"])],
     })
-    pct = "{:.1f}%"
+    pct = lambda v: "" if pd.isna(v) else f"{v:.1f}%"
     table(t, formats={"Windows": "{:,.0f}", "Income WAPE (purana)": pct, "Income WAPE (naya)": pct,
                       "Diesel WAPE (purana)": pct, "Diesel WAPE (naya)": pct})
-    st.caption("WAPE = total galti ÷ total asli (kam = behtar). Naya method tabhi rakho jab '✅ Naya' aaye.")
+    st.caption("WAPE = total galti ÷ total asli (kam = behtar; 100%+ matlab forecast bekaar). ALL pooled hai, isliye ek kharab bus "
+               "poora number bigaad deta hai — MEDIAN bus ko dekho. Naya method tabhi rakho jab '✅ Naya' aaye.")
 
-    per_bus = s[s["bus"] != "ALL"]
-    if not per_bus.empty:
+    chart = per_bus.dropna(subset=["income_legacy_wape", "income_new_wape"])
+    if not chart.empty:
         fig = go.Figure()
-        fig.add_bar(name="Purana", x=per_bus["bus"], y=per_bus["income_legacy_wape"] * 100, marker_color="#94A3B8")
-        fig.add_bar(name="Naya", x=per_bus["bus"], y=per_bus["income_new_wape"] * 100, marker_color=PALETTE[5])
+        fig.add_bar(name="Purana", x=chart["bus"], y=chart["income_legacy_wape"] * 100, marker_color="#94A3B8")
+        fig.add_bar(name="Naya", x=chart["bus"], y=chart["income_new_wape"] * 100, marker_color=PALETTE[5])
         fig.update_layout(barmode="group", yaxis_title="Income forecast WAPE %")
         fig.update_yaxes(tickformat=".0f")
         plot(fig, "mlh_wape_income", height=320)
