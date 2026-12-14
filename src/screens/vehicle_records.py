@@ -11,7 +11,7 @@ from src.ui.bento_ui import bento_layout, is_light
 from src.database.auth import get_accessible_vehicles
 from src.database.config import supabase
 from src.database.db import (
-    fetch_all, get_diesel_rate_payment, get_km_combines, get_diesel_records_raw,
+    get_diesel_rate_payment, get_km_combines, get_diesel_records_raw,
     get_income_records_raw, get_dated_diesel_records_raw, get_maintenance_records,
     get_vehicle_payment_config, get_fuel_fills,
     get_conductor_income_records_raw, get_dated_income_records_raw,
@@ -269,8 +269,17 @@ def _rgba(color: str, a: float) -> str:
     return f"rgba({_hex_rgb(color)},{a})"
 
 
+def _wrap_name(name, width=12, max_lines=3) -> str:
+    """Lamba naam bar ke neeche 2-3 line me toot jaye (<br>), jaise 'Lavli Balveer<br>Singh'."""
+    import textwrap
+    lines = textwrap.wrap(str(name), width=width, break_long_words=False) or [str(name)]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + [" ".join(lines[max_lines - 1:])]
+    return "<br>".join(lines)
+
+
 def _bars(x, series, *, orientation="v", prefix="", suffix="", fmt="{:,.0f}", height=360,
-          ref_line=None, ref_label=None):
+          ref_line=None, ref_label=None, wrap=None):
     """Saaf bar chart: rounded bars, value label bar ke bahar, patla horizontal grid, axis-title nahi.
     series = [dict(name, y, color (ek ya per-bar list), text=optional custom labels)]."""
     fig = go.Figure()
@@ -280,11 +289,13 @@ def _bars(x, series, *, orientation="v", prefix="", suffix="", fmt="{:,.0f}", he
         vals = [float(v) if pd.notna(v) else 0.0 for v in s["y"]]
         all_vals += vals
         text = s.get("text") or [f"{prefix}{fmt.format(v)}{suffix}" for v in vals]
+        labels = [_wrap_name(n, wrap) for n in x] if (wrap and not horiz) else list(x)
         common = dict(name=s["name"], marker=dict(color=s["color"], line=dict(width=0)),
                       text=text, textposition="outside", cliponaxis=False, textfont=dict(size=11),
-                      hovertemplate=("<b>%{y}</b><br>" if horiz else "<b>%{x}</b><br>") + s["name"] + ": %{text}<extra></extra>")
-        fig.add_trace(go.Bar(x=vals, y=list(x), orientation="h", **common) if horiz
-                      else go.Bar(x=list(x), y=vals, **common))
+                      customdata=[str(n) for n in x],        # hover me poora naam (wrap ke bina)
+                      hovertemplate=("<b>%{customdata}</b><br>") + s["name"] + ": %{text}<extra></extra>")
+        fig.add_trace(go.Bar(x=vals, y=labels, orientation="h", **common) if horiz
+                      else go.Bar(x=labels, y=vals, **common))
     try:
         fig.update_traces(marker_cornerradius=8)     # plotly >= 5.20; purane version me bas skip
     except Exception:
@@ -293,7 +304,8 @@ def _bars(x, series, *, orientation="v", prefix="", suffix="", fmt="{:,.0f}", he
     hi = hi if hi > 0 else 1.0
     val_axis = dict(range=[lo * 1.35 if lo < 0 else 0, hi * 1.25], gridcolor=_GRID, zeroline=False,
                     tickfont=dict(size=10), title=None, tickangle=0)
-    cat_axis = dict(type="category", showgrid=False, tickangle=0, tickfont=dict(size=11), title=None,
+    cat_axis = dict(type="category", showgrid=False, tickangle=0, tickfont=dict(size=10 if len(list(x)) > 12 else 11),
+                    title=None, automargin=True,
                     **({"autorange": "reversed"} if horiz else {}))
     fig = _plotly_dark(fig)
     fig.update_layout(
@@ -656,23 +668,22 @@ def quick_overview(bus_list: list):
         cols_sel = "bus_number, date, driver_name, conductor_name, actual_km, scheduled_km, income, gross_income, diesel, diesel_km, status, next_period"
         prev_start, prev_end = shift_period_back(year, sel_month, sel_period)
 
-        # ✅ fetch_all: quarterly/half-yearly/yearly period me 5 buses ke 1000+ rows ho sakte hain —
-        # paginated fetch ke bina purane/naye rows chup-chaap cut ho jaate the.
-        normal_all = fetch_all(lambda: supabase.table("vehicle_records")
-                               .select(cols_sel)
-                               .in_("bus_number", bus_list)
-                               .gte("date", str(start))
-                               .lte("date", str(end))
-                               .order("date").order("bus_number"))
-        normal_rows = [r for r in normal_all if not r.get("next_period")]
+        normal_res = supabase.table("vehicle_records") \
+            .select(cols_sel) \
+            .in_("bus_number", bus_list) \
+            .gte("date", str(start)) \
+            .lte("date", str(end)) \
+            .execute()
+        normal_rows = [r for r in (normal_res.data or []) if not r.get("next_period")]
 
-        shifted_rows = fetch_all(lambda: supabase.table("vehicle_records")
-                                 .select(cols_sel)
-                                 .in_("bus_number", bus_list)
-                                 .gte("date", str(prev_start))
-                                 .lte("date", str(prev_end))
-                                 .eq("next_period", True)
-                                 .order("date").order("bus_number"))
+        shifted_res = supabase.table("vehicle_records") \
+            .select(cols_sel) \
+            .in_("bus_number", bus_list) \
+            .gte("date", str(prev_start)) \
+            .lte("date", str(prev_end)) \
+            .eq("next_period", True) \
+            .execute()
+        shifted_rows = shifted_res.data or []
         st.session_state[cache_key] = normal_rows + shifted_rows
 
     rows = st.session_state[cache_key]
@@ -738,7 +749,7 @@ def quick_overview(bus_list: list):
         get_income_records_raw(list(df["bus_number"].unique()))
     )
     df["income_zscore"] = df.apply(
-        lambda r: income_zscore(r["bus_number"], r["income_per_km"], income_baseline, r["date"]), axis=1
+        lambda r: income_zscore(r["bus_number"], r["income_per_km"], income_baseline), axis=1
     )
 
     summary = df.groupby("bus_number").agg(
@@ -1149,7 +1160,7 @@ Every bullet must cite the exact deviation-from-fleet-average number. Max 2 bull
         fig = _bars(
             _dp["Driver"].astype(str).str.title().tolist(),
             [dict(name="Total KM", y=_dp["Total_KM"], color=[C_GOOD if i == 0 else C_ACCENT for i in range(len(_dp))])],
-            orientation="h", suffix=" km", height=max(300, 40 * len(_dp) + 90),
+            suffix=" km", height=440, wrap=12,
             ref_line=float(_dp["Total_KM"].mean()), ref_label="avg")
         _render_chart(fig, key="qo_chart_driver_perf")
 
@@ -1251,15 +1262,14 @@ Every bullet must cite the deviation number, not just call someone 'top' or 'low
                     # multiplier se ek adjusted heads-up bhi dikha do
                     fest_soon = get_upcoming_festivals(days_ahead=15)
                     if fest_soon:
-                        # ✅ Festival uplift sirf festival-window ke dino par lagta hai (poore
-                        # 15 din par nahi) — forecast_income(festival_aware=True) wahi karta hai.
-                        fest_forecast = forecast_income(income_raw, forecast_days=15, festival_aware=True)
+                        multipliers = estimate_festival_income_multiplier(income_raw)
+                        avg_mult = (sum(m["multiplier"] for m in multipliers.values()) / len(multipliers)) if multipliers else 1.3
                         total_forecast = sum(f["forecast_income"] for f in income_forecast.values())
-                        boosted = sum(f["forecast_income"] for f in fest_forecast.values())
+                        boosted = total_forecast * avg_mult
                         st.info(
-                            f"🎉 {fest_soon[0]['name']} isi window mein aa raha hai — festival dino par income "
-                            f"historically badhta hai. Adjusted estimate: ~₹{boosted:,.0f} "
-                            f"(normal-din forecast: ₹{total_forecast:,.0f})"
+                            f"🎉 {fest_soon[0]['name']} isi window mein aa raha hai — historically income "
+                            f"~{avg_mult:.1f}x tak badhta hai. Adjusted estimate: ~₹{boosted:,.0f} "
+                            f"(plain trend forecast: ₹{total_forecast:,.0f})"
                         )
 
             if has_diesel and has_income:
@@ -1387,9 +1397,9 @@ Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet a
 
         # ── Multivariate Anomaly Detection — mileage + income + KM ek saath dekh kar pattern pakadta hai ──
         st.markdown("**🧬 Combined (Multivariate) Anomaly Detection**")
-        st.caption("Mileage + Income + KM ek saath dekh kar pattern anomaly pakadta hai (Robust Mahalanobis distance; bus ke kam se kam 60 records chahiye)")
+        st.caption("Mileage + Income + KM ek saath dekh kar pattern anomaly pakadta hai (Isolation Forest)")
         mv_input = df[df["actual_km"] > 0][
-            ["bus_number", "date", "date_str", "driver_name", "km_per_litre", "income_per_km", "actual_km"]
+            ["bus_number", "date_str", "driver_name", "km_per_litre", "income_per_km", "actual_km"]
         ].copy()
         mv_result = detect_multivariate_anomalies(mv_input)
         mv_flags = mv_result[mv_result["is_anomaly"] == True].sort_values("anomaly_score")
@@ -1428,7 +1438,7 @@ Every bullet must cite the Diesel_Pct_of_Payment number and its gap from fleet a
             )
 
         _show_insight(f"""
-Anomaly detection: per-bus robust ML baseline (median ± MAD), z-score <= -1.5 (ya bahut zyada high mileage) flags Check, <= -2.5 flags Red flag. Naye bus fallback reference: {FALLBACK_MIN_MILEAGE} km/L tak {MIN_HISTORY_FOR_ML} records na ho jaayein.
+Anomaly detection: per-bus ML baseline (mean ± std deviation), z-score <= -1.5 flags Check, <= -2.5 flags Red flag. Naye bus fallback reference: {FALLBACK_MIN_MILEAGE} km/L tak {MIN_HISTORY_FOR_ML} records na ho jaayein.
 Per-bus alert rate and mileage vs fleet average: {alert_rate_by_bus}
 Fleet average mileage: {fleet_avg_mileage} km/L
 Red flags (diesel taken, 0 KM): {len(red_flags)}
@@ -1480,7 +1490,7 @@ Every bullet must cite alert_rate_pct or mileage_vs_fleet_avg, not just describe
                 ipk_conductor["Conductor"].astype(str).str.title().tolist(),
                 [dict(name="Income per KM", y=ipk_conductor["Income_per_KM"],
                       color=[C_GOOD if i == 0 else C_ACCENT for i in range(len(ipk_conductor))])],
-                orientation="h", prefix="₹", suffix="/km", fmt="{:,.2f}", height=max(300, 40 * len(ipk_conductor) + 90),
+                prefix="₹", fmt="{:,.2f}", height=440, wrap=12,
                 ref_line=float(ipk_conductor["Income_per_KM"].mean()), ref_label="avg")
             _render_chart(fig, key="qo_chart_income_per_km")
 
@@ -1543,10 +1553,10 @@ Every bullet must cite IPK_vs_Fleet_Avg, not just call someone 'top' or 'lowest'
 
         # ── Income anomaly detection (baseline pehle se compute ho chuka hai upar) ──
         day_income = df[df["actual_km"] > 0][
-            ["date", "date_str", "bus_number", "driver_name", "actual_km", "income", "income_per_km"]
+            ["date_str", "bus_number", "driver_name", "actual_km", "income", "income_per_km"]
         ].copy()
         day_income["Alert"] = day_income.apply(
-            lambda r: income_alert_status(r["bus_number"], r["actual_km"], r["income_per_km"], income_baseline, r["date"]),
+            lambda r: income_alert_status(r["bus_number"], r["actual_km"], r["income_per_km"], income_baseline),
             axis=1,
         )
         income_flags = day_income[day_income["Alert"].isin(["🚨 Red flag", "⚠️ Check"])]
