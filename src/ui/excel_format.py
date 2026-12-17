@@ -2837,6 +2837,7 @@ def _editable_grid_impl(bus_number: str):
                 _add_row("− " + _plain(_lbl_), _minus(P["tot"][_f_]), "Period adjustments")
         if fuel_deducted > 0:
             _add_row(f"− {fuel_label(bus_number)}", _minus(fuel_deducted), "Diesel View")
+        bill_lock_panel(bus_number, year, month, half, final_payment)
         with st.expander("📄 Payment breakdown", expanded=True):
             _render_html_table(pd.DataFrame(_bd), total_row={"Step": "= NET PAYMENT", "Amount": _S(final_payment), "Kahan se": ""})
 
@@ -3399,3 +3400,93 @@ def salary_check_view():
             _render_html_table(df)
         else:
             st.info("No data found.")
+
+
+# ────────── BILL LOCK ──────────
+def _locks(bus):
+    res = supabase.table("bill_locks").select("period_key, amount").eq("bus_number", bus).execute()
+    return {r["period_key"]: float(r["amount"]) for r in res.data or []}
+
+
+def _key_of(d, is_next=False):
+    d = pd.Timestamp(d)
+    half = _eff_half(d, is_next)
+    if is_next and d.day > 15:          # 16-31 + Next = agle month ka 1-15
+        d = d + pd.offsets.MonthBegin(1)
+    return _div_key(d.year, d.month, half)
+
+
+def _stop_if_locked(bus, keys):
+    hit = sorted(set(keys) & set(_locks(bus)))
+    if hit:
+        st.error(f"🔒 Bill locked hai: {', '.join(map(_fmt_pk, hit))}. Pehle unlock karo.")
+        st.stop()
+
+
+def _date_keys(bus, dates):
+    recs = get_vehicle_records(bus)
+    nxt = {} if recs.empty or "Next" not in recs.columns else {
+        str(d)[:10]: n == True for d, n in zip(recs["Date"], recs["Next"])}
+    return [_key_of(d, nxt.get(str(d)[:10], False)) for d in dates]
+
+
+def _fill_date(bus, fill_id):
+    f = get_fuel_fills(bus, "2000-01-01", "2100-12-31")
+    return list(f.loc[f["id"] == fill_id, "Date"])
+
+
+def _combine_dates(bus, gid):
+    return [d for g in get_km_combines(bus) if g["id"] == gid for d in g["dates"]]
+
+
+def _guard(fn, keys_of):
+    def wrapped(bus, *args, **kwargs):
+        _stop_if_locked(bus, keys_of(bus, *args))
+        return fn(bus, *args, **kwargs)
+    return wrapped
+
+
+def _record_keys(bus, df, *a):
+    new = [_key_of(d, n == True) for d, n in zip(df["Date"], df["Next"])]
+    return new + _date_keys(bus, df["Date"])
+
+
+_one_date = lambda bus, d, *a: _date_keys(bus, [d])
+
+save_vehicle_records        = _guard(save_vehicle_records, _record_keys)
+delete_vehicle_record       = _guard(delete_vehicle_record, _one_date)
+save_fuel_fill              = _guard(save_fuel_fill, _one_date)
+replace_fuel_fill_for_date  = _guard(replace_fuel_fill_for_date, _one_date)
+clear_fuel_fills_for_date   = _guard(clear_fuel_fills_for_date, _one_date)
+update_fuel_fill            = _guard(update_fuel_fill, lambda b, i, *a: _date_keys(b, _fill_date(b, i)))
+delete_fuel_fill            = _guard(delete_fuel_fill, lambda b, i: _date_keys(b, _fill_date(b, i)))
+save_duty_split             = _guard(save_duty_split, _one_date)
+delete_duty_split           = _guard(delete_duty_split, _one_date)
+save_km_combine             = _guard(save_km_combine, lambda b, ds: _date_keys(b, ds))
+delete_km_combine           = _guard(delete_km_combine, lambda b, i: _date_keys(b, _combine_dates(b, i)))
+save_divyanjan              = _guard(save_divyanjan, lambda b, u: list(u))
+save_adjust                 = _guard(save_adjust, lambda b, u: list(u))
+
+
+def bill_lock_panel(bus, year, month, half, amount):
+    if half == "01-31":
+        st.caption("🔒 Lock/Unlock ke liye 1-15 ya 16-31 chuno.")
+        return
+    key = _div_key(year, month, half)
+    locks = _locks(bus)
+    if key in locks:
+        st.success(f"🔒 Bill locked: ₹{locks[key]:,.0f}")
+        if _rs_bill(amount) != _rs_bill(locks[key]):
+            st.warning(f"Abhi ka calculation ₹{amount:,.0f} hai, locked bill se alag. Rate/tax settings check karo.")
+        if confirm_button("Unlock bill", key=f"unlock_{bus}_{key}"):
+            supabase.table("bill_locks").delete().eq("bus_number", bus).eq("period_key", key).execute()
+            st.rerun()
+    elif st.button("🔒 Lock bill", key=f"lock_{bus}_{key}"):
+        supabase.table("bill_locks").upsert(
+            {"bus_number": bus, "period_key": key, "amount": _rs_bill(amount)},
+            on_conflict="bus_number,period_key").execute()
+        st.rerun()
+
+
+def _rs_bill(x):
+    return int(math.floor(float(x) + 0.5))
