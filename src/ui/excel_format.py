@@ -1962,7 +1962,7 @@ def _editable_grid_impl(bus_number: str):
             st.error(f"🔒 Bill locked hai: {', '.join(map(_fmt_pk, hit))}. Changes ke liye pehle unlock karo.")
             lc1, lc2 = st.columns(2)
             with lc1:
-                if confirm_button("Unlock bill", key=f"conflict_unlock_{bus_number}"):
+                if st.button("🔓 Unlock bill", key=f"conflict_unlock_{bus_number}", width='stretch'):
                     for k in hit:
                         supabase.table("bill_unlocks").upsert(
                             {"bus_number": bus_number, "period_key": k},
