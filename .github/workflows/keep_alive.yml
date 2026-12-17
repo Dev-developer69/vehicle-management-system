@@ -1,19 +1,19 @@
 # Streamlit app ko jagaye rakhne wala workflow.
 #
-# Kyun sota tha (purana version):
-#  1) APP_URL placeholder tha  -> asli app kabhi visit hi nahi hota tha
-#  2) cron har 6 ghante pe, par GitHub busy hone pe runs skip karta hai (asli me ~12-18 ghante ka gap)
-#     -> ab har ghante, :23 pe (:00 pe sabse zyada skip hote hain)
-#  3) har run app ke repo me commit push karta tha -> Streamlit har baar app redeploy/restart karta tha
-#     -> ab koi commit nahi; schedule zinda rakhne ke liye API se workflow 'enable' hota hai
+# Asli kaam: heartbeat COMMIT (push hone pe Streamlit app ko redeploy karta hai -> app jaag jaata hai).
+# Ye pehle sahi chal raha tha; browser-visit uske upar extra check hai (app sach me render hua ya nahi).
 #
-# Setup (ek baar): Repo > Settings > Secrets and variables > Actions > Variables > New variable
-#   Name: APP_URL     Value: https://<tumhara-app>.streamlit.app
+#  - GitHub ka 'schedule' kuch runs skip kar deta hai, isliye har 2 ghante pe try karte hain.
+#  - Commit sirf tab hota hai jab pichhla heartbeat >= MIN_HOURS purana ho (zyada redeploy/restart se bachne ke liye).
+#  - Push se pehle pull --rebase: tum beech me commit karo to push fail nahi hota.
+#
+# Setup (ek baar): Repo > Settings > Actions > General > Workflow permissions > "Read and write permissions" ON
+#                  Repo > Settings > Secrets and variables > Actions > Variables:  APP_URL = https://<tumhara-app>.streamlit.app
 name: Keep Streamlit app awake
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "23 */2 * * *"
   workflow_dispatch:           # Actions tab se "Run workflow" se haath se bhi chala sakte ho
 
 concurrency:
@@ -21,15 +21,43 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
-  actions: write               # sirf workflow 'enable' API call ke liye
+  contents: write
 
 jobs:
-  visit:
+  keepalive:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      MIN_HOURS: "6"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Heartbeat commit (app redeploy -> jaag jaata hai)
+        id: hb
+        run: |
+          HB=.github/last_run.txt
+          mkdir -p "$(dirname "$HB")"
+          now=$(date -u +%s)
+          last=0
+          if [ -f "$HB" ]; then last=$(date -u -d "$(cat "$HB")" +%s 2>/dev/null || echo 0); fi
+          age=$(( (now - last) / 3600 ))
+          echo "last heartbeat: ${age}h ago (min ${MIN_HOURS}h)"
+          if [ "$age" -ge "$MIN_HOURS" ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > "$HB"
+            git config user.name  "keepalive-bot"
+            git config user.email "keepalive-bot@users.noreply.github.com"
+            git add -f "$HB"
+            git commit -m "keepalive heartbeat"
+            for i in 1 2 3; do
+              if git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; then
+                echo "committed=true" >> "$GITHUB_OUTPUT"
+                break
+              fi
+              echo "push attempt $i failed, retrying..."; sleep 5
+            done
+          else
+            echo "recent heartbeat hai, commit skip"
+          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -39,6 +67,11 @@ jobs:
         run: |
           pip install playwright
           playwright install --with-deps chromium
+
+      # Commit ke baad Streamlit app redeploy karta hai — thoda ruk ke check karo
+      - name: Wait for redeploy
+        if: steps.hb.outputs.committed == 'true'
+        run: sleep 45
 
       - name: Open the app like a real visitor (wake it if asleep)
         env:
@@ -52,11 +85,3 @@ jobs:
           name: fail-screenshot
           path: fail.png
           if-no-files-found: ignore
-
-      # GitHub 60 din 'activity' na dikhe to scheduled workflow band kar deta hai.
-      # Commit ke bajaye API se enable karte hain — repo me koi push nahi, to Streamlit redeploy nahi hota.
-      - name: Keep this schedule enabled (no commit)
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/keep_alive.yml/enable" || echo "enable call skipped"
