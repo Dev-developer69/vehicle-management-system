@@ -904,25 +904,28 @@ def _tax_calc_lines(spans, upto=None) -> str:
 
 
 def _calc_payment(method, income, km, rate, threshold, deduction, final_deduction, tax=PERIOD_TAX, pre_tax_deduction=0.0):
-    # ✅ tax param — caller period_tax(start, end, per_period=...) pass karta hai (ongoing period me sirf ab tak ke din ka tax).
-    # Default PERIOD_TAX rakha hai taaki Bus Report/profit_per_bus jaisi jagah jo bina tax ke call karti hain toot na jayein.
-    km_cost, ipkm, slab = 0.0, None, None
+    # Har rupee amount pehle round hota hai, phir usi se aage calculation (jo screen par dikhe wahi jude/kate)
+    def rs(x):
+        return int(math.floor(float(x) + 0.5 + 1e-9))
+
+    income, tax = rs(income), rs(tax)
+    pre_tax_deduction, final_deduction = rs(pre_tax_deduction), rs(final_deduction)
+    km_cost, ipkm, slab = 0, None, None
+
     if method == "standard":
-        km_cost = km * rate
+        km_cost = rs(km * rate)
         raw     = income - km_cost - tax
         tax_pct = 0.01
     else:
-        ipkm = round((income - tax) / km, 2) if km > 0 else 0  # ✅ statement IPKM ko 2 decimal tak round karta hai
+        ipkm = round((income - tax) / km, 2) if km > 0 else 0
         if ipkm < threshold:
-            raw, slab = (ipkm - deduction) * km, "Below threshold"
+            raw, slab = rs((ipkm - deduction) * km), "Below threshold"
         else:
-            # ✅ At/above threshold — High Rate hataya, ab (Threshold − Deduction) × KM
-            raw, slab = (threshold - deduction) * km, "At/Above threshold"
+            raw, slab = rs((threshold - deduction) * km), "At/Above threshold"
         tax_pct = 0.02
-    # ✅ KM shortfall deduction (80%/85% rule) TAX SE PEHLE minus hota hai; tax us ke baad bache payment par lagta hai.
-    # pre_tax_deduction default 0 — Bus Report/profit_per_bus jaise purane callers pehle jaisa hi chalte hain.
+
     net        = raw - pre_tax_deduction
-    tax_amount = max(net, 0) * tax_pct   # ✅ loss (negative payment) par tax nahi lagta
+    tax_amount = rs(max(net, 0) * tax_pct)
     return {"raw": raw, "pre_tax_ded": pre_tax_deduction, "net": net,
             "tax_pct": tax_pct, "tax_amount": tax_amount,
             "final": net - tax_amount - final_deduction,
