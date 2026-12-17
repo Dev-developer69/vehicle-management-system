@@ -1936,76 +1936,76 @@ def _editable_grid_impl(bus_number: str):
                     st.session_state.pop(k, None)
                 st.toast("Save cancelled.")
                 st.rerun()
-        elif st.session_state.get(confirm_key):
-            conflict_df = st.session_state.get(pending_key)
-            old_lookup  = st.session_state.get(f"{pending_key}_old", {})
-            all_keys    = [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]
-    
-            def _cancel():
-                for k in [confirm_key, pending_key, f"{pending_key}_old"]:
-                    st.session_state.pop(k, None)
-                st.rerun()
-    
-            def _apply(fields, msg):
-                save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
-                st.toast(msg)
-                st.session_state[reset_key] += 1
-                for k in all_keys:
-                    st.session_state.pop(k, None)
-                st.rerun()
-    
-            opened = _unlocked(bus_number)
-            hit = sorted({k for k in _record_keys(bus_number, conflict_df) if _is_old(k) and k not in opened})
-    
-            if hit:
-                # Locked: pehle sirf Unlock / Cancel
-                st.error(f"🔒 Bill locked hai: {', '.join(map(_fmt_pk, hit))}. Changes ke liye pehle unlock karo.")
-                lc1, lc2 = st.columns(2)
-                with lc1:
-                    if confirm_button("Unlock bill", key=f"conflict_unlock_{bus_number}"):
-                        for k in hit:
-                            supabase.table("bill_unlocks").upsert(
-                                {"bus_number": bus_number, "period_key": k},
-                                on_conflict="bus_number,period_key").execute()
-                        st.rerun()
-                with lc2:
-                    if st.button("❌ Cancel", key=f"lock_cancel_{bus_number}", width='stretch'):
-                        _cancel()
-            else:
-                st.warning("⚠️ Neeche di gayi dates ki kuch values already bhari hui hain aur alag value se badal rahi hain — pehle compare kar lo:")
-                changed = set()
-                for _, new_row in conflict_df.iterrows():
-                    date_str = str(new_row["Date"])
-                    old_row  = old_lookup.get(date_str, {})
-                    diff_rows = []
-                    for col in _COMPARE_COLS:
-                        old_val, new_val = old_row.get(col, ""), new_row.get(col, "")
-                        if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
-                            diff_rows.append({"Field": col, "Old Value": old_val, "New Value": new_val})
-                            changed.add(col)
-                    st.markdown(f"**📅 {date_str}**")
-                    if diff_rows:
-                        _render_html_table(pd.DataFrame(diff_rows))
-    
-                options = [
-                    ("Driver Name", "🧑‍✈️ Sirf Driver", "driver_name"),
-                    ("Conductor Name", "🎫 Sirf Conductor", "conductor_name"),
-                    ("Scheduled KM", "📏 Sirf Scheduled KM", "scheduled_km"),
-                    ("Actual KM", "🛣️ Sirf Actual KM", "actual_km"),
-                    ("Income", "💰 Sirf Income", "income"),
-                ]
-                shown = [o for o in options if o[0] in changed]
-                cols = st.columns(len(shown) + 2)
-                for c, (name, label, field) in zip(cols, shown):
-                    with c:
-                        if st.button(label, key=f"upd_{field}_{bus_number}", width='stretch'):
-                            _apply([field], f"✅ Sirf {name} update hua!")
-                with cols[-2]:
-                    if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
-                        _apply(None, "✅ Saari fields update ho gayi!")
-                with cols[-1]:
-                    if st.button("❌ Cancel", key=f"no_{bus_number}", width='stretch'):
-                        _cancel()
+    elif st.session_state.get(confirm_key):
+        conflict_df = st.session_state.get(pending_key)
+        old_lookup  = st.session_state.get(f"{pending_key}_old", {})
+        all_keys    = [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]
+
+        def _cancel():
+            for k in [confirm_key, pending_key, f"{pending_key}_old"]:
+                st.session_state.pop(k, None)
+            st.rerun()
+
+        def _apply(fields, msg):
+            save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
+            st.toast(msg)
+            st.session_state[reset_key] += 1
+            for k in all_keys:
+                st.session_state.pop(k, None)
+            st.rerun()
+
+        opened = _unlocked(bus_number)
+        hit = sorted({k for k in _record_keys(bus_number, conflict_df) if _is_old(k) and k not in opened})
+
+        if hit:
+            # Locked: pehle sirf Unlock / Cancel
+            st.error(f"🔒 Bill locked hai: {', '.join(map(_fmt_pk, hit))}. Changes ke liye pehle unlock karo.")
+            lc1, lc2 = st.columns(2)
+            with lc1:
+                if confirm_button("Unlock bill", key=f"conflict_unlock_{bus_number}"):
+                    for k in hit:
+                        supabase.table("bill_unlocks").upsert(
+                            {"bus_number": bus_number, "period_key": k},
+                            on_conflict="bus_number,period_key").execute()
+                    st.rerun()
+            with lc2:
+                if st.button("❌ Cancel", key=f"lock_cancel_{bus_number}", width='stretch'):
+                    _cancel()
+        else:
+            st.warning("⚠️ Neeche di gayi dates ki kuch values already bhari hui hain aur alag value se badal rahi hain — pehle compare kar lo:")
+            changed = set()
+            for _, new_row in conflict_df.iterrows():
+                date_str = str(new_row["Date"])
+                old_row  = old_lookup.get(date_str, {})
+                diff_rows = []
+                for col in _COMPARE_COLS:
+                    old_val, new_val = old_row.get(col, ""), new_row.get(col, "")
+                    if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
+                        diff_rows.append({"Field": col, "Old Value": old_val, "New Value": new_val})
+                        changed.add(col)
+                st.markdown(f"**📅 {date_str}**")
+                if diff_rows:
+                    _render_html_table(pd.DataFrame(diff_rows))
+
+            options = [
+                ("Driver Name", "🧑‍✈️ Sirf Driver", "driver_name"),
+                ("Conductor Name", "🎫 Sirf Conductor", "conductor_name"),
+                ("Scheduled KM", "📏 Sirf Scheduled KM", "scheduled_km"),
+                ("Actual KM", "🛣️ Sirf Actual KM", "actual_km"),
+                ("Income", "💰 Sirf Income", "income"),
+            ]
+            shown = [o for o in options if o[0] in changed]
+            cols = st.columns(len(shown) + 2)
+            for c, (name, label, field) in zip(cols, shown):
+                with c:
+                    if st.button(label, key=f"upd_{field}_{bus_number}", width='stretch'):
+                        _apply([field], f"✅ Sirf {name} update hua!")
+            with cols[-2]:
+                if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
+                    _apply(None, "✅ Saari fields update ho gayi!")
+            with cols[-1]:
+                if st.button("❌ Cancel", key=f"no_{bus_number}", width='stretch'):
+                    _cancel()
     else:
         if st.button("💾 Save Changes", key=f"save_{bus_number}", width='stretch'):
             cleaned_df = edited_df[edited_df["Date"].notna()].copy()
