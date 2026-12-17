@@ -1936,73 +1936,76 @@ def _editable_grid_impl(bus_number: str):
                     st.session_state.pop(k, None)
                 st.toast("Save cancelled.")
                 st.rerun()
-    elif st.session_state.get(confirm_key):
-        conflict_df = st.session_state.get(pending_key)
-        old_lookup  = st.session_state.get(f"{pending_key}_old", {})
-
-        st.warning("⚠️ Neeche di gayi dates ki kuch values already bhari hui hain aur alag value se badal rahi hain — pehle compare kar lo:")
-        # ✅ Poore conflict_df me se kaunse fields me actually conflict hai,
-        # yeh collect karo — sirf unhi ke buttons dikhenge neeche (jaise sirf
-        # KM change hua ho to Driver/Conductor button dikhega hi nahi).
-        conflicting_fields = set()
-        for _, new_row in conflict_df.iterrows():
-            date_str = str(new_row["Date"])
-            old_row  = old_lookup.get(date_str, {})
-            diff_rows = []
-            for col in _COMPARE_COLS:
-                old_val = old_row.get(col, "")
-                new_val = new_row.get(col, "")
-                if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
-                    diff_rows.append({"Field": col, "Old Value": old_val, "New Value": new_val})
-                    conflicting_fields.add(col)
-            st.markdown(f"**📅 {date_str}**")
-            if diff_rows:
-                _render_html_table(pd.DataFrame(diff_rows))
-            else:
-                st.caption("(koi conflicting field nahi mila)")
-
-        show_driver_btn    = "Driver Name" in conflicting_fields
-        show_conductor_btn = "Conductor Name" in conflicting_fields
-        show_sched_km_btn  = "Scheduled KM" in conflicting_fields
-        show_actual_km_btn = "Actual KM" in conflicting_fields
-        show_income_btn    = "Income" in conflicting_fields
-
-        btn_specs = []
-        if show_driver_btn:
-            btn_specs.append(("🧑‍✈️ Sirf Driver", f"upd_driver_{bus_number}", ["driver_name"], "✅ Sirf Driver Name update hua — baaki fields purane hi rahe!"))
-        if show_conductor_btn:
-            btn_specs.append(("🎫 Sirf Conductor", f"upd_conductor_{bus_number}", ["conductor_name"], "✅ Sirf Conductor Name update hua — baaki fields purane hi rahe!"))
-        if show_sched_km_btn:
-            btn_specs.append(("📏 Sirf Scheduled KM", f"upd_sched_km_{bus_number}", ["scheduled_km"], "✅ Sirf Scheduled KM update hua — baaki fields purane hi rahe!"))
-        if show_actual_km_btn:
-            btn_specs.append(("🛣️ Sirf Actual KM", f"upd_actual_km_{bus_number}", ["actual_km"], "✅ Sirf Actual KM update hua — baaki fields purane hi rahe!"))
-        if show_income_btn:
-            btn_specs.append(("💰 Sirf Income", f"upd_income_{bus_number}", ["income"], "✅ Sirf Income update hua — baaki fields purane hi rahe!"))
-
-        n_btns = len(btn_specs) + 2  # +2 for Sab Update aur Cancel
-        cols = st.columns(n_btns)
-        for i, (label, btn_key, fields, success_msg) in enumerate(btn_specs):
-            with cols[i]:
-                if st.button(label, key=btn_key, width='stretch'):
-                    save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
-                    st.toast(success_msg)
-                    st.session_state[reset_key] += 1
-                    for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
-                        st.session_state.pop(k, None)
-                    st.rerun()
-        with cols[len(btn_specs)]:
-            if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
-                save_vehicle_records(bus_number, conflict_df)
-                st.toast("✅ Saari fields update ho gayi!")
-                st.session_state[reset_key] += 1
-                for k in [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]:
-                    st.session_state.pop(k, None)
-                st.rerun()
-        with cols[len(btn_specs) + 1]:
-            if st.button("❌ Cancel", key=f"no_{bus_number}", width='stretch'):
+        elif st.session_state.get(confirm_key):
+            conflict_df = st.session_state.get(pending_key)
+            old_lookup  = st.session_state.get(f"{pending_key}_old", {})
+            all_keys    = [key, ed_key, fetch_key, confirm_key, pending_key, f"{pending_key}_old"]
+    
+            def _cancel():
                 for k in [confirm_key, pending_key, f"{pending_key}_old"]:
                     st.session_state.pop(k, None)
                 st.rerun()
+    
+            def _apply(fields, msg):
+                save_vehicle_records(bus_number, conflict_df, fields_to_update=fields)
+                st.toast(msg)
+                st.session_state[reset_key] += 1
+                for k in all_keys:
+                    st.session_state.pop(k, None)
+                st.rerun()
+    
+            opened = _unlocked(bus_number)
+            hit = sorted({k for k in _record_keys(bus_number, conflict_df) if _is_old(k) and k not in opened})
+    
+            if hit:
+                # Locked: pehle sirf Unlock / Cancel
+                st.error(f"🔒 Bill locked hai: {', '.join(map(_fmt_pk, hit))}. Changes ke liye pehle unlock karo.")
+                lc1, lc2 = st.columns(2)
+                with lc1:
+                    if confirm_button("Unlock bill", key=f"conflict_unlock_{bus_number}"):
+                        for k in hit:
+                            supabase.table("bill_unlocks").upsert(
+                                {"bus_number": bus_number, "period_key": k},
+                                on_conflict="bus_number,period_key").execute()
+                        st.rerun()
+                with lc2:
+                    if st.button("❌ Cancel", key=f"lock_cancel_{bus_number}", width='stretch'):
+                        _cancel()
+            else:
+                st.warning("⚠️ Neeche di gayi dates ki kuch values already bhari hui hain aur alag value se badal rahi hain — pehle compare kar lo:")
+                changed = set()
+                for _, new_row in conflict_df.iterrows():
+                    date_str = str(new_row["Date"])
+                    old_row  = old_lookup.get(date_str, {})
+                    diff_rows = []
+                    for col in _COMPARE_COLS:
+                        old_val, new_val = old_row.get(col, ""), new_row.get(col, "")
+                        if not _is_empty_val(old_val) and not _is_empty_val(new_val) and _values_differ(col, old_val, new_val):
+                            diff_rows.append({"Field": col, "Old Value": old_val, "New Value": new_val})
+                            changed.add(col)
+                    st.markdown(f"**📅 {date_str}**")
+                    if diff_rows:
+                        _render_html_table(pd.DataFrame(diff_rows))
+    
+                options = [
+                    ("Driver Name", "🧑‍✈️ Sirf Driver", "driver_name"),
+                    ("Conductor Name", "🎫 Sirf Conductor", "conductor_name"),
+                    ("Scheduled KM", "📏 Sirf Scheduled KM", "scheduled_km"),
+                    ("Actual KM", "🛣️ Sirf Actual KM", "actual_km"),
+                    ("Income", "💰 Sirf Income", "income"),
+                ]
+                shown = [o for o in options if o[0] in changed]
+                cols = st.columns(len(shown) + 2)
+                for c, (name, label, field) in zip(cols, shown):
+                    with c:
+                        if st.button(label, key=f"upd_{field}_{bus_number}", width='stretch'):
+                            _apply([field], f"✅ Sirf {name} update hua!")
+                with cols[-2]:
+                    if st.button("✅ Sab Update", key=f"yes_{bus_number}", width='stretch'):
+                        _apply(None, "✅ Saari fields update ho gayi!")
+                with cols[-1]:
+                    if st.button("❌ Cancel", key=f"no_{bus_number}", width='stretch'):
+                        _cancel()
     else:
         if st.button("💾 Save Changes", key=f"save_{bus_number}", width='stretch'):
             cleaned_df = edited_df[edited_df["Date"].notna()].copy()
@@ -3502,3 +3505,7 @@ def bill_lock_panel(bus, year, month, half, amount):
             supabase.table("bill_unlocks").upsert(
                 {"bus_number": bus, "period_key": key}, on_conflict="bus_number,period_key").execute()
             st.rerun()
+
+def _locked_hit(bus, df):
+    opened = _unlocked(bus)
+    return sorted({k for k in _record_keys(bus, df) if _is_old(k) and k not in opened})
